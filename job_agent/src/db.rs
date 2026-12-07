@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct JobRecord {
+    pub row_id: i64,
     pub id: String,
     pub source: String,
     pub title: String,
@@ -151,35 +152,105 @@ impl JobDb {
         Ok(())
     }
 
+    fn row_to_record(row: &rusqlite::Row<'_>) -> Result<JobRecord, rusqlite::Error> {
+        Ok(JobRecord {
+            row_id: row.get(0)?,
+            id: row.get(1)?,
+            source: row.get(2)?,
+            title: row.get(3)?,
+            company: row.get(4)?,
+            location: row.get(5)?,
+            salary: row.get(6)?,
+            published_at: row.get(7)?,
+            url: row.get(8)?,
+            description: row.get(9)?,
+            score: row.get(10)?,
+            score_reason: row.get(11)?,
+            matched_skills: row.get(12)?,
+            missing_skills: row.get(13)?,
+            status: row.get(14)?,
+            notified: row.get::<_, i32>(15)? != 0,
+        })
+    }
+
     pub fn get_by_id(&self, id: &str) -> Result<Option<JobRecord>, rusqlite::Error> {
         self.conn
             .query_row(
-                "SELECT id, source, title, company, location, salary, published_at, url,
+                "SELECT rowid, id, source, title, company, location, salary, published_at, url,
                         description, score, score_reason, matched_skills, missing_skills,
                         status, notified
                  FROM jobs WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(JobRecord {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        title: row.get(2)?,
-                        company: row.get(3)?,
-                        location: row.get(4)?,
-                        salary: row.get(5)?,
-                        published_at: row.get(6)?,
-                        url: row.get(7)?,
-                        description: row.get(8)?,
-                        score: row.get(9)?,
-                        score_reason: row.get(10)?,
-                        matched_skills: row.get(11)?,
-                        missing_skills: row.get(12)?,
-                        status: row.get(13)?,
-                        notified: row.get::<_, i32>(14)? != 0,
-                    })
-                },
+                Self::row_to_record,
             )
             .optional()
+    }
+
+    /// Récupère le détail complet d'une offre par son identifiant numérique SQLite (`rowid`).
+    pub fn get_offer_by_id(&self, id: i64) -> Result<Option<JobRecord>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT rowid, id, source, title, company, location, salary, published_at, url,
+                        description, score, score_reason, matched_skills, missing_skills,
+                        status, notified
+                 FROM jobs WHERE rowid = ?1",
+                params![id],
+                Self::row_to_record,
+            )
+            .optional()
+    }
+
+    /// Retourne les offres validées (`score >= min_score`), triées par score décroissant puis date.
+    pub fn get_valid_offers(
+        &self,
+        min_score: i64,
+        limit: usize,
+    ) -> Result<Vec<JobRecord>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, id, source, title, company, location, salary, published_at, url,
+                    description, score, score_reason, matched_skills, missing_skills,
+                    status, notified
+             FROM jobs
+             WHERE score >= ?1
+             ORDER BY score DESC, discovered_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![min_score, limit as i64], Self::row_to_record)?;
+        rows.collect()
+    }
+
+    /// Retourne les offres écartées (`score < min_score`), triées par score décroissant puis date.
+    pub fn get_rejected_offers(
+        &self,
+        min_score: i64,
+        limit: usize,
+    ) -> Result<Vec<JobRecord>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, id, source, title, company, location, salary, published_at, url,
+                    description, score, score_reason, matched_skills, missing_skills,
+                    status, notified
+             FROM jobs
+             WHERE score < ?1
+             ORDER BY score DESC, discovered_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![min_score, limit as i64], Self::row_to_record)?;
+        rows.collect()
+    }
+
+    /// Compte le nombre d'offres validées (`>= min_score`) et écartées (`< min_score`).
+    pub fn count_offers_by_threshold(&self, min_score: i64) -> Result<(i64, i64), rusqlite::Error> {
+        let valid: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE score >= ?1",
+            params![min_score],
+            |r| r.get(0),
+        )?;
+        let rejected: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE score < ?1",
+            params![min_score],
+            |r| r.get(0),
+        )?;
+        Ok((valid, rejected))
     }
 
     pub fn get_stats(&self) -> Result<DbStats, rusqlite::Error> {

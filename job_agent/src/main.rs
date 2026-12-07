@@ -113,20 +113,107 @@ fn format_job_alert(job: &JobRecord) -> String {
     )
 }
 
-fn job_inline_keyboard(job: &JobRecord) -> Value {
-    json!({
-        "inline_keyboard": [
-            [
-                { "text": "✅ Postuler", "callback_data": format!("apply:{}", job.id) },
-                { "text": "🔗 Voir l'offre", "url": job.url }
-            ],
-            [
-                { "text": "💾 Sauvegarder", "callback_data": format!("save:{}", job.id) },
-                { "text": "🔍 Analyser", "callback_data": format!("detail:{}", job.id) },
-                { "text": "❌ Ignorer", "callback_data": format!("ignore:{}", job.id) }
-            ]
-        ]
-    })
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn job_inline_keyboard(job: &JobRecord, back_callback: Option<&str>) -> Value {
+    let mut rows = vec![
+        json!([
+            { "text": "✅ Postuler", "callback_data": format!("apply:{}", job.id) },
+            { "text": "🔗 Voir l'offre", "url": job.url }
+        ]),
+        json!([
+            { "text": "💾 Sauvegarder", "callback_data": format!("save:{}", job.id) },
+            { "text": "🔍 Analyser", "callback_data": format!("detail:{}", job.id) },
+            { "text": "❌ Ignorer", "callback_data": format!("ignore:{}", job.id) }
+        ]),
+    ];
+
+    if let Some(cb) = back_callback {
+        rows.push(json!([
+            { "text": "⬅️ Retour", "callback_data": cb }
+        ]));
+    }
+
+    json!({ "inline_keyboard": rows })
+}
+
+fn build_offers_dashboard(db: &JobDb, min_score: i32) -> (String, Value) {
+    let (valid_count, rejected_count) = db
+        .count_offers_by_threshold(min_score as i64)
+        .unwrap_or((0, 0));
+
+    let text = format!(
+        "📋 Consultation des offres (seuil >= {}/100)\n\n\
+         ✅ Offres validées : {}\n\
+         ❌ Offres écartées : {}\n\n\
+         Choisis une liste ci-dessous pour consulter ou repêcher une offre :",
+        min_score, valid_count, rejected_count
+    );
+
+    let markup = json!({
+        "inline_keyboard": [[
+            { "text": format!("✅ Offres validées ({})", valid_count), "callback_data": "offers:valid" },
+            { "text": format!("❌ Offres écartées ({})", rejected_count), "callback_data": "offers:rejected" }
+        ]]
+    });
+
+    (text, markup)
+}
+
+fn build_offers_list_view(
+    heading: &str,
+    offers: &[JobRecord],
+    origin: &str,
+) -> (String, Value) {
+    if offers.is_empty() {
+        let text = format!("{}\n\nAucune offre dans cette catégorie pour le moment.", heading);
+        let markup = json!({
+            "inline_keyboard": [[
+                { "text": "⬅️ Retour", "callback_data": "offers:menu" }
+            ]]
+        });
+        return (text, markup);
+    }
+
+    let mut lines = vec![heading.to_string(), String::new()];
+    for job in offers {
+        let short_title = truncate_chars(&job.title, 48);
+        let short_company = truncate_chars(&job.company, 32);
+        let short_loc = truncate_chars(&job.location, 28);
+        let short_reason = truncate_chars(&job.score_reason, 110);
+
+        lines.push(format!(
+            "[#{}] {}/100 — {} @ {} ({}) [{}]\n↳ Résumé IA : {}",
+            job.row_id, job.score, short_title, short_company, short_loc, job.status, short_reason
+        ));
+    }
+
+    let text = truncate_chars(&lines.join("\n\n"), 3900);
+
+    let mut rows: Vec<Value> = Vec::new();
+    for chunk in offers.chunks(3) {
+        let row: Vec<Value> = chunk
+            .iter()
+            .map(|job| {
+                json!({
+                    "text": format!("🔍 #{}", job.row_id),
+                    "callback_data": format!("offer_open:{}:{}", job.row_id, origin)
+                })
+            })
+            .collect();
+        rows.push(Value::Array(row));
+    }
+    rows.push(json!([
+        { "text": "⬅️ Retour", "callback_data": "offers:menu" }
+    ]));
+
+    (text, json!({ "inline_keyboard": rows }))
 }
 
 async fn send_tg_message(
@@ -151,6 +238,33 @@ async fn send_tg_message(
         .await
     {
         eprintln!("[telegram] Erreur sendMessage : {}", e);
+    }
+}
+
+async fn edit_tg_message(
+    client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+    message_id: i64,
+    text: &str,
+    reply_markup: Option<Value>,
+) {
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text
+    });
+    if let Some(markup) = reply_markup {
+        payload["reply_markup"] = markup;
+    }
+
+    if let Err(e) = client
+        .post(format!("{}/editMessageText", tg_url))
+        .json(&payload)
+        .send()
+        .await
+    {
+        eprintln!("[telegram] Erreur editMessageText : {}", e);
     }
 }
 
@@ -184,6 +298,7 @@ async fn run_scan_cycle(
             println!("  [score:{}] {:>3}/100 — {}", mode, scored.score, raw.title);
         }
         let record = JobRecord {
+            row_id: 0,
             id: raw.id,
             source: raw.source,
             title: raw.title,
@@ -221,7 +336,14 @@ async fn run_scan_cycle(
             notified += 1;
         } else if let Some((client, tg_url, chat_id)) = tg_client {
             let msg = format_job_alert(job);
-            send_tg_message(client, tg_url, chat_id, &msg, Some(job_inline_keyboard(job))).await;
+            send_tg_message(
+                client,
+                tg_url,
+                chat_id,
+                &msg,
+                Some(job_inline_keyboard(job, None)),
+            )
+            .await;
             let _ = db.mark_notified(&job.id);
             notified += 1;
         }
@@ -370,11 +492,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "/start" | "/help" => {
                             let help = "💼 job_agent (Phase 1 — Veille & Scoring)\n\n\
                                 Commandes disponibles :\n\
+                                • /offres — Consulter et repêcher les offres validées ou écartées\n\
                                 • /scan — Lancer une veille immédiate et scorer les nouvelles offres\n\
                                 • /keywords — Voir les requêtes et mots-clés extraits de ton contexte\n\
                                 • /stats — Voir les statistiques de la base SQLite\n\
                                 • /help — Afficher cette aide";
                             send_tg_message(&tg_client, &tg_url, &allowed_chat_id, help, None).await;
+                        }
+                        "/offres" => {
+                            let (body, markup) = build_offers_dashboard(&db, get_min_score());
+                            send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                &body,
+                                Some(markup),
+                            )
+                            .await;
                         }
                         "/keywords" => {
                             let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
@@ -463,12 +597,101 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let cb_id = cb["id"].as_str().unwrap_or("");
                     let data = cb["data"].as_str().unwrap_or("");
+                    let message_id = cb["message"]["message_id"].as_i64().unwrap_or(0);
 
                     let _ = tg_client
                         .post(format!("{}/answerCallbackQuery", tg_url))
                         .json(&json!({ "callback_query_id": cb_id }))
                         .send()
                         .await;
+
+                    if data == "offers:menu" {
+                        let (body, markup) = build_offers_dashboard(&db, get_min_score());
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    if data == "offers:valid" {
+                        let min_score = get_min_score();
+                        let offers = db.get_valid_offers(min_score as i64, 10).unwrap_or_default();
+                        let heading = format!("✅ Offres validées (score >= {}/100)", min_score);
+                        let (body, markup) = build_offers_list_view(&heading, &offers, "valid");
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    if data == "offers:rejected" {
+                        let min_score = get_min_score();
+                        let offers = db
+                            .get_rejected_offers(min_score as i64, 10)
+                            .unwrap_or_default();
+                        let heading = format!("❌ Offres écartées (score < {}/100)", min_score);
+                        let (body, markup) = build_offers_list_view(&heading, &offers, "rejected");
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    if let Some(rest) = data.strip_prefix("offer_open:") {
+                        let mut parts = rest.split(':');
+                        let row_id = parts.next().and_then(|s| s.parse::<i64>().ok());
+                        let origin = parts.next().unwrap_or("valid");
+                        let back_cb = if origin == "rejected" {
+                            "offers:rejected"
+                        } else {
+                            "offers:valid"
+                        };
+
+                        if let Some(id_num) = row_id {
+                            if let Ok(Some(job)) = db.get_offer_by_id(id_num) {
+                                let header = format!("[#{}] Statut : {}\n\n", job.row_id, job.status);
+                                let body = format!("{}{}", header, format_job_alert(&job));
+                                edit_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    &allowed_chat_id,
+                                    message_id,
+                                    &body,
+                                    Some(job_inline_keyboard(&job, Some(back_cb))),
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
+
+                        send_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            "Offre introuvable dans la base locale.",
+                            None,
+                        )
+                        .await;
+                        continue;
+                    }
 
                     if let Some((action, job_id)) = data.split_once(':') {
                         let reply = match action {

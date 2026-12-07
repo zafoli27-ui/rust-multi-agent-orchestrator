@@ -77,7 +77,8 @@ pub fn load_context() -> Result<CandidateContext, String> {
     })
 }
 
-/// Extrait les mots-clés entourés de backticks dans `criteres.md` (ex. `SOC`, `SIEM`, `Active Directory`).
+/// Extrait les mots-clés entourés de backticks dans `criteres.md` (ex. `SOC`, `SIEM`, `Active Directory`),
+/// en excluant les noms de fichiers, dossiers ou extensions techniques.
 fn extract_backtick_keywords(criteres: &str) -> Vec<String> {
     let re = Regex::new(r"`([^`]{2,40})`").expect("regex valide");
     let mut seen = HashSet::new();
@@ -86,7 +87,20 @@ fn extract_backtick_keywords(criteres: &str) -> Vec<String> {
     for cap in re.captures_iter(criteres) {
         let kw = cap[1].trim();
         let lower = kw.to_lowercase();
-        if !kw.is_empty() && !kw.starts_with('[') && seen.insert(lower) {
+        let is_file_or_dir = lower == "job_agent"
+            || lower == ".gitignore"
+            || lower.starts_with('.')
+            || lower.contains('/')
+            || lower.contains('\\')
+            || lower.ends_with(".md")
+            || lower.ends_with(".rs")
+            || lower.ends_with(".toml")
+            || lower.ends_with(".env")
+            || lower.ends_with(".db")
+            || lower.ends_with(".pdf")
+            || lower.ends_with(".docx");
+
+        if !kw.is_empty() && !kw.starts_with('[') && !is_file_or_dir && seen.insert(lower) {
             out.push(kw.to_string());
         }
     }
