@@ -1,0 +1,30 @@
+﻿# Secrets et configuration locale (ne JAMAIS committer)
+.env
+*.env
+!.env.example
+
+# Builds Rust
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Données personnelles et contexte candidat (ne committer que les *.example.*)
+job_agent/contexte/*
+!job_agent/contexte/*.example.*
+!job_agent/contexte/.gitkeep
+*.pdf
+*.docx
+
+# Logs et bases locales
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Fichiers OS / éditeurs
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

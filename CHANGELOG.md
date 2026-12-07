@@ -1,0 +1,26 @@
+# Changelog
+
+Toutes les modifications notables du workspace `C:\Agents` sont documentées dans ce fichier.
+
+Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
+
+## [Unreleased]
+
+### Ajouté
+- Documentation de cadrage du workspace dans `GEMINI.md` (architecture Cargo, contraintes matérielles ROG, règles de sécurité strictes, conventions et portabilité Git).
+- Initialisation de `CHANGELOG.md`.
+- En-têtes de documentation de module Rust (`//! ...`) dans `chat_bot/src/main.rs`, `watchdog_bot/src/main.rs` et `job_agent/src/main.rs`.
+- Initialisation du dépôt Git local avec `.gitignore` (excluant `.env`, `/target/` et les données personnelles de `job_agent/contexte/`) et modèle `.env.example`.
+
+### Supprimé
+- Suppression du fichier doublon `job_agent/Cargo.lock` (le workspace utilise `C:\Agents\Cargo.lock`).
+
+## [0.1.0] - Initialisation du socle 100 % Rust
+
+### Ajouté
+- **Socle système** : configuration de l'environnement Windows 11 (accès SSH, `PATH`, toolchain Rust/Cargo) et fichier centralisé `C:\Agents\.env`.
+- **Workspace Cargo** : mise en place du workspace 100 % Rust regroupant `chat_bot`, `watchdog_bot` et `job_agent`, compilés en `--release` dans `target/release/`.
+- **`chat_bot`** : binaire Rust connecté à Telegram et à Ollama en local (`huihui_ai/qwen3-abliterated:8b`), avec filtrage sur `TELEGRAM_CHAT_ID`, suppression des balises `<think>` et découpage UTF-8 sécurisé des longs messages.
+- **`watchdog_bot`** : binaire Rust de supervision Telegram avec Inline Keyboards, navigation dynamique via `editMessageText`, confirmation pour `/shutdown_watchdog`, suivi des performances système (CPU via `sysinfo`, RAM, disque, GPU via `nvidia-smi`, statut HTTP d'Ollama sur le port `11434`), contrôle des processus `chat_bot.exe` et `job_agent.exe` en mode détaché `CREATE_NO_WINDOW` (`0x08000000`) et chargement de `C:/Agents/.env`.
+- **Démarrage automatique** : script PowerShell `setup_watchdog_autostart.ps1` créant la tâche planifiée Windows `WatchdogBotAutostart` (`AtStartup`, `SYSTEM`, `ServiceAccount`, `RunLevel Highest`, avec redémarrage automatique en cas d'échec).
+- **`job_agent`** : prototype initial de notification d'offres sur Telegram avec boutons interactifs (`Postuler` / `Ignorer`).

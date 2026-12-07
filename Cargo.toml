@@ -1,0 +1,7 @@
+﻿[workspace]
+resolver = "2"
+members = [
+    "job_agent",
+    "chat_bot",
+    "watchdog_bot",
+]
