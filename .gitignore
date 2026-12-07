@@ -13,6 +13,8 @@
 job_agent/contexte/*
 !job_agent/contexte/*.example.*
 !job_agent/contexte/.gitkeep
+job_agent/memoire/
+job_agent/output/
 *.pdf
 *.docx
 

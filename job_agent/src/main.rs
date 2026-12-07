@@ -1,66 +1,355 @@
 //! # job_agent
 //!
-//! Agent de veille et d'aide à la candidature sur Telegram pour le workspace `C:\Agents`.
-//! Envoie des alertes d'offres avec boutons interactifs (`Postuler` / `Ignorer`) et traite
-//! les retours utilisateur via les `callback_query` Telegram.
+//! Agent 100 % Rust de veille d'offres d'emploi, de scoring par IA et d'aide à la
+//! candidature sur Telegram pour le workspace `C:\Agents` (Phase 1 : contexte, mots-clés,
+//! mémoire SQLite, collecte publique Québec/Canada et alertes Telegram interactives).
 //!
 //! ## Variables `.env` requises
-//! - `TELEGRAM_BOT_TOKEN` *(variable actuelle du prototype ; cible dédiée : `TELEGRAM_JOB_TOKEN`)* : jeton du bot Telegram.
+//! - `TELEGRAM_JOB_TOKEN` *(repli sur `TELEGRAM_BOT_TOKEN`)* : jeton du bot Telegram `job_agent`.
 //! - `TELEGRAM_CHAT_ID` : identifiant numérique unique du chat autorisé.
+//! - `OLLAMA_URL` *(optionnel, défaut `http://localhost:11434/api/chat`)* : Ollama local ou tour RX 7900 XT.
+//! - `OLLAMA_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle Ollama.
+//! - `JOB_LLM_PROVIDER` *(optionnel, `ollama` ou `gemini`)* + `GEMINI_API_KEY` / `GEMINI_MODEL`.
+//! - `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` *(optionnels)* : API Adzuna Canada.
+//! - `JOB_MIN_SCORE` *(optionnel, défaut `55`)* et `JOB_MAX_ALERTS` *(optionnel, défaut `10`)*.
 //!
 //! ## Règles de sécurité
-//! - Filtrage obligatoire sur `TELEGRAM_CHAT_ID` pour toute interaction Telegram.
+//! - Filtrage strict sur `TELEGRAM_CHAT_ID` pour tous les messages et `callback_query`.
 //! - Interdiction stricte de logger ou d'exposer le contenu de `.env` (tokens et secrets).
-//! - Exécution détachée sans fenêtre console (`CREATE_NO_WINDOW`) lorsqu'il est piloté par `watchdog_bot`.
-//! - Aucune exécution de commande PowerShell destructrice.
+//! - Anti-prompt-injection : tout texte d'offre externe est traité comme donnée non fiable.
+//! - Aucune soumission externe sans validation explicite ; aucun contournement de CAPTCHA.
 
+mod collector;
+mod context;
+mod db;
+mod llm;
+
+use chrono::{Local, Timelike};
+use context::CandidateContext;
+use db::{JobDb, JobRecord};
+use reqwest::Client;
 use serde_json::{json, Value};
 use std::env;
+use std::path::Path;
+use std::time::Duration;
+
+struct ScanSummary {
+    collected: usize,
+    new_inserted: usize,
+    notified: usize,
+}
+
+fn load_env_files() {
+    dotenvy::dotenv().ok();
+    if env::var("TELEGRAM_JOB_TOKEN").is_err()
+        && env::var("TELEGRAM_BOT_TOKEN").is_err()
+        && Path::new("C:/Agents/.env").exists()
+    {
+        dotenvy::from_path("C:/Agents/.env").ok();
+    }
+    if env::var("TELEGRAM_JOB_TOKEN").is_err()
+        && env::var("TELEGRAM_BOT_TOKEN").is_err()
+        && Path::new("../.env").exists()
+    {
+        dotenvy::from_filename("../.env").ok();
+    }
+}
+
+fn get_min_score() -> i32 {
+    env::var("JOB_MIN_SCORE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(55)
+}
+
+fn get_max_alerts() -> usize {
+    env::var("JOB_MAX_ALERTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10)
+}
+
+fn format_job_alert(job: &JobRecord) -> String {
+    let badge = if job.score >= 85 {
+        "🔥 Fortement recommandé"
+    } else if job.score >= 70 {
+        "⭐ Bonne opportunité"
+    } else {
+        "📌 Piste secondaire"
+    };
+
+    let matched = if job.matched_skills.is_empty() {
+        "Non détaillées".to_string()
+    } else {
+        job.matched_skills.clone()
+    };
+    let missing = if job.missing_skills.is_empty() {
+        "Aucune lacune majeure détectée".to_string()
+    } else {
+        job.missing_skills.clone()
+    };
+
+    format!(
+        "{} ({}/100)\n\n\
+         Poste : {}\n\
+         Entreprise : {}\n\
+         Lieu : {}\n\
+         Salaire : {}\n\
+         Source : {} ({})\n\n\
+         Points forts : {}\n\
+         À surveiller : {}\n\
+         Avis : {}",
+        badge,
+        job.score,
+        job.title,
+        job.company,
+        job.location,
+        job.salary,
+        job.source,
+        job.published_at,
+        matched,
+        missing,
+        job.score_reason
+    )
+}
+
+fn job_inline_keyboard(job: &JobRecord) -> Value {
+    json!({
+        "inline_keyboard": [
+            [
+                { "text": "✅ Postuler", "callback_data": format!("apply:{}", job.id) },
+                { "text": "🔗 Voir l'offre", "url": job.url }
+            ],
+            [
+                { "text": "💾 Sauvegarder", "callback_data": format!("save:{}", job.id) },
+                { "text": "🔍 Analyser", "callback_data": format!("detail:{}", job.id) },
+                { "text": "❌ Ignorer", "callback_data": format!("ignore:{}", job.id) }
+            ]
+        ]
+    })
+}
+
+async fn send_tg_message(
+    client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+    text: &str,
+    reply_markup: Option<Value>,
+) {
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "text": text
+    });
+    if let Some(markup) = reply_markup {
+        payload["reply_markup"] = markup;
+    }
+
+    if let Err(e) = client
+        .post(format!("{}/sendMessage", tg_url))
+        .json(&payload)
+        .send()
+        .await
+    {
+        eprintln!("[telegram] Erreur sendMessage : {}", e);
+    }
+}
+
+/// Exécute un cycle complet de veille Phase 1 : collecte -> déduplication SQLite -> scoring /100 -> alertes Telegram.
+async fn run_scan_cycle(
+    ctx: &CandidateContext,
+    db: &JobDb,
+    tg_client: Option<(&Client, &str, &str)>,
+    dry_run: bool,
+) -> Result<ScanSummary, String> {
+    let min_score = get_min_score();
+    let max_alerts = get_max_alerts();
+
+    let raw_jobs = collector::collect_jobs(ctx).await;
+    let collected = raw_jobs.len();
+
+    let mut new_jobs = Vec::new();
+    for raw in raw_jobs {
+        match db.exists(&raw.id) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[db] Erreur vérification doublon : {}", e);
+                continue;
+            }
+        }
+
+        let scored = llm::score_job(ctx, &raw).await;
+        if dry_run {
+            let mode = if scored.via_llm { "LLM" } else { "heuristique" };
+            println!("  [score:{}] {:>3}/100 — {}", mode, scored.score, raw.title);
+        }
+        let record = JobRecord {
+            id: raw.id,
+            source: raw.source,
+            title: raw.title,
+            company: raw.company,
+            location: raw.location,
+            salary: raw.salary,
+            published_at: raw.published_at,
+            url: raw.url,
+            description: raw.description,
+            score: scored.score,
+            score_reason: scored.reason,
+            matched_skills: scored.matched_skills.join(", "),
+            missing_skills: scored.missing_skills.join(", "),
+            status: "nouvelle".to_string(),
+            notified: false,
+        };
+
+        if let Err(e) = db.insert(&record) {
+            eprintln!("[db] Erreur insertion offre : {}", e);
+            continue;
+        }
+        new_jobs.push(record);
+    }
+
+    let new_inserted = new_jobs.len();
+    new_jobs.sort_by(|a, b| b.score.cmp(&a.score));
+
+    let mut notified = 0usize;
+    for job in new_jobs.iter().filter(|j| j.score >= min_score).take(max_alerts) {
+        if dry_run {
+            println!(
+                "  [{}/100] {} — {} ({}) [{}]\n    -> {}",
+                job.score, job.title, job.company, job.location, job.source, job.url
+            );
+            notified += 1;
+        } else if let Some((client, tg_url, chat_id)) = tg_client {
+            let msg = format_job_alert(job);
+            send_tg_message(client, tg_url, chat_id, &msg, Some(job_inline_keyboard(job))).await;
+            let _ = db.mark_notified(&job.id);
+            notified += 1;
+        }
+    }
+
+    Ok(ScanSummary {
+        collected,
+        new_inserted,
+        notified,
+    })
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
+    load_env_files();
 
-    let token = env::var("TELEGRAM_BOT_TOKEN").expect("TELEGRAM_BOT_TOKEN manquant dans .env");
-    let chat_id = env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
+    let args: Vec<String> = env::args().collect();
+    let scan_once = args.iter().any(|a| a == "--scan-once");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
 
-    let client = reqwest::Client::new();
-    let base_url = format!("https://api.telegram.org/bot{}", token);
+    let ctx = context::load_context().map_err(|e| format!("Erreur contexte : {}", e))?;
+    let db = JobDb::open(&ctx.base_dir)?;
 
-    let payload = json!({
-        "chat_id": chat_id,
-        "text": "🛡️ *Nouvelle offre détectée (Test)*\n\n*Poste :* Analyste SOC Junior\n*Entreprise :* Exemple Cybersécurité\n*Score Qwen :* 9/10\n\nVeux-tu postuler ?",
-        "parse_mode": "Markdown",
-        "reply_markup": {
-            "inline_keyboard": [[
-                { "text": "✅ Postuler", "callback_data": "apply_test_1" },
-                { "text": "❌ Ignorer", "callback_data": "ignore_test_1" }
-            ]]
-        }
-    });
+    println!(
+        "job_agent initialisé | contexte : {} | SQLite : {}",
+        ctx.base_dir.join("contexte").display(),
+        db.db_path.display()
+    );
+    println!(
+        "Requêtes dynamiques ({}) : {}",
+        ctx.search_queries.len(),
+        ctx.search_queries.join(" | ")
+    );
+    println!(
+        "Mots-clés prioritaires ({}) chargés.",
+        ctx.priority_keywords.len()
+    );
 
-    let res = client
-        .post(format!("{}/sendMessage", base_url))
-        .json(&payload)
-        .send()
-        .await?;
+    if scan_once {
+        let tg_client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let tg_opt = if dry_run {
+            None
+        } else {
+            let token = env::var("TELEGRAM_JOB_TOKEN")
+                .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
+                .expect("TELEGRAM_JOB_TOKEN (ou TELEGRAM_BOT_TOKEN) manquant dans .env");
+            let chat_id = env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
+            Some((format!("https://api.telegram.org/bot{}", token), chat_id))
+        };
 
-    if !res.status().is_success() {
-        eprintln!("Erreur Telegram : {}", res.text().await?);
+        let tg_ref = tg_opt
+            .as_ref()
+            .map(|(url, chat_id)| (&tg_client, url.as_str(), chat_id.as_str()));
+
+        let summary = run_scan_cycle(&ctx, &db, tg_ref, dry_run).await?;
+        let stats = db.get_stats()?;
+        println!(
+            "Scan terminé : {} collectée(s), {} nouvelle(s) enregistrée(s), {} sélectionnée(s) (score >= {}). Base totale : {} offre(s).",
+            summary.collected,
+            summary.new_inserted,
+            summary.notified,
+            get_min_score(),
+            stats.total
+        );
         return Ok(());
     }
 
-    println!("Message envoyé sur Telegram ! Clique sur un bouton dans l'app...");
+    let token = env::var("TELEGRAM_JOB_TOKEN")
+        .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
+        .expect("TELEGRAM_JOB_TOKEN (ou TELEGRAM_BOT_TOKEN) manquant dans .env");
+    let allowed_chat_id =
+        env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
+
+    let tg_client = Client::builder().timeout(Duration::from_secs(45)).build()?;
+    let tg_url = format!("https://api.telegram.org/bot{}", token);
+
+    println!("job_agent actif sur Telegram (veille automatique à 08h00 et 17h00).");
 
     let mut offset: i64 = 0;
+    let mut last_auto_slot = String::new();
+
     loop {
-        let updates: Value = client
-            .get(format!("{}/getUpdates", base_url))
-            .query(&[("timeout", "30"), ("offset", &offset.to_string())])
+        // Déclenchement automatique à 08h00 et 17h00 (heure locale)
+        let now = Local::now();
+        let hour = now.hour();
+        let minute = now.minute();
+        if (hour == 8 || hour == 17) && minute == 0 {
+            let slot = format!("{}-{:02}", now.format("%Y-%m-%d"), hour);
+            if slot != last_auto_slot {
+                last_auto_slot = slot;
+                if let Ok(fresh_ctx) = context::load_context() {
+                    if let Ok(summary) = run_scan_cycle(
+                        &fresh_ctx,
+                        &db,
+                        Some((&tg_client, &tg_url, &allowed_chat_id)),
+                        false,
+                    )
+                    .await
+                    {
+                        if summary.notified > 0 {
+                            let recap = format!(
+                                "📊 Veille automatique ({:02}h00) : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s).",
+                                hour, summary.collected, summary.new_inserted, summary.notified
+                            );
+                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &recap, None).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let res = tg_client
+            .get(format!("{}/getUpdates", tg_url))
+            .query(&[("timeout", "25"), ("offset", &offset.to_string())])
             .send()
-            .await?
-            .json()
-            .await?;
+            .await;
+
+        let updates: Value = match res {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Err(e) => {
+                eprintln!("[telegram] Erreur réseau : {}", e);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+        };
 
         if let Some(results) = updates["result"].as_array() {
             for update in results {
@@ -68,29 +357,160 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     offset = id + 1;
                 }
 
-                if let Some(cb) = update.get("callback_query") {
-                    let data = cb["data"].as_str().unwrap_or("");
-                    let cb_id = cb["id"].as_str().unwrap_or("");
+                // 1. Messages entrants (filtrage strict sur TELEGRAM_CHAT_ID)
+                if let Some(msg) = update.get("message") {
+                    if msg["chat"]["id"].to_string() != allowed_chat_id {
+                        continue;
+                    }
+                    let Some(text) = msg["text"].as_str().map(str::trim) else {
+                        continue;
+                    };
 
-                    let _ = client
-                        .post(format!("{}/answerCallbackQuery", base_url))
+                    match text {
+                        "/start" | "/help" => {
+                            let help = "💼 job_agent (Phase 1 — Veille & Scoring)\n\n\
+                                Commandes disponibles :\n\
+                                • /scan — Lancer une veille immédiate et scorer les nouvelles offres\n\
+                                • /keywords — Voir les requêtes et mots-clés extraits de ton contexte\n\
+                                • /stats — Voir les statistiques de la base SQLite\n\
+                                • /help — Afficher cette aide";
+                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, help, None).await;
+                        }
+                        "/keywords" => {
+                            let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
+                            let body = format!(
+                                "🔎 Requêtes de recherche ({}) :\n• {}\n\n🏷️ Mots-clés prioritaires ({}) :\n{}",
+                                fresh_ctx.search_queries.len(),
+                                fresh_ctx.search_queries.join("\n• "),
+                                fresh_ctx.priority_keywords.len(),
+                                fresh_ctx.priority_keywords.join(", ")
+                            );
+                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &body, None).await;
+                        }
+                        "/stats" => {
+                            let body = match db.get_stats() {
+                                Ok(s) => format!(
+                                    "📊 Mémoire SQLite (jobs.db)\n\
+                                     • Total offres : {}\n\
+                                     • Nouvelles : {}\n\
+                                     • Sauvegardées : {}\n\
+                                     • En préparation : {}\n\
+                                     • Ignorées : {}\n\
+                                     • Score moyen : {:.1}/100",
+                                    s.total,
+                                    s.nouvelles,
+                                    s.sauvegardees,
+                                    s.en_preparation,
+                                    s.ignorees,
+                                    s.avg_score
+                                ),
+                                Err(e) => format!("Erreur lecture SQLite : {}", e),
+                            };
+                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &body, None).await;
+                        }
+                        "/scan" => {
+                            send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                "🔎 Veille en cours (collecte + déduplication SQLite + scoring IA)...",
+                                None,
+                            )
+                            .await;
+
+                            let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
+                            match run_scan_cycle(
+                                &fresh_ctx,
+                                &db,
+                                Some((&tg_client, &tg_url, &allowed_chat_id)),
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(summary) => {
+                                    let recap = format!(
+                                        "✅ Scan terminé : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s) (seuil >= {}/100).",
+                                        summary.collected,
+                                        summary.new_inserted,
+                                        summary.notified,
+                                        get_min_score()
+                                    );
+                                    send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &recap, None)
+                                        .await;
+                                }
+                                Err(e) => {
+                                    send_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        &format!("❌ Erreur pendant le scan : {}", e),
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 2. Boutons interactifs (filtrage strict sur TELEGRAM_CHAT_ID)
+                if let Some(cb) = update.get("callback_query") {
+                    let chat_id = cb["message"]["chat"]["id"].to_string();
+                    if chat_id != allowed_chat_id {
+                        continue;
+                    }
+
+                    let cb_id = cb["id"].as_str().unwrap_or("");
+                    let data = cb["data"].as_str().unwrap_or("");
+
+                    let _ = tg_client
+                        .post(format!("{}/answerCallbackQuery", tg_url))
                         .json(&json!({ "callback_query_id": cb_id }))
                         .send()
                         .await;
 
-                    let reply = match data {
-                        "apply_test_1" => "🚀 Action reçue : Lancement de la candidature !",
-                        "ignore_test_1" => "🗑️ Action reçue : Offre ignorée.",
-                        _ => "Action inconnue.",
-                    };
+                    if let Some((action, job_id)) = data.split_once(':') {
+                        let reply = match action {
+                            "apply" => {
+                                let _ = db.update_status(job_id, "en_preparation");
+                                match db.get_by_id(job_id) {
+                                    Ok(Some(job)) => format!(
+                                        "🚀 Offre marquée 'en_preparation' : {} — {}\nLien officiel : {}\n(La génération automatique des PDF Typst arrivera en Phase 2.)",
+                                        job.title, job.company, job.url
+                                    ),
+                                    _ => "🚀 Offre marquée 'en_preparation'.".to_string(),
+                                }
+                            }
+                            "save" => {
+                                let _ = db.update_status(job_id, "sauvegardee");
+                                "💾 Offre sauvegardée dans la base SQLite.".to_string()
+                            }
+                            "ignore" => {
+                                let _ = db.update_status(job_id, "ignoree");
+                                "🗑️ Offre marquée comme ignorée (ne sera plus proposée).".to_string()
+                            }
+                            "detail" => match db.get_by_id(job_id) {
+                                Ok(Some(job)) => format!(
+                                    "🔍 Détail — {} ({})\nScore : {}/100 | Statut : {}\nLieu : {} | Salaire : {}\nPoints forts : {}\nÀ surveiller : {}\nAvis : {}\nLien : {}",
+                                    job.title,
+                                    job.company,
+                                    job.score,
+                                    job.status,
+                                    job.location,
+                                    job.salary,
+                                    job.matched_skills,
+                                    job.missing_skills,
+                                    job.score_reason,
+                                    job.url
+                                ),
+                                _ => "Offre introuvable dans la base locale.".to_string(),
+                            },
+                            _ => "Action inconnue.".to_string(),
+                        };
 
-                    println!("{}", reply);
-
-                    let _ = client
-                        .post(format!("{}/sendMessage", base_url))
-                        .json(&json!({ "chat_id": chat_id, "text": reply }))
-                        .send()
-                        .await;
+                        send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &reply, None).await;
+                    }
                 }
             }
         }

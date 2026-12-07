@@ -11,7 +11,8 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Initialisation de `CHANGELOG.md`.
 - En-têtes de documentation de module Rust (`//! ...`) dans `chat_bot/src/main.rs`, `watchdog_bot/src/main.rs` et `job_agent/src/main.rs`.
 - Initialisation du dépôt Git local avec `.gitignore` (excluant `.env`, `/target/` et les données personnelles de `job_agent/contexte/`) et modèle `.env.example`.
-- Architecture `job_agent/AGENTS.md` (100 % Rust) et modèles réutilisables `job_agent/contexte/*.example.md` (`profil`, `criteres`, `instructions`) pour rendre l'auto-postulateur portable.
+- Architecture `job_agent/AGENTS.md` (100 % Rust, feuille de route en 4 phases) et modèles réutilisables `job_agent/contexte/*.example.md` (`profil`, `criteres`, `instructions`) pour rendre l'auto-postulateur portable.
+- **`job_agent` (Phase 1)** : chargement automatique du contexte privé (`profil.md`, `criteres.md`, `instructions.md`), extraction dynamique des mots-clés et requêtes, mémoire SQLite locale (`job_agent/memoire/jobs.db`), collecteur multi-sources Québec/Canada (Guichet-Emplois Canada, Adzuna Canada optionnel, Remotive), scoring `/100` via LLM configurable (Ollama local/RX 7900 XT ou Gemini API + repli heuristique), bot Telegram filtré sur `TELEGRAM_CHAT_ID` (`/scan`, `/keywords`, `/stats`, boutons interactifs) et mode CLI `--scan-once --dry-run`.
 
 ### Modifié
 - **`chat_bot`** : optimisation des appels Ollama (`num_ctx` configurable à `8192`, `temperature` à `0.6`, `top_p`, `top_k`, `repeat_penalty`), fenêtre glissante d'historique (20 messages max), prompt système générique et configurable (`ASSISTANT_SYSTEM_PROMPT`), endpoint configurable (`OLLAMA_URL`) pour futur hébergement distant, commande `/info`, et protection de l'historique en cas d'erreur Ollama.
