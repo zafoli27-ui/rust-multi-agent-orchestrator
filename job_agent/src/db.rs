@@ -41,13 +41,34 @@ pub struct JobDb {
     pub db_path: PathBuf,
 }
 
-/// Calcule un identifiant déterministe FNV-1a 64 bits (hex) pour dédupliquer une offre.
-pub fn compute_job_id(company: &str, title: &str, url: &str) -> String {
+/// Normalise un champ texte pour la déduplication (minuscules, sans ponctuation superflue ni préfixes).
+pub fn normalize_dedup_field(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    let stripped = lower
+        .trim_start_matches("emplacement")
+        .trim_start_matches("lieu")
+        .trim();
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Calcule un identifiant déterministe FNV-1a 64 bits (hex) sur le triplet normalisé
+/// `(entreprise, titre, localisation)` afin d'éliminer les doublons quasi identiques.
+pub fn compute_job_id(company: &str, title: &str, location: &str) -> String {
     let normalized = format!(
         "{}|{}|{}",
-        company.trim().to_lowercase(),
-        title.trim().to_lowercase(),
-        url.trim().to_lowercase()
+        normalize_dedup_field(company),
+        normalize_dedup_field(title),
+        normalize_dedup_field(location)
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in normalized.as_bytes() {
@@ -88,7 +109,37 @@ impl JobDb {
             CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(score DESC);",
         )?;
 
-        Ok(Self { conn, db_path })
+        let db = Self { conn, db_path };
+        let _ = db.deduplicate_existing();
+        Ok(db)
+    }
+
+    /// Supprime les doublons déjà présents en base partageant le même triplet normalisé
+    /// `(entreprise, titre, lieu)`, en conservant l'entrée la mieux scorée / la plus ancienne.
+    pub fn deduplicate_existing(&self) -> Result<usize, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, company, title, location FROM jobs ORDER BY score DESC, rowid ASC",
+        )?;
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut to_delete = Vec::new();
+        for (row_id, company, title, location) in rows {
+            let key = compute_job_id(&company, &title, &location);
+            if !seen.insert(key) {
+                to_delete.push(row_id);
+            }
+        }
+
+        for row_id in &to_delete {
+            self.conn
+                .execute("DELETE FROM jobs WHERE rowid = ?1", params![row_id])?;
+        }
+        Ok(to_delete.len())
     }
 
     pub fn exists(&self, id: &str) -> Result<bool, rusqlite::Error> {

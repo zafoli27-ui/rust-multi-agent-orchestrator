@@ -205,6 +205,35 @@ fn sanitize_cv_data(cv: &mut CvData) {
     });
 }
 
+/// Nettoie le champ `objet` pour éviter tout doublon `Objet : Objet :` dans `lettre.typ`
+/// et garantir une formulation propre avec le titre du poste.
+fn sanitize_objet(raw: &str, langue: &str, job_title: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("objet :")
+            .or_else(|| lower.strip_prefix("objet:"))
+            .or_else(|| lower.strip_prefix("subject :"))
+            .or_else(|| lower.strip_prefix("subject:"))
+        {
+            let offset = s.len() - rest.len();
+            s = s[offset..].trim().to_string();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        if langue == "en" {
+            format!("Application for {}", job_title)
+        } else {
+            format!("Candidature au poste de {}", job_title)
+        }
+    } else {
+        s
+    }
+}
+
 fn load_cv_index(job_agent_dir: &Path) -> Vec<CvIndexEntry> {
     let path = job_agent_dir.join("memoire").join("cv_index.json");
     fs::read_to_string(path)
@@ -545,8 +574,9 @@ pub async fn generer_cv_pdf(
 
     // Étape 2b : Générer un nouveau CV ciblé via le LLM + Typst
     let sys_prompt = "Tu es un rédacteur de CV ATS-friendly spécialisé en cybersécurité et TI. \
-        RÈGLE ANTI-HALLUCINATION ABSOLUE : utilise UNIQUEMENT les expériences, dates, diplômes, projets, compétences et certifications réellement présents dans le PROFIL CANDIDAT fourni. \
-        Interdiction stricte d'inventer une entreprise, un diplôme, une certification ou une date. \
+        RÈGLE ANTI-HALLUCINATION ABSOLUE : utilise UNIQUEMENT les expériences, dates, diplômes, projets, compétences, outils et certifications réellement présents dans le PROFIL CANDIDAT fourni. \
+        Interdiction stricte d'inventer une entreprise, un diplôme, un outil ou une certification absente de profil.md (ne jamais inventer ni ajouter de certifications IBM, Microsoft, CompTIA, Splunk ou OSCP non confirmées comme acquises). \
+        PRÉSERVE OBLIGATOIREMENT les détails exacts de formation présents dans le profil (certificats complétés et moyennes cumulatives, certificat en cours, DEC), ainsi que les langues et la disponibilité dans le Grand Montréal. \
         N'inclus JAMAIS de texte entre crochets comme [À confirmer] ou [À compléter] : omets proprement tout champ vide. \
         Tu dois réordonner les compétences et reformuler les puces existantes en intégrant naturellement les mots-clés ATS de l'offre qui correspondent au profil réel. \
         Ne jamais présenter un laboratoire universitaire comme un emploi ni une certification envisagée comme acquise. \
@@ -628,8 +658,9 @@ pub async fn generer_lettre_pdf(
     };
 
     let sys_prompt = "Tu es un rédacteur de lettres de motivation d'affaires sobres, directes et sans enthousiasme excessif. \
-        RÈGLE ANTI-HALLUCINATION ABSOLUE : n'invente jamais d'expérience, de diplôme, de certification ni de résultat absent du PROFIL CANDIDAT. \
+        RÈGLE ANTI-HALLUCINATION ABSOLUE : n'invente jamais d'expérience, de diplôme, d'outil, de certification ni de résultat absent du PROFIL CANDIDAT. \
         N'inclus JAMAIS de texte entre crochets comme [À confirmer] ou [À compléter]. \
+        Dans le champ `objet`, écris UNIQUEMENT la formulation du poste (ex. 'Candidature au poste de ...' ou 'Application for ...') SANS le préfixe 'Objet :' ni 'Subject:'. \
         Rédige exactement 3 paragraphes courts et percutants : \
         1) Accroche ciblée sur le poste et l'entreprise ; \
         2) Preuve technique concrète tirée du profil réel ; \
@@ -655,6 +686,7 @@ pub async fn generer_lettre_pdf(
         .map_err(|e| format!("JSON Lettre invalide généré par le LLM : {}", e))?;
     lettre_data.langue = analyse.langue.clone();
     sanitize_identite(&mut lettre_data.identite);
+    lettre_data.objet = sanitize_objet(&lettre_data.objet, &lettre_data.langue, &offre.title);
     if lettre_data.date.trim().is_empty() {
         lettre_data.date = today_str;
     }

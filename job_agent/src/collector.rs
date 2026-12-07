@@ -37,6 +37,80 @@ fn clean_html(input: &str) -> String {
     re_ws.replace_all(&decoded, " ").trim().to_string()
 }
 
+/// Vérifie si une offre respecte le filtre géographique strict :
+/// Grand Montréal, Montérégie (Longueuil, Brossard, Saint-Hubert, etc.) ou télétravail explicite.
+/// Exclut les postes en présentiel hors Grand Montréal / Montérégie (ex. Ontario, Saskatchewan, etc.).
+pub fn is_location_allowed(location: &str, description: &str) -> bool {
+    let loc = location.to_lowercase();
+    let desc = description.to_lowercase();
+
+    let is_explicit_remote = loc.contains("télétravail")
+        || loc.contains("teletravail")
+        || loc.contains("remote")
+        || loc.contains("à distance")
+        || desc.contains("100% télétravail")
+        || desc.contains("100 % télétravail")
+        || desc.contains("full remote");
+    if is_explicit_remote {
+        return true;
+    }
+
+    let grand_montreal_monteregie = [
+        "longueuil",
+        "saint-hubert",
+        "st-hubert",
+        "brossard",
+        "montérégie",
+        "monteregie",
+        "rive-sud",
+        "boucherville",
+        "saint-bruno",
+        "saint-lambert",
+        "chambly",
+        "laprairie",
+        "la prairie",
+        "candiac",
+        "châteauguay",
+        "saint-jean-sur-richelieu",
+        "montréal",
+        "montreal",
+        "laval",
+        "westmount",
+        "dorval",
+        "pointe-claire",
+        "saint-laurent",
+        "st-laurent",
+        "verdun",
+        "lasalle",
+        "anjou",
+        "terrebonne",
+        "blainville",
+        "repentigny",
+    ];
+    if grand_montreal_monteregie.iter().any(|city| loc.contains(city)) {
+        return true;
+    }
+
+    // Rejet explicite des provinces / villes hors Grand Montréal & Montérégie en présentiel
+    let outside_markers = [
+        "(on)", "(sk)", "(ab)", "(bc)", "(mb)", "(nb)", "(ns)", "(nl)", "(pe)",
+        "ontario", "saskatchewan", "alberta", "british columbia", "manitoba",
+        "toronto", "markham", "north york", "mississauga", "brampton", "ottawa",
+        "regina", "saskatoon", "calgary", "edmonton", "vancouver", "winnipeg",
+        "halifax", "gatineau", "sherbrooke", "trois-rivières", "saguenay", "lévis",
+    ];
+    if outside_markers.iter().any(|m| loc.contains(m)) {
+        return false;
+    }
+
+    // Autorise "Québec (QC)" générique uniquement si hybride/télétravail mentionné
+    if loc.contains("qc") || loc.contains("québec") || loc.contains("quebec") {
+        return desc.contains("hybride") || desc.contains("hybrid");
+    }
+
+    false
+}
+
 /// Lance la collecte sur toutes les sources publiques configurées et déduplique en mémoire.
 pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
     let client = Client::builder()
@@ -195,21 +269,25 @@ async fn fetch_guichet_emplois(client: &Client, query: &str) -> Result<Vec<RawJo
             "https://www.guichetemplois.gc.ca/jobsearch/jobposting/{}",
             post_id
         );
-        let id = compute_job_id(&company, &title, &url);
+        let description = format!(
+            "Poste : {} | Entreprise : {} | Lieu : {} | Salaire : {} | Requête : {}",
+            title, company, location, salary, query
+        );
+        if !is_location_allowed(&location, &description) {
+            continue;
+        }
+        let id = compute_job_id(&company, &title, &location);
 
         jobs.push(RawJob {
             id,
             source: "Guichet-Emplois".to_string(),
-            title: title.clone(),
-            company: company.clone(),
-            location: location.clone(),
-            salary: salary.clone(),
+            title,
+            company,
+            location,
+            salary,
             published_at,
             url,
-            description: format!(
-                "Poste : {} | Entreprise : {} | Lieu : {} | Salaire : {} | Requête : {}",
-                title, company, location, salary, query
-            ),
+            description,
         });
     }
 
@@ -270,11 +348,11 @@ async fn fetch_adzuna_canada(
                 _ => "Non précisé".to_string(),
             };
 
-            if title.is_empty() || url.is_empty() {
+            if title.is_empty() || url.is_empty() || !is_location_allowed(&location, &description) {
                 continue;
             }
 
-            let id = compute_job_id(&company, &title, &url);
+            let id = compute_job_id(&company, &title, &location);
             jobs.push(RawJob {
                 id,
                 source: "Adzuna CA".to_string(),
@@ -376,17 +454,18 @@ async fn fetch_remotive_canada(client: &Client, ctx: &CandidateContext) -> Resul
                 .unwrap_or("Inconnue")
                 .to_string();
 
-            let id = compute_job_id(&company, &title, &url);
+            let final_location = if location.is_empty() {
+                "Télétravail (Global)".to_string()
+            } else {
+                format!("Télétravail ({})", location)
+            };
+            let id = compute_job_id(&company, &title, &final_location);
             jobs.push(RawJob {
                 id,
                 source: "Remotive".to_string(),
                 title,
                 company,
-                location: if location.is_empty() {
-                    "Télétravail (Global)".to_string()
-                } else {
-                    format!("Télétravail ({})", location)
-                },
+                location: final_location,
                 salary,
                 published_at,
                 url,
