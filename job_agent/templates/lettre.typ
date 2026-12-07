@@ -1,64 +1,76 @@
-// Gabarit Lettre de motivation ATS-friendly (même identité visuelle que cv.typ)
+// Gabarit Lettre de motivation d'affaires soigné (identité visuelle harmonisée avec cv.typ)
 // Compilation : typst compile --root <base_dir> --input data=<chemin_relatif_json> templates/lettre.typ output/Lettre_...pdf
 
 #let data = json(sys.inputs.data)
 #let lang = data.at("langue", default: "fr")
 
-#let accent = rgb("#1B365D")
+#let primary = rgb("#16324F")
+#let secondary = rgb("#2A4B6C")
+#let body_text = rgb("#1A202C")
 #let muted = rgb("#4A5568")
-#let rule_color = rgb("#CBD5E0")
+#let rule_light = rgb("#CBD5E0")
+#let accent_bg = rgb("#F4F7FA")
 
 #set page(
   paper: "us-letter",
-  margin: (top: 0.7in, bottom: 0.7in, left: 0.75in, right: 0.75in),
+  margin: (top: 0.65in, bottom: 0.65in, left: 0.72in, right: 0.72in),
   numbering: none,
 )
 
 #set text(
-  font: ("Calibri", "Segoe UI", "Arial", "Liberation Sans"),
-  size: 10.5pt,
-  fill: rgb("#1A202C"),
+  font: ("Segoe UI", "Calibri", "Arial", "Liberation Sans"),
+  size: 10.2pt,
+  fill: body_text,
   lang: lang,
 )
 
-#set par(leading: 0.65em, justify: false)
+#set par(leading: 0.7em, spacing: 0.85em, justify: false)
 
-// --- En-tête (identique au CV) ---
-#align(left)[
-  #text(size: 19pt, weight: "bold", fill: accent)[#data.identite.nom]
+// --- En-tête harmonisé avec cv.typ ---
+#block(
+  width: 100%,
+  inset: (left: 10pt, top: 7pt, bottom: 7pt, right: 4pt),
+  stroke: (left: 3pt + primary),
+  fill: accent_bg,
+)[
+  #text(size: 18.5pt, weight: "bold", fill: primary, tracking: 0.3pt)[#data.identite.nom]
   #v(0.15em)
-  #text(size: 11pt, weight: "semibold", fill: rgb("#2D3748"))[#data.identite.titre]
-  #v(0.25em)
-  #text(size: 9.2pt, fill: muted)[
+  #text(size: 10.5pt, weight: "semibold", fill: secondary)[#data.identite.titre]
+  #v(0.3em)
+  #text(size: 8.8pt, fill: muted)[
     #data.identite.localisation
-    #if data.identite.at("courriel", default: "") != "" [ | #data.identite.courriel ]
-    #if data.identite.at("telephone", default: "") != "" [ | #data.identite.telephone ]
-    #if data.identite.at("liens", default: "") != "" [ | #data.identite.liens ]
+    #if data.identite.at("courriel", default: "") != "" [  •  #data.identite.courriel ]
+    #if data.identite.at("telephone", default: "") != "" [  •  #data.identite.telephone ]
+    #if data.identite.at("liens", default: "") != "" [  •  #data.identite.liens ]
   ]
-  #v(0.4em)
-  #line(length: 100%, stroke: 1pt + rule_color)
 ]
 
-#v(1.1em)
+#v(1.3em)
 
 // --- Date et destinataire ---
 #align(right)[
-  #text(fill: muted)[#data.date]
+  #text(size: 9.8pt, fill: muted)[#data.date]
 ]
 
 #v(0.6em)
 
-#par(spacing: 0.25em)[
-  *#data.destinataire* \
-  #data.entreprise
-  #if data.at("lieu_entreprise", default: "") != "" [\ #data.lieu_entreprise]
+#par(spacing: 0.25em, leading: 0.58em)[
+  #text(weight: "bold", fill: body_text)[#data.destinataire] \
+  #text(weight: "semibold", fill: primary)[#data.entreprise]
+  #if data.at("lieu_entreprise", default: "") != "" [\ #text(fill: muted)[#data.lieu_entreprise]]
 ]
 
-#v(1em)
+#v(1.1em)
 
-// --- Objet ---
-#text(weight: "bold", fill: accent)[
-  #if lang == "en" [Subject: ] else [Objet : ] #data.objet
+// --- Objet mis en valeur ---
+#block(
+  width: 100%,
+  inset: (top: 6pt, bottom: 6pt),
+  stroke: (top: 0.6pt + rule_light, bottom: 0.6pt + rule_light),
+)[
+  #text(weight: "bold", fill: primary)[
+    #if lang == "en" [Subject: ] else [Objet : ] #data.objet
+  ]
 ]
 
 #v(1em)
@@ -66,20 +78,22 @@
 // --- Salutation ---
 #data.salutation
 
-#v(0.8em)
+#v(0.6em)
 
 // --- Corps (3 paragraphes courts et percutants) ---
 #for paragraphe in data.paragraphes [
-  #par(spacing: 0.9em)[#paragraphe]
+  #par(spacing: 0.9em, leading: 0.72em)[#paragraphe]
 ]
 
-#v(0.8em)
+#v(0.7em)
 
 // --- Formule de politesse et signature ---
 #data.formule_politesse
 
-#v(1.2em)
+#v(1.4em)
 
-#text(weight: "bold", fill: accent)[#data.identite.nom]
-#if data.identite.at("telephone", default: "") != "" [\ #text(size: 9.5pt, fill: muted)[#data.identite.telephone]]
-#if data.identite.at("courriel", default: "") != "" [\ #text(size: 9.5pt, fill: muted)[#data.identite.courriel]]
+#block(breakable: false)[
+  #text(size: 11pt, weight: "bold", fill: primary)[#data.identite.nom]
+  #if data.identite.at("telephone", default: "") != "" [\ #text(size: 9.2pt, fill: muted)[#data.identite.telephone]]
+  #if data.identite.at("courriel", default: "") != "" [\ #text(size: 9.2pt, fill: muted)[#data.identite.courriel]]
+]

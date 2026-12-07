@@ -347,14 +347,28 @@ async fn run_pdf_pipeline_and_notify(
     let lettre_res = pdf_gen::generer_lettre_pdf(&ctx.base_dir, job, &analyse, &ctx.profil).await;
 
     match (cv_res, lettre_res) {
-        (Ok(cv_path), Ok(lettre_path)) => {
+        (Ok(cv_sel), Ok(lettre_path)) => {
             let _ = db.update_status(&job.id, "en_preparation");
+            let cv_status_note = if cv_sel.reused {
+                format!(
+                    "♻️ CV existant réutilisé sans régénération ({} — adéquation {}/100)",
+                    cv_sel.source_label, cv_sel.fit_score
+                )
+            } else {
+                "📄 Nouveau CV ciblé généré".to_string()
+            };
             let _ = send_tg_document(
                 tg_client,
                 tg_url,
                 chat_id,
-                &cv_path,
-                &format!("📄 CV ciblé ({}) — {} @ {}", analyse.langue.to_uppercase(), job.title, job.company),
+                &cv_sel.path,
+                &format!(
+                    "{} ({}) — {} @ {}",
+                    cv_status_note,
+                    analyse.langue.to_uppercase(),
+                    job.title,
+                    job.company
+                ),
             )
             .await;
             let _ = send_tg_document(
@@ -362,7 +376,12 @@ async fn run_pdf_pipeline_and_notify(
                 tg_url,
                 chat_id,
                 &lettre_path,
-                &format!("✉️ Lettre de motivation ({}) — {} @ {}", analyse.langue.to_uppercase(), job.title, job.company),
+                &format!(
+                    "✉️ Lettre de motivation ({}) — {} @ {}",
+                    analyse.langue.to_uppercase(),
+                    job.title,
+                    job.company
+                ),
             )
             .await;
             send_tg_message(
@@ -370,7 +389,8 @@ async fn run_pdf_pipeline_and_notify(
                 tg_url,
                 chat_id,
                 &format!(
-                    "✅ Dossier prêt (statut : en_preparation) !\nMots-clés ATS : {}\nLien officiel : {}",
+                    "✅ Dossier prêt (statut : en_preparation) !\n{}\nMots-clés ATS : {}\nLien officiel : {}",
+                    cv_status_note,
                     analyse.mots_cles_ats.join(", "),
                     job.url
                 ),
@@ -527,8 +547,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             analyse.langue,
             analyse.mots_cles_ats.join(", ")
         );
-        let cv_path = pdf_gen::generer_cv_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
-        println!("CV généré : {}", cv_path.display());
+        let cv_sel = pdf_gen::generer_cv_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
+        if cv_sel.reused {
+            println!(
+                "CV réutilisé sans régénération ({} — adéquation {}/100) : {}",
+                cv_sel.source_label,
+                cv_sel.fit_score,
+                cv_sel.path.display()
+            );
+        } else {
+            println!("Nouveau CV généré : {}", cv_sel.path.display());
+        }
         let lettre_path =
             pdf_gen::generer_lettre_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
         println!("Lettre générée : {}", lettre_path.display());
