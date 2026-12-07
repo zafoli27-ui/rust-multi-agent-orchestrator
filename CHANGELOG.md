@@ -11,6 +11,7 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Initialisation de `CHANGELOG.md`.
 - En-têtes de documentation de module Rust (`//! ...`) dans `chat_bot/src/main.rs`, `watchdog_bot/src/main.rs` et `job_agent/src/main.rs`.
 - Initialisation du dépôt Git local avec `.gitignore` (excluant `.env`, `/target/` et les données personnelles de `job_agent/contexte/`) et modèle `.env.example`.
+- Architecture `job_agent/AGENTS.md` (100 % Rust) et modèles réutilisables `job_agent/contexte/*.example.md` (`profil`, `criteres`, `instructions`) pour rendre l'auto-postulateur portable.
 
 ### Modifié
 - **`chat_bot`** : optimisation des appels Ollama (`num_ctx` configurable à `8192`, `temperature` à `0.6`, `top_p`, `top_k`, `repeat_penalty`), fenêtre glissante d'historique (20 messages max), prompt système générique et configurable (`ASSISTANT_SYSTEM_PROMPT`), endpoint configurable (`OLLAMA_URL`) pour futur hébergement distant, commande `/info`, et protection de l'historique en cas d'erreur Ollama.
