@@ -23,13 +23,15 @@ mod collector;
 mod context;
 mod db;
 mod llm;
+mod pdf_gen;
 
 use chrono::{Local, Timelike};
 use context::CandidateContext;
 use db::{JobDb, JobRecord};
-use reqwest::Client;
+use reqwest::{multipart, Client};
 use serde_json::{json, Value};
 use std::env;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -268,6 +270,134 @@ async fn edit_tg_message(
     }
 }
 
+async fn send_tg_document(
+    client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+    file_path: &Path,
+    caption: &str,
+) -> Result<(), String> {
+    let bytes = fs::read(file_path)
+        .map_err(|e| format!("Lecture {} impossible : {}", file_path.display(), e))?;
+    let filename = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.pdf")
+        .to_string();
+
+    let part = multipart::Part::bytes(bytes)
+        .file_name(filename)
+        .mime_str("application/pdf")
+        .map_err(|e| e.to_string())?;
+
+    let form = multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .text("caption", caption.to_string())
+        .part("document", part);
+
+    let resp = client
+        .post(format!("{}/sendDocument", tg_url))
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Telegram sendDocument HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+async fn run_pdf_pipeline_and_notify(
+    ctx: &CandidateContext,
+    db: &JobDb,
+    job: &JobRecord,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+) {
+    send_tg_message(
+        tg_client,
+        tg_url,
+        chat_id,
+        &format!(
+            "⏳ Analyse ATS et génération des PDF (CV + Lettre) en cours pour [#{}] {} — {}...",
+            job.row_id, job.title, job.company
+        ),
+        None,
+    )
+    .await;
+
+    let analyse = match pdf_gen::analyser_offre(job, &ctx.profil).await {
+        Ok(a) => a,
+        Err(e) => {
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!("❌ Erreur analyse ATS : {}", e),
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let cv_res = pdf_gen::generer_cv_pdf(&ctx.base_dir, job, &analyse, &ctx.profil).await;
+    let lettre_res = pdf_gen::generer_lettre_pdf(&ctx.base_dir, job, &analyse, &ctx.profil).await;
+
+    match (cv_res, lettre_res) {
+        (Ok(cv_path), Ok(lettre_path)) => {
+            let _ = db.update_status(&job.id, "en_preparation");
+            let _ = send_tg_document(
+                tg_client,
+                tg_url,
+                chat_id,
+                &cv_path,
+                &format!("📄 CV ciblé ({}) — {} @ {}", analyse.langue.to_uppercase(), job.title, job.company),
+            )
+            .await;
+            let _ = send_tg_document(
+                tg_client,
+                tg_url,
+                chat_id,
+                &lettre_path,
+                &format!("✉️ Lettre de motivation ({}) — {} @ {}", analyse.langue.to_uppercase(), job.title, job.company),
+            )
+            .await;
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!(
+                    "✅ Dossier prêt (statut : en_preparation) !\nMots-clés ATS : {}\nLien officiel : {}",
+                    analyse.mots_cles_ats.join(", "),
+                    job.url
+                ),
+                None,
+            )
+            .await;
+        }
+        (cv_r, let_r) => {
+            let mut errs = Vec::new();
+            if let Err(e) = cv_r {
+                errs.push(format!("CV : {}", e));
+            }
+            if let Err(e) = let_r {
+                errs.push(format!("Lettre : {}", e));
+            }
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!("❌ Erreur lors de la génération PDF :\n{}", errs.join("\n")),
+                None,
+            )
+            .await;
+        }
+    }
+}
+
 /// Exécute un cycle complet de veille Phase 1 : collecte -> déduplication SQLite -> scoring /100 -> alertes Telegram.
 async fn run_scan_cycle(
     ctx: &CandidateContext,
@@ -363,9 +493,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     let scan_once = args.iter().any(|a| a == "--scan-once");
     let dry_run = args.iter().any(|a| a == "--dry-run");
+    let generate_top = args.iter().any(|a| a == "--generate-top");
+    let generate_arg = args
+        .iter()
+        .position(|a| a == "--generate")
+        .and_then(|idx| args.get(idx + 1).cloned());
 
     let ctx = context::load_context().map_err(|e| format!("Erreur contexte : {}", e))?;
     let db = JobDb::open(&ctx.base_dir)?;
+
+    if generate_top || generate_arg.is_some() {
+        let target_job = if let Some(id_str) = generate_arg {
+            if let Ok(row_id) = id_str.parse::<i64>() {
+                db.get_offer_by_id(row_id)?
+            } else {
+                db.get_by_id(&id_str)?
+            }
+        } else {
+            db.get_valid_offers(get_min_score() as i64, 1)?.into_iter().next()
+        };
+
+        let Some(job) = target_job else {
+            return Err("Aucune offre trouvée dans jobs.db pour la génération PDF.".into());
+        };
+
+        println!(
+            "Génération PDF Phase 2 pour [#{}] ({}/100) {} — {}",
+            job.row_id, job.score, job.title, job.company
+        );
+        let analyse = pdf_gen::analyser_offre(&job, &ctx.profil).await?;
+        println!(
+            "Analyse ATS ({}) : {}",
+            analyse.langue,
+            analyse.mots_cles_ats.join(", ")
+        );
+        let cv_path = pdf_gen::generer_cv_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
+        println!("CV généré : {}", cv_path.display());
+        let lettre_path =
+            pdf_gen::generer_lettre_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
+        println!("Lettre générée : {}", lettre_path.display());
+        let _ = db.update_status(&job.id, "en_preparation");
+        return Ok(());
+    }
 
     println!(
         "job_agent initialisé | contexte : {} | SQLite : {}",
@@ -490,14 +659,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     match text {
                         "/start" | "/help" => {
-                            let help = "💼 job_agent (Phase 1 — Veille & Scoring)\n\n\
+                            let help = "💼 job_agent (Phases 1 & 2 — Veille, Scoring & PDF Typst)\n\n\
                                 Commandes disponibles :\n\
                                 • /offres — Consulter et repêcher les offres validées ou écartées\n\
+                                • /generate <id> — Générer CV + lettre PDF pour une offre (#ID)\n\
                                 • /scan — Lancer une veille immédiate et scorer les nouvelles offres\n\
                                 • /keywords — Voir les requêtes et mots-clés extraits de ton contexte\n\
                                 • /stats — Voir les statistiques de la base SQLite\n\
                                 • /help — Afficher cette aide";
                             send_tg_message(&tg_client, &tg_url, &allowed_chat_id, help, None).await;
+                        }
+                        _ if text.starts_with("/generate") => {
+                            let arg = text.trim_start_matches("/generate").trim().trim_start_matches('#');
+                            if arg.is_empty() {
+                                send_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    &allowed_chat_id,
+                                    "Usage : /generate <id> (ex. /generate 1 — utilise /offres pour voir les #ID).",
+                                    None,
+                                )
+                                .await;
+                            } else {
+                                let found = if let Ok(row_id) = arg.parse::<i64>() {
+                                    db.get_offer_by_id(row_id).ok().flatten()
+                                } else {
+                                    db.get_by_id(arg).ok().flatten()
+                                };
+                                match found {
+                                    Some(job) => {
+                                        let fresh_ctx =
+                                            context::load_context().unwrap_or_else(|_| ctx.clone());
+                                        run_pdf_pipeline_and_notify(
+                                            &fresh_ctx,
+                                            &db,
+                                            &job,
+                                            &tg_client,
+                                            &tg_url,
+                                            &allowed_chat_id,
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        send_tg_message(
+                                            &tg_client,
+                                            &tg_url,
+                                            &allowed_chat_id,
+                                            &format!("Offre '{}' introuvable dans jobs.db.", arg),
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                         }
                         "/offres" => {
                             let (body, markup) = build_offers_dashboard(&db, get_min_score());
@@ -694,45 +908,116 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     if let Some((action, job_id)) = data.split_once(':') {
-                        let reply = match action {
-                            "apply" => {
-                                let _ = db.update_status(job_id, "en_preparation");
-                                match db.get_by_id(job_id) {
-                                    Ok(Some(job)) => format!(
-                                        "🚀 Offre marquée 'en_preparation' : {} — {}\nLien officiel : {}\n(La génération automatique des PDF Typst arrivera en Phase 2.)",
-                                        job.title, job.company, job.url
-                                    ),
-                                    _ => "🚀 Offre marquée 'en_preparation'.".to_string(),
+                        match action {
+                            "apply" => match db.get_by_id(job_id) {
+                                Ok(Some(job)) => {
+                                    let fresh_ctx =
+                                        context::load_context().unwrap_or_else(|_| ctx.clone());
+                                    run_pdf_pipeline_and_notify(
+                                        &fresh_ctx,
+                                        &db,
+                                        &job,
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                    )
+                                    .await;
                                 }
-                            }
+                                _ => {
+                                    send_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        "Offre introuvable dans la base locale.",
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            },
                             "save" => {
                                 let _ = db.update_status(job_id, "sauvegardee");
-                                "💾 Offre sauvegardée dans la base SQLite.".to_string()
+                                send_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    &allowed_chat_id,
+                                    "💾 Offre sauvegardée dans la base SQLite.",
+                                    None,
+                                )
+                                .await;
                             }
                             "ignore" => {
                                 let _ = db.update_status(job_id, "ignoree");
-                                "🗑️ Offre marquée comme ignorée (ne sera plus proposée).".to_string()
+                                send_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    &allowed_chat_id,
+                                    "🗑️ Offre marquée comme ignorée (ne sera plus proposée).",
+                                    None,
+                                )
+                                .await;
                             }
                             "detail" => match db.get_by_id(job_id) {
-                                Ok(Some(job)) => format!(
-                                    "🔍 Détail — {} ({})\nScore : {}/100 | Statut : {}\nLieu : {} | Salaire : {}\nPoints forts : {}\nÀ surveiller : {}\nAvis : {}\nLien : {}",
-                                    job.title,
-                                    job.company,
-                                    job.score,
-                                    job.status,
-                                    job.location,
-                                    job.salary,
-                                    job.matched_skills,
-                                    job.missing_skills,
-                                    job.score_reason,
-                                    job.url
-                                ),
-                                _ => "Offre introuvable dans la base locale.".to_string(),
+                                Ok(Some(job)) => {
+                                    let fresh_ctx =
+                                        context::load_context().unwrap_or_else(|_| ctx.clone());
+                                    send_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        &format!("🔍 Analyse ATS en cours pour [#{}] {}...", job.row_id, job.title),
+                                        None,
+                                    )
+                                    .await;
+                                    let reply = match pdf_gen::analyser_offre(&job, &fresh_ctx.profil).await {
+                                        Ok(a) => format!(
+                                            "🔍 Analyse ATS — [#{}] {} ({})\n\
+                                             Score : {}/100 | Langue : {} | Statut : {}\n\
+                                             Lieu : {} | Salaire : {}\n\n\
+                                             🏷️ Mots-clés ATS ({}) :\n{}\n\n\
+                                             📌 Exigences clés :\n• {}\n\n\
+                                             🎯 Angle recommandé :\n{}\n\n\
+                                             Lien : {}",
+                                            job.row_id,
+                                            job.title,
+                                            job.company,
+                                            job.score,
+                                            a.langue.to_uppercase(),
+                                            job.status,
+                                            job.location,
+                                            job.salary,
+                                            a.mots_cles_ats.len(),
+                                            a.mots_cles_ats.join(", "),
+                                            a.exigences_cles.join("\n• "),
+                                            a.angle_recommande,
+                                            job.url
+                                        ),
+                                        Err(e) => format!("❌ Erreur analyse ATS : {}", e),
+                                    };
+                                    send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &reply, None)
+                                        .await;
+                                }
+                                _ => {
+                                    send_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        "Offre introuvable dans la base locale.",
+                                        None,
+                                    )
+                                    .await;
+                                }
                             },
-                            _ => "Action inconnue.".to_string(),
-                        };
-
-                        send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &reply, None).await;
+                            _ => {
+                                send_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    &allowed_chat_id,
+                                    "Action inconnue.",
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }
             }

@@ -48,19 +48,31 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     }
 }
 
-/// Évalue une offre sur 100 avec le LLM configuré dans `.env`, ou via le scorer local en repli.
-pub async fn score_job(ctx: &CandidateContext, job: &RawJob) -> ScoreResult {
+/// Appelle le LLM configuré (`JOB_LLM_PROVIDER` = `ollama` ou `gemini`) et retourne
+/// un objet JSON brut nettoyé (sans balises `<think>`).
+pub async fn call_llm_json(system_prompt: &str, user_prompt: &str) -> Result<String, String> {
     let provider = env::var("JOB_LLM_PROVIDER")
         .unwrap_or_else(|_| "ollama".to_string())
         .to_lowercase();
 
-    let llm_attempt = if provider == "gemini" {
-        score_via_gemini(ctx, job).await
+    let raw = if provider == "gemini" {
+        call_gemini_raw(system_prompt, user_prompt).await?
     } else {
-        score_via_ollama(ctx, job).await
+        call_ollama_raw(system_prompt, user_prompt).await?
     };
 
-    match llm_attempt {
+    extract_json_object(&raw)
+        .map(|s| s.to_string())
+        .ok_or_else(|| "JSON introuvable dans la réponse du LLM".to_string())
+}
+
+/// Évalue une offre sur 100 avec le LLM configuré dans `.env`, ou via le scorer local en repli.
+pub async fn score_job(ctx: &CandidateContext, job: &RawJob) -> ScoreResult {
+    let (sys_prompt, user_prompt) = build_scoring_prompt(ctx, job);
+    match call_llm_json(&sys_prompt, &user_prompt)
+        .await
+        .and_then(|json_str| parse_llm_score(&json_str))
+    {
         Ok(res) => res,
         Err(err) => {
             eprintln!(
@@ -102,7 +114,7 @@ fn build_scoring_prompt(ctx: &CandidateContext, job: &RawJob) -> (String, String
     (system_prompt.to_string(), user_prompt)
 }
 
-async fn score_via_ollama(ctx: &CandidateContext, job: &RawJob) -> Result<ScoreResult, String> {
+async fn call_ollama_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, String> {
     let ollama_url = env::var("OLLAMA_URL")
         .unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
     let model = env::var("OLLAMA_MODEL")
@@ -112,9 +124,8 @@ async fn score_via_ollama(ctx: &CandidateContext, job: &RawJob) -> Result<ScoreR
         .and_then(|v| v.parse().ok())
         .unwrap_or(8192);
 
-    let (sys_prompt, user_prompt) = build_scoring_prompt(ctx, job);
     let client = Client::builder()
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -143,21 +154,19 @@ async fn score_via_ollama(ctx: &CandidateContext, job: &RawJob) -> Result<ScoreR
     }
 
     let data: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let raw = data["message"]["content"]
+    data["message"]["content"]
         .as_str()
-        .ok_or_else(|| "Réponse Ollama vide".to_string())?;
-
-    parse_llm_score(raw)
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Réponse Ollama vide".to_string())
 }
 
-async fn score_via_gemini(ctx: &CandidateContext, job: &RawJob) -> Result<ScoreResult, String> {
+async fn call_gemini_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, String> {
     let api_key = env::var("GEMINI_API_KEY")
         .map_err(|_| "GEMINI_API_KEY manquant dans .env".to_string())?;
     let model = env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
-    let (sys_prompt, user_prompt) = build_scoring_prompt(ctx, job);
 
     let client = Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -186,11 +195,10 @@ async fn score_via_gemini(ctx: &CandidateContext, job: &RawJob) -> Result<ScoreR
     }
 
     let data: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let raw = data["candidates"][0]["content"]["parts"][0]["text"]
+    data["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
-        .ok_or_else(|| "Réponse Gemini vide".to_string())?;
-
-    parse_llm_score(raw)
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Réponse Gemini vide".to_string())
 }
 
 fn parse_llm_score(raw: &str) -> Result<ScoreResult, String> {
