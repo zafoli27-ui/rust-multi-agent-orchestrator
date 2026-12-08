@@ -167,28 +167,44 @@ fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
     (text, markup)
 }
 
-fn job_inline_keyboard(job: &JobRecord, origin: Option<&str>) -> Value {
-    let suffix = origin.unwrap_or("alert");
+const OFFERS_PER_PAGE: usize = 5;
+
+fn format_offer_button_label(job: &JobRecord) -> String {
+    let badge = if job.score >= 85 {
+        "🔥"
+    } else if job.score >= 70 {
+        "⭐"
+    } else {
+        "📌"
+    };
+    let short_title = truncate_chars(&job.title, 22);
+    let short_company = truncate_chars(&job.company, 16);
+    let label = format!("{} {}% | {} • {}", badge, job.score, short_title, short_company);
+    truncate_chars(&label, 48)
+}
+
+fn job_inline_keyboard(job: &JobRecord, origin: Option<&str>, page: usize) -> Value {
+    let origin_tag = origin.unwrap_or("alert");
     let mut rows = vec![
         json!([
             { "text": "✅ Postuler", "callback_data": format!("apply:{}", job.id) },
             { "text": "🔗 Voir l'offre", "url": job.url }
         ]),
         json!([
-            { "text": "💾 Sauvegarder", "callback_data": format!("save:{}:{}", job.id, suffix) },
+            { "text": "💾 Sauvegarder", "callback_data": format!("save:{}:{}:{}", job.id, origin_tag, page) },
             { "text": "🔍 Analyser", "callback_data": format!("detail:{}", job.id) },
-            { "text": "❌ Ignorer", "callback_data": format!("ignore:{}:{}", job.id, suffix) }
+            { "text": "❌ Ignorer", "callback_data": format!("ignore:{}:{}:{}", job.id, origin_tag, page) }
         ]),
     ];
 
     let mut nav_row = Vec::new();
     if let Some(orig) = origin {
         let back_cb = match orig {
-            "rejected" => "offers:rejected",
-            "valid" => "offers:valid",
-            _ => "offers:menu",
+            "rejected" => format!("offers:rejected:{}", page),
+            "valid" => format!("offers:valid:{}", page),
+            _ => "offers:menu".to_string(),
         };
-        nav_row.push(json!({ "text": "⬅️ Retour", "callback_data": back_cb }));
+        nav_row.push(json!({ "text": "⬅️ Retour à la liste", "callback_data": back_cb }));
     }
     nav_row.push(json!({ "text": "🏠 Menu principal", "callback_data": "menu:main" }));
     rows.push(Value::Array(nav_row));
@@ -213,8 +229,8 @@ fn build_offers_dashboard(db: &JobDb, min_score: i32) -> (String, Value) {
     let markup = json!({
         "inline_keyboard": [
             [
-                { "text": format!("✅ Offres validées ({})", valid_count), "callback_data": "offers:valid" },
-                { "text": format!("❌ Offres écartées ({})", rejected_count), "callback_data": "offers:rejected" }
+                { "text": format!("✅ Offres validées ({})", valid_count), "callback_data": "offers:valid:0" },
+                { "text": format!("❌ Offres écartées ({})", rejected_count), "callback_data": "offers:rejected:0" }
             ],
             [
                 { "text": "🔄 Actualiser", "callback_data": "offers:menu" },
@@ -228,16 +244,16 @@ fn build_offers_dashboard(db: &JobDb, min_score: i32) -> (String, Value) {
 
 fn build_offers_list_view(
     heading: &str,
-    offers: &[JobRecord],
+    all_offers: &[JobRecord],
     origin: &str,
+    requested_page: usize,
 ) -> (String, Value) {
-    let refresh_cb = if origin == "rejected" {
-        "offers:rejected"
-    } else {
-        "offers:valid"
-    };
+    let total = all_offers.len();
+    let total_pages = total.div_ceil(OFFERS_PER_PAGE).max(1);
+    let page = requested_page.min(total_pages - 1);
+    let refresh_cb = format!("offers:{}:{}", origin, page);
 
-    if offers.is_empty() {
+    if total == 0 {
         let text = format!(
             "{}\n\nAucune offre dans cette catégorie pour le moment.\n\n🕒 Mis à jour : {}",
             heading,
@@ -247,9 +263,7 @@ fn build_offers_list_view(
             "inline_keyboard": [
                 [
                     { "text": "🔄 Actualiser", "callback_data": refresh_cb },
-                    { "text": "⬅️ Retour", "callback_data": "offers:menu" }
-                ],
-                [
+                    { "text": "⬅️ Retour", "callback_data": "offers:menu" },
                     { "text": "🏠 Menu principal", "callback_data": "menu:main" }
                 ]
             ]
@@ -257,40 +271,47 @@ fn build_offers_list_view(
         return (text, markup);
     }
 
-    let mut lines = vec![heading.to_string(), String::new()];
-    for job in offers {
-        let short_title = truncate_chars(&job.title, 48);
-        let short_company = truncate_chars(&job.company, 32);
-        let short_loc = truncate_chars(&job.location, 28);
-        let short_reason = truncate_chars(&job.score_reason, 110);
+    let start = page * OFFERS_PER_PAGE;
+    let end = (start + OFFERS_PER_PAGE).min(total);
+    let page_offers = &all_offers[start..end];
 
-        lines.push(format!(
-            "[#{}] {}/100 — {} @ {} ({}) [{}]\n↳ Résumé IA : {}",
-            job.row_id, job.score, short_title, short_company, short_loc, job.status, short_reason
-        ));
-    }
-    lines.push(format!("🕒 Mis à jour : {}", now_hms()));
+    let text = format!(
+        "{}\n{} offre(s) • Page {}/{}\n\n\
+         Sélectionne une offre ci-dessous pour voir le détail et postuler :\n\n\
+         🕒 Mis à jour : {}",
+        heading,
+        total,
+        page + 1,
+        total_pages,
+        now_hms()
+    );
 
-    let text = truncate_chars(&lines.join("\n\n"), 3900);
-
+    // 1 bouton descriptif pleine largeur par offre (5 max par page)
     let mut rows: Vec<Value> = Vec::new();
-    for chunk in offers.chunks(3) {
-        let row: Vec<Value> = chunk
-            .iter()
-            .map(|job| {
-                json!({
-                    "text": format!("🔍 #{}", job.row_id),
-                    "callback_data": format!("offer_open:{}:{}", job.row_id, origin)
-                })
-            })
-            .collect();
-        rows.push(Value::Array(row));
+    for job in page_offers {
+        rows.push(json!([
+            {
+                "text": format_offer_button_label(job),
+                "callback_data": format!("offer_open:{}:{}:{}", job.row_id, origin, page)
+            }
+        ]));
     }
+
+    // Barre de pagination si plus de 5 offres
+    if total_pages > 1 {
+        let prev_page = page.saturating_sub(1);
+        let next_page = (page + 1).min(total_pages - 1);
+        rows.push(json!([
+            { "text": "⬅️ Préc.", "callback_data": format!("offers:{}:{}", origin, prev_page) },
+            { "text": format!("{}/{}", page + 1, total_pages), "callback_data": refresh_cb },
+            { "text": "Suiv. ➡️", "callback_data": format!("offers:{}:{}", origin, next_page) }
+        ]));
+    }
+
+    // Barre de navigation fixe en bas
     rows.push(json!([
         { "text": "🔄 Actualiser", "callback_data": refresh_cb },
-        { "text": "⬅️ Retour", "callback_data": "offers:menu" }
-    ]));
-    rows.push(json!([
+        { "text": "⬅️ Retour", "callback_data": "offers:menu" },
         { "text": "🏠 Menu principal", "callback_data": "menu:main" }
     ]));
 
@@ -636,7 +657,7 @@ async fn run_scan_cycle(
                 tg_url,
                 chat_id,
                 &msg,
-                Some(job_inline_keyboard(job, None)),
+                Some(job_inline_keyboard(job, None, 0)),
             )
             .await;
             let _ = db.mark_notified(&job.id);
@@ -1142,11 +1163,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if data == "offers:valid" {
+                    if data == "offers:valid" || data.starts_with("offers:valid:") {
+                        let page = data
+                            .strip_prefix("offers:valid:")
+                            .and_then(|p| p.parse::<usize>().ok())
+                            .unwrap_or(0);
                         let min_score = get_min_score();
-                        let offers = db.get_valid_offers(min_score as i64, 10).unwrap_or_default();
+                        let offers = db.get_valid_offers(min_score as i64, 100).unwrap_or_default();
                         let heading = format!("✅ Offres validées (score >= {}/100)", min_score);
-                        let (body, markup) = build_offers_list_view(&heading, &offers, "valid");
+                        let (body, markup) = build_offers_list_view(&heading, &offers, "valid", page);
                         edit_tg_message(
                             &tg_client,
                             &tg_url,
@@ -1159,13 +1184,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if data == "offers:rejected" {
+                    if data == "offers:rejected" || data.starts_with("offers:rejected:") {
+                        let page = data
+                            .strip_prefix("offers:rejected:")
+                            .and_then(|p| p.parse::<usize>().ok())
+                            .unwrap_or(0);
                         let min_score = get_min_score();
                         let offers = db
-                            .get_rejected_offers(min_score as i64, 10)
+                            .get_rejected_offers(min_score as i64, 100)
                             .unwrap_or_default();
                         let heading = format!("❌ Offres écartées (score < {}/100)", min_score);
-                        let (body, markup) = build_offers_list_view(&heading, &offers, "rejected");
+                        let (body, markup) =
+                            build_offers_list_view(&heading, &offers, "rejected", page);
                         edit_tg_message(
                             &tg_client,
                             &tg_url,
@@ -1182,6 +1212,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut parts = rest.split(':');
                         let row_id = parts.next().and_then(|s| s.parse::<i64>().ok());
                         let origin = parts.next().unwrap_or("valid");
+                        let page = parts
+                            .next()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
 
                         if let Some(id_num) = row_id {
                             if let Ok(Some(job)) = db.get_offer_by_id(id_num) {
@@ -1192,7 +1226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &allowed_chat_id,
                                     message_id,
                                     &body,
-                                    Some(job_inline_keyboard(&job, Some(origin))),
+                                    Some(job_inline_keyboard(&job, Some(origin), page)),
                                 )
                                 .await;
                                 continue;
@@ -1216,10 +1250,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     if let Some((action, rest)) = data.split_once(':') {
-                        let (job_id, origin_opt) = match rest.split_once(':') {
-                            Some((id_part, orig)) => (id_part, if orig == "alert" { None } else { Some(orig) }),
-                            None => (rest, None),
+                        let mut parts = rest.split(':');
+                        let job_id = parts.next().unwrap_or(rest);
+                        let origin_opt = match parts.next() {
+                            Some("alert") | None => None,
+                            Some(o) => Some(o),
                         };
+                        let page = parts
+                            .next()
+                            .and_then(|p| p.parse::<usize>().ok())
+                            .unwrap_or(0);
 
                         match action {
                             "apply" => match db.get_by_id(job_id) {
@@ -1260,7 +1300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &allowed_chat_id,
                                         message_id,
                                         &body,
-                                        Some(job_inline_keyboard(&job, origin_opt)),
+                                        Some(job_inline_keyboard(&job, origin_opt, page)),
                                     )
                                     .await;
                                 }
@@ -1278,7 +1318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &allowed_chat_id,
                                         message_id,
                                         &body,
-                                        Some(job_inline_keyboard(&job, origin_opt)),
+                                        Some(job_inline_keyboard(&job, origin_opt, page)),
                                     )
                                     .await;
                                 }
