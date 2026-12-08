@@ -482,8 +482,87 @@ async fn fetch_guichet_emplois_qc(client: &Client, query: &str) -> Result<Vec<Ra
     Ok(jobs)
 }
 
+/// Encode un texte pour paramètre de requête URL (`skwd=...`).
+pub fn url_encode_query(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.trim().as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{:02X}", other)),
+        }
+    }
+    out
+}
+
+/// Construit une URL de recherche Jobillico valide en dernier recours (jamais de lien mort `#`).
+pub fn build_jobillico_search_url(title: &str, company: &str) -> String {
+    let query = if company.is_empty() || company == "Employeur non précisé" {
+        title.to_string()
+    } else {
+        format!("{} {}", title, company)
+    };
+    format!(
+        "https://www.jobillico.com/recherche-emploi?skwd={}&l=Montr%C3%A9al",
+        url_encode_query(&query)
+    )
+}
+
+/// Normalise une URL Jobillico (fiche directe `/fr/offre-d-emploi/...` ou `/voir-offre/...`,
+/// lien partenaire `data-partner-redirect-link`, ou repli recherche valide).
+fn resolve_jobillico_url(
+    raw_href: &str,
+    partner_link: Option<&str>,
+    title: &str,
+    company: &str,
+) -> String {
+    let href = raw_href.trim();
+    let href_lower = href.to_lowercase();
+    let href_invalid = href.is_empty()
+        || href == "#"
+        || href.starts_with('#')
+        || href_lower.starts_with("javascript:");
+
+    if !href_invalid {
+        let clean = href.split('?').next().unwrap_or(href).trim();
+        let candidate = if clean.starts_with("https://") || clean.starts_with("http://") {
+            clean.to_string()
+        } else if clean.starts_with('/') {
+            format!("https://www.jobillico.com{}", clean)
+        } else {
+            String::new()
+        };
+
+        if (candidate.starts_with("https://www.jobillico.com/fr/offre-d-emploi/")
+            || candidate.starts_with("https://www.jobillico.com/en/job-offer/")
+            || candidate.starts_with("https://www.jobillico.com/voir-offre/"))
+            && !candidate.ends_with('#')
+        {
+            return candidate;
+        }
+    }
+
+    if let Some(partner) = partner_link {
+        let p = partner.trim().replace("&amp;", "&");
+        let p_lower = p.to_lowercase();
+        let is_tracker = p_lower.contains("click.appcast.io")
+            || p_lower.contains("doubleclick.")
+            || p_lower.contains("adclick");
+        if (p.starts_with("https://") || p.starts_with("http://"))
+            && !p.ends_with('#')
+            && !is_tracker
+        {
+            return p;
+        }
+    }
+
+    build_jobillico_search_url(title, company)
+}
+
 /// Collecte publique sur Jobillico (Montréal / Rive-Sud / Québec — sans CAPTCHA).
-async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJob>, String> {
+pub async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJob>, String> {
     let resp = client
         .get("https://www.jobillico.com/recherche-emploi")
         .query(&[("skwd", query), ("l", "Montréal")])
@@ -500,10 +579,12 @@ async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJob>,
         r#"(?s)<header class="[^"]*v2-se-card__head">(.*?)</header>(.*?)<li class="list__item v2-se-card__meta__item v2-se-card__meta__item--fav">"#,
     )
     .expect("regex valide");
-    let re_title_link = Regex::new(
-        r#"(?s)<h2 class="v2-se-card__title[^"]*">\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#,
-    )
-    .expect("regex valide");
+    let re_title_anchor =
+        Regex::new(r#"(?s)<h2 class="v2-se-card__title[^"]*">\s*<a([^>]*)>(.*?)</a>"#)
+            .expect("regex valide");
+    let re_href = Regex::new(r#"href="([^"]*)""#).expect("regex valide");
+    let re_partner =
+        Regex::new(r#"data-partner-redirect-link="([^"]*)""#).expect("regex valide");
     let re_company = Regex::new(r#"(?s)<h3 class="v2-se-card__company"[^>]*>(.*?)</h3>"#)
         .expect("regex valide");
     let re_desc = Regex::new(r#"(?s)<p class="v2-se-card__desc[^"]*">(.*?)</p>"#)
@@ -524,17 +605,11 @@ async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJob>,
             continue;
         }
 
-        let Some(tl) = re_title_link.captures(head) else {
+        let Some(ta) = re_title_anchor.captures(head) else {
             continue;
         };
-        let href_raw = tl[1].trim();
-        let clean_href = href_raw.split('?').next().unwrap_or(href_raw);
-        let url = if clean_href.starts_with("http") {
-            clean_href.to_string()
-        } else {
-            format!("https://www.jobillico.com{}", clean_href)
-        };
-        let title = clean_html(&tl[2]);
+        let attrs = &ta[1];
+        let title = clean_html(&ta[2]);
         if title.is_empty() {
             continue;
         }
@@ -544,6 +619,17 @@ async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJob>,
             .map(|c| clean_html(&c[1]))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Employeur non précisé".to_string());
+
+        let raw_href = re_href
+            .captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
+        let partner_link = re_partner
+            .captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim());
+        let url = resolve_jobillico_url(raw_href, partner_link, &title, &company);
 
         let desc_snippet = re_desc
             .captures(body)

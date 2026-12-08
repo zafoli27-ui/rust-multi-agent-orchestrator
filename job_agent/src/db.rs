@@ -145,7 +145,62 @@ impl JobDb {
                 );
             }
         }
+        if let Ok(repaired) = db.repair_jobillico_urls() {
+            if repaired > 0 {
+                println!(
+                    "[db] Réparation des liens Jobillico au démarrage : {} URL(s) corrigée(s).",
+                    repaired
+                );
+            }
+        }
         Ok(db)
+    }
+
+    /// Répare les URLs Jobillico invalides, relatives ou terminant par `#` déjà présentes dans `jobs.db`.
+    pub fn repair_jobillico_urls(&self) -> Result<usize, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, title, company, url FROM jobs WHERE source = 'Jobillico'",
+        )?;
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let now = Utc::now().to_rfc3339();
+        let mut repaired = 0usize;
+
+        for (row_id, title, company, url) in rows {
+            let trimmed = url.trim();
+            let is_valid_direct = (trimmed.starts_with("https://www.jobillico.com/fr/offre-d-emploi/")
+                || trimmed.starts_with("https://www.jobillico.com/en/job-offer/")
+                || trimmed.starts_with("https://www.jobillico.com/voir-offre/")
+                || trimmed.starts_with("https://www.jobillico.com/recherche-emploi?")
+                || (trimmed.starts_with("https://")
+                    && !trimmed.starts_with("https://www.jobillico.com#")
+                    && trimmed != "https://www.jobillico.com"))
+                && !trimmed.ends_with('#')
+                && !trimmed.to_lowercase().starts_with("javascript:");
+
+            if is_valid_direct {
+                continue;
+            }
+
+            let fixed = if trimmed.starts_with('/') && !trimmed.starts_with("/#") {
+                let clean = trimmed.split('?').next().unwrap_or(trimmed);
+                format!("https://www.jobillico.com{}", clean)
+            } else {
+                crate::collector::build_jobillico_search_url(&title, &company)
+            };
+
+            self.conn.execute(
+                "UPDATE jobs SET url = ?1, updated_at = ?2 WHERE rowid = ?3",
+                params![fixed, now, row_id],
+            )?;
+            repaired += 1;
+        }
+
+        Ok(repaired)
     }
 
     /// Rétrograde (`score = 20`, `status = 'ignoree'`) les offres déjà enregistrées en base

@@ -517,6 +517,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scan_once = args.iter().any(|a| a == "--scan-once");
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let list_offers = args.iter().any(|a| a == "--list-offers");
+    let test_jobillico = args.iter().any(|a| a == "--test-jobillico");
     let generate_top = args.iter().any(|a| a == "--generate-top");
     let generate_arg = args
         .iter()
@@ -525,6 +526,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ctx = context::load_context().map_err(|e| format!("Erreur contexte : {}", e))?;
     let db = JobDb::open(&ctx.base_dir)?;
+
+    if test_jobillico {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .build()?;
+        let jobs = collector::fetch_jobillico_qc(&client, "analyste cybersécurité").await?;
+        println!("Test Jobillico : {} offre(s) extraite(s)", jobs.len());
+        for job in jobs.iter().take(6) {
+            let status = match client.get(&job.url).send().await {
+                Ok(r) => r.status().as_u16().to_string(),
+                Err(e) => format!("ERR({})", e),
+            };
+            println!(
+                "  [HTTP {}] {} @ {} ({})\n    -> {}",
+                status, job.title, job.company, job.location, job.url
+            );
+        }
+        return Ok(());
+    }
 
     if list_offers {
         let min_score = get_min_score() as i64;
