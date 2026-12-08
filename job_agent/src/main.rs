@@ -343,7 +343,7 @@ async fn run_pdf_pipeline_and_notify(
         }
     };
 
-    let cv_res = pdf_gen::generer_cv_pdf(&ctx.base_dir, job, &analyse, &ctx.profil).await;
+    let cv_res = pdf_gen::generer_cv_pdf(&ctx.base_dir, db, job, &analyse).await;
     let lettre_res = pdf_gen::generer_lettre_pdf(&ctx.base_dir, job, &analyse, &ctx.profil).await;
 
     match (cv_res, lettre_res) {
@@ -351,11 +351,14 @@ async fn run_pdf_pipeline_and_notify(
             let _ = db.update_status(&job.id, "en_preparation");
             let cv_status_note = if cv_sel.reused {
                 format!(
-                    "♻️ CV existant réutilisé sans régénération ({} — adéquation {}/100)",
-                    cv_sel.source_label, cv_sel.fit_score
+                    "♻️ CV existant réutilisé ({}) — correspondance {} %",
+                    cv_sel.source_filename, cv_sel.match_pct
                 )
             } else {
-                "📄 Nouveau CV ciblé généré".to_string()
+                format!(
+                    "📄 Nouveau CV ciblé généré ({} | famille : {})",
+                    cv_sel.source_filename, cv_sel.famille_poste
+                )
             };
             let _ = send_tg_document(
                 tg_client,
@@ -513,6 +516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     let scan_once = args.iter().any(|a| a == "--scan-once");
     let dry_run = args.iter().any(|a| a == "--dry-run");
+    let list_offers = args.iter().any(|a| a == "--list-offers");
     let generate_top = args.iter().any(|a| a == "--generate-top");
     let generate_arg = args
         .iter()
@@ -521,6 +525,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ctx = context::load_context().map_err(|e| format!("Erreur contexte : {}", e))?;
     let db = JobDb::open(&ctx.base_dir)?;
+
+    if list_offers {
+        let min_score = get_min_score() as i64;
+        let valid = db.get_valid_offers(min_score, 20)?;
+        let rejected = db.get_rejected_offers(min_score, 20)?;
+        println!("=== Offres validées ({}) ===", valid.len());
+        for j in valid {
+            println!("  [#{}] {}/100 — {} @ {} ({}) [{}]", j.row_id, j.score, j.title, j.company, j.location, j.status);
+        }
+        println!("=== Offres écartées ({}) ===", rejected.len());
+        for j in rejected {
+            println!("  [#{}] {}/100 — {} @ {} ({}) [{}]", j.row_id, j.score, j.title, j.company, j.location, j.status);
+        }
+        return Ok(());
+    }
 
     if generate_top || generate_arg.is_some() {
         let target_job = if let Some(id_str) = generate_arg {
@@ -547,16 +566,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             analyse.langue,
             analyse.mots_cles_ats.join(", ")
         );
-        let cv_sel = pdf_gen::generer_cv_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
+        let cv_sel = pdf_gen::generer_cv_pdf(&ctx.base_dir, &db, &job, &analyse).await?;
         if cv_sel.reused {
             println!(
-                "CV réutilisé sans régénération ({} — adéquation {}/100) : {}",
-                cv_sel.source_label,
-                cv_sel.fit_score,
+                "♻️ CV existant réutilisé ({}) — correspondance {} % (famille : {}) -> {}",
+                cv_sel.source_filename,
+                cv_sel.match_pct,
+                cv_sel.famille_poste,
                 cv_sel.path.display()
             );
         } else {
-            println!("Nouveau CV généré : {}", cv_sel.path.display());
+            println!(
+                "Nouveau CV généré (famille : {}) : {}",
+                cv_sel.famille_poste,
+                cv_sel.path.display()
+            );
         }
         let lettre_path =
             pdf_gen::generer_lettre_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;

@@ -54,7 +54,7 @@
 
 #let section_header(title) = {
   v(0.75em)
-  block(breakable: false, width: 100%)[
+  block(breakable: false, sticky: true, width: 100%)[
     #text(size: 10pt, weight: "bold", fill: primary, tracking: 0.6pt)[#title]
     #v(-0.45em)
     #line(length: 100%, stroke: 0.9pt + primary)

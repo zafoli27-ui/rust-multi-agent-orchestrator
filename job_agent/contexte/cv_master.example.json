@@ -1,0 +1,61 @@
+{
+  "langue": "fr",
+  "identite": {
+    "nom": "Prénom Nom",
+    "titre": "Titre professionnel ciblé | Domaine clé",
+    "localisation": "Ville, Province/Région, Pays",
+    "courriel": "prenom.nom@exemple.com",
+    "telephone": "(514) 000-0000",
+    "liens": ""
+  },
+  "resume": "Copiez ce fichier en cv_master.json dans job_agent/contexte/ et remplacez par votre résumé professionnel réel (3 à 4 lignes).",
+  "competences": [
+    {
+      "domaine": "Domaine technique 1",
+      "elements": [
+        "Compétence A",
+        "Compétence B",
+        "Outil C"
+      ]
+    },
+    {
+      "domaine": "Domaine technique 2",
+      "elements": [
+        "Compétence D",
+        "Compétence E"
+      ]
+    }
+  ],
+  "experiences": [
+    {
+      "poste": "Intitulé du poste",
+      "entreprise": "Nom de l'entreprise",
+      "dates": "Mois Année – Mois Année",
+      "lieu": "Ville, Province",
+      "puces": [
+        "Réalisation ou responsabilité concrète 1.",
+        "Réalisation ou responsabilité concrète 2."
+      ]
+    }
+  ],
+  "formations": [
+    {
+      "diplome": "Diplôme obtenu ou en cours",
+      "etablissement": "Université / Cégep / École",
+      "dates": "Année – Année",
+      "details": "Spécialisation, certificats ou moyenne cumulative."
+    }
+  ],
+  "projets": [
+    {
+      "nom": "Projet technique pertinent",
+      "puces": [
+        "Description concrète du projet et des technologies utilisées."
+      ]
+    }
+  ],
+  "informations": [
+    "Langues : Français (langue maternelle), Anglais (professionnel).",
+    "Mobilité et disponibilité : Disponible dans votre région (télétravail, hybride ou présentiel)."
+  ]
+}

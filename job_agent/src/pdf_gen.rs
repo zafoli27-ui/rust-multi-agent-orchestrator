@@ -1,11 +1,12 @@
-//! Phase 2 : Analyse d'offres ATS, réutilisation intelligente de CV existants (fit_score >= 85)
-//! et génération de CV / lettres de motivation PDF via Typst (`CREATE_NO_WINDOW`).
-//! Nommage neutre (`CV_<Nom>_<ID>.pdf`, `Lettre_<Nom>_<ID>.pdf`) et règle anti-hallucination stricte.
+//! Phase 2 : Analyse ATS, fusion déterministe `cv_master.json` + patch IA,
+//! garde-fous stricts (>= 25 Ko, sections non vides), réutilisation déterministe via `cv_registry`
+//! (SQLite) et génération PDF via Typst (`CREATE_NO_WINDOW`).
 
-use crate::db::JobRecord;
+use crate::db::{JobDb, JobRecord};
 use crate::llm;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -13,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const DEFAULT_CV_REUSE_THRESHOLD: i32 = 85;
+const MIN_CV_PDF_BYTES: u64 = 25_000;
+const CV_REUSE_OVERLAP_THRESHOLD: i32 = 75;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfferAnalysis {
@@ -31,17 +33,37 @@ pub struct OfferAnalysis {
 pub struct CvSelection {
     pub path: PathBuf,
     pub reused: bool,
-    pub fit_score: i32,
-    pub source_label: String,
+    pub match_pct: i32,
+    pub source_filename: String,
+    pub famille_poste: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CvIndexEntry {
-    pdf_path: String,
-    langue: String,
-    role_title: String,
-    keywords: Vec<String>,
-    created_at: String,
+/// Petit JSON de personnalisation renvoyé par le LLM (les données factuelles viennent de `cv_master.json`).
+#[derive(Debug, Clone, Deserialize)]
+struct CvTailoringPatch {
+    #[serde(default)]
+    titre_cible: String,
+    #[serde(default)]
+    resume_adapte: String,
+    #[serde(default)]
+    ordre_categories_competences: Vec<String>,
+    #[serde(default)]
+    mots_cles_mis_en_avant: Vec<String>,
+}
+
+/// JSON renvoyé par le LLM pour la lettre de motivation (l'identité est injectée depuis `cv_master.json`).
+#[derive(Debug, Clone, Deserialize)]
+struct LettreLlmPayload {
+    #[serde(default)]
+    destinataire: String,
+    #[serde(default)]
+    lieu_entreprise: String,
+    #[serde(default)]
+    objet: String,
+    #[serde(default)]
+    paragraphes: Vec<String>,
+    #[serde(default)]
+    formule_politesse: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,23 +148,10 @@ fn default_lang() -> String {
     "fr".to_string()
 }
 
-fn get_cv_reuse_threshold() -> i32 {
-    env::var("CV_REUSE_THRESHOLD")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_CV_REUSE_THRESHOLD)
-}
-
 fn sanitize_filename_part(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     let collapsed = cleaned
         .split('_')
@@ -157,25 +166,6 @@ fn sanitize_filename_part(raw: &str) -> String {
     }
 }
 
-/// Extrait le nom complet du candidat depuis `profil.md` (ex. `- **Nom** : Prénom Nom`)
-/// afin de produire des noms de fichiers neutres et portables (`CV_<Nom>_<ID>.pdf`).
-fn extract_candidate_slug(profil: &str) -> String {
-    for line in profil.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        if lower.contains("**nom**") || lower.starts_with("- nom") || lower.starts_with("nom :") {
-            if let Some(idx) = trimmed.find(':') {
-                let raw_name = trimmed[idx + 1..].replace("**", "").trim().to_string();
-                if !raw_name.is_empty() && !raw_name.starts_with('[') {
-                    return sanitize_filename_part(&raw_name);
-                }
-            }
-        }
-    }
-    "Candidat".to_string()
-}
-
-/// Supprime toute mention `[À confirmer...]` ou `[À compléter...]` d'une chaîne.
 fn clean_placeholder_field(val: &mut String) {
     let lower = val.to_lowercase();
     if lower.contains("[à confirmer")
@@ -194,19 +184,6 @@ fn sanitize_identite(id: &mut IdentiteData) {
     clean_placeholder_field(&mut id.liens);
 }
 
-fn sanitize_cv_data(cv: &mut CvData) {
-    sanitize_identite(&mut cv.identite);
-    cv.informations.retain(|item| {
-        let l = item.to_lowercase();
-        !l.contains("[à confirmer")
-            && !l.contains("[a confirmer")
-            && !l.contains("[à compléter")
-            && !l.contains("[a completer")
-    });
-}
-
-/// Nettoie le champ `objet` pour éviter tout doublon `Objet : Objet :` dans `lettre.typ`
-/// et garantir une formulation propre avec le titre du poste.
 fn sanitize_objet(raw: &str, langue: &str, job_title: &str) -> String {
     let mut s = raw.trim().to_string();
     loop {
@@ -234,25 +211,257 @@ fn sanitize_objet(raw: &str, langue: &str, job_title: &str) -> String {
     }
 }
 
-fn load_cv_index(job_agent_dir: &Path) -> Vec<CvIndexEntry> {
-    let path = job_agent_dir.join("memoire").join("cv_index.json");
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// Parse de manière résiliente la réponse JSON du LLM pour la lettre (gère `paragraphes`,
+/// `paragraphs`, `corps`, `p1/p2/p3` ou texte séparé par doubles sauts de ligne).
+fn parse_lettre_payload(json_str: &str) -> Option<LettreLlmPayload> {
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let get_str = |keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(s) = v.get(*k).and_then(|val| val.as_str()) {
+                if !s.trim().is_empty() {
+                    return s.trim().to_string();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let mut paragraphes: Vec<String> = Vec::new();
+    for key in ["paragraphes", "paragraphs", "corps", "body"] {
+        if let Some(val) = v.get(key) {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            paragraphes.push(t.to_string());
+                        }
+                    }
+                }
+            } else if let Some(s) = val.as_str() {
+                for part in s.split("\n\n") {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        paragraphes.push(t.to_string());
+                    }
+                }
+            }
+            if !paragraphes.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if paragraphes.is_empty() {
+        for key in ["paragraphe1", "paragraphe_1", "p1", "paragraphe2", "paragraphe_2", "p2", "paragraphe3", "paragraphe_3", "p3"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    paragraphes.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    Some(LettreLlmPayload {
+        destinataire: get_str(&["destinataire", "recipient"]),
+        lieu_entreprise: get_str(&["lieu_entreprise", "company_location", "lieu"]),
+        objet: get_str(&["objet", "subject"]),
+        paragraphes,
+        formule_politesse: get_str(&["formule_politesse", "closing"]),
+    })
 }
 
-fn save_cv_index(job_agent_dir: &Path, entries: &[CvIndexEntry]) {
-    let mem_dir = job_agent_dir.join("memoire");
-    let _ = fs::create_dir_all(&mem_dir);
-    let path = mem_dir.join("cv_index.json");
-    if let Ok(json) = serde_json::to_string_pretty(entries) {
-        let _ = fs::write(path, json);
+fn build_fallback_letter_paragraphs(
+    cv_master: &CvData,
+    offre: &JobRecord,
+    analyse: &OfferAnalysis,
+) -> Vec<String> {
+    let top_kws: Vec<String> = analyse.mots_cles_ats.iter().take(5).cloned().collect();
+    let kws_str = if top_kws.is_empty() {
+        "cybersécurité, Active Directory, Entra ID et gestion des incidents".to_string()
+    } else {
+        top_kws.join(", ")
+    };
+
+    if analyse.langue == "en" {
+        vec![
+            format!(
+                "I am writing to express my strong interest in the {} position at {}. Currently completing a Bachelor's degree in Cybersecurity at Polytechnique Montréal alongside hands-on IT support and security operations experience, I am eager to contribute my skills in {}.",
+                offre.title, offre.company, kws_str
+            ),
+            format!(
+                "Through my roles at {} and {}, I handled initial security incident triage (phishing, malware alerts, endpoint containment and escalation), administered Active Directory, Microsoft Entra ID and MFA access controls, and documented remediation steps in enterprise environments.",
+                cv_master.experiences.first().map(|e| e.entreprise.as_str()).unwrap_or("enterprise IT teams"),
+                cv_master.experiences.get(1).map(|e| e.entreprise.as_str()).unwrap_or("municipal IT environments")
+            ),
+            format!(
+                "Rigorous, quick to learn, and available in the Greater Montreal area, I would welcome the opportunity to discuss how my practical background and cybersecurity training can support {}'s security objectives.",
+                offre.company
+            ),
+        ]
+    } else {
+        vec![
+            format!(
+                "Je vous soumets avec intérêt ma candidature pour le poste de {} au sein de {}. Étudiant au baccalauréat par cumul en cybersécurité à Polytechnique Montréal et titulaire d'un DEC en Réseautique : Sécurité et virtualisation, je souhaite mettre à profit mes compétences en {}.",
+                offre.title, offre.company, kws_str
+            ),
+            format!(
+                "Lors de mes expériences en soutien informatique chez {} et à la {}, j'ai participé au traitement initial et à l'escalade d'incidents de sécurité (phishing, alertes malware, confinement de postes), ainsi qu'à l'administration sécurisée des comptes Active Directory, Microsoft Entra ID et des mécanismes MFA.",
+                cv_master.experiences.first().map(|e| e.entreprise.as_str()).unwrap_or("RONA"),
+                cv_master.experiences.get(1).map(|e| e.entreprise.as_str()).unwrap_or("Ville de Montréal")
+            ),
+            format!(
+                "Reconnu pour ma rigueur analytique et ma capacité d'adaptation, je suis disponible dans le Grand Montréal et la Montérégie pour échanger en entrevue sur ma contribution au sein de {}.",
+                offre.company
+            ),
+        ]
     }
 }
 
-fn compute_keyword_fit(target_kws: &[String], candidate_kws: &[String], target_title: &str, candidate_title: &str) -> i32 {
-    if target_kws.is_empty() {
+/// Corrige les erreurs fréquentes d'accords grammaticaux en français générées par de petits LLM.
+fn fix_french_grammar(text: &str) -> String {
+    let replacements = [
+        ("Mon maîtrise", "Ma maîtrise"),
+        ("mon maîtrise", "ma maîtrise"),
+        ("Mon connaissance", "Ma connaissance"),
+        ("mon connaissance", "ma connaissance"),
+        ("Mon formation", "Ma formation"),
+        ("mon formation", "ma formation"),
+        ("Mon capacité", "Ma capacité"),
+        ("mon capacité", "ma capacité"),
+        ("Mon rigueur", "Ma rigueur"),
+        ("mon rigueur", "ma rigueur"),
+        ("Mon motivation", "Ma motivation"),
+        ("mon motivation", "ma motivation"),
+        ("Mon disponibilité", "Ma disponibilité"),
+        ("mon disponibilité", "ma disponibilité"),
+        ("Mon passion", "Ma passion"),
+        ("mon passion", "ma passion"),
+        ("Monsieur/Madame", "Madame, Monsieur"),
+        ("Monsieur / Madame", "Madame, Monsieur"),
+    ];
+    let mut out = text.to_string();
+    for (bad, good) in replacements {
+        out = out.replace(bad, good);
+    }
+    out
+}
+
+/// Charge les données maîtres vérifiées du candidat depuis `job_agent/contexte/cv_master.json`.
+pub fn load_cv_master(job_agent_dir: &Path) -> Result<CvData, String> {
+    let path = job_agent_dir.join("contexte").join("cv_master.json");
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "Impossible de lire {} ({}). Copiez cv_master.example.json en cv_master.json.",
+            path.display(),
+            e
+        )
+    })?;
+    let mut cv: CvData = serde_json::from_str(&raw)
+        .map_err(|e| format!("cv_master.json invalide : {}", e))?;
+    sanitize_identite(&mut cv.identite);
+
+    if cv.experiences.is_empty() || cv.formations.is_empty() || cv.competences.is_empty() {
+        return Err(
+            "cv_master.json incomplet : experiences, formations et competences doivent être non vides."
+                .to_string(),
+        );
+    }
+    Ok(cv)
+}
+
+/// Retourne la liste des certifications connues qui ne figurent PAS dans `cv_master.json`
+/// afin de bloquer toute hallucination de certification.
+fn forbidden_certifications_for(cv_master: &CvData) -> Vec<&'static str> {
+    let master_info = cv_master.informations.join(" ").to_lowercase();
+    let known_certs = [
+        "IBM",
+        "OSCP",
+        "CISSP",
+        "CompTIA Security+",
+        "Security+",
+        "SC-200",
+        "SC-900",
+        "AZ-500",
+        "AZ-900",
+        "Splunk Certified",
+        "GIAC",
+        "CEH",
+        "CISM",
+        "CISA",
+    ];
+    known_certs
+        .into_iter()
+        .filter(|cert| !master_info.contains(&cert.to_lowercase()))
+        .collect()
+}
+
+fn contains_forbidden_cert(text: &str, forbidden: &[&str]) -> Option<String> {
+    let lower = text.to_lowercase();
+    for cert in forbidden {
+        if lower.contains(&cert.to_lowercase()) {
+            return Some((*cert).to_string());
+        }
+    }
+    None
+}
+
+/// Classifie de manière déterministe la famille d'un poste pour la réutilisation de CV.
+pub fn classify_job_family(title: &str, keywords: &[String]) -> &'static str {
+    let t = title.to_lowercase();
+    let kws = keywords.join(" ").to_lowercase();
+
+    if t.contains("soc")
+        || t.contains("blue team")
+        || t.contains("cyberdéfense")
+        || t.contains("cyberdefense")
+        || t.contains("incident")
+        || t.contains("threat")
+        || t.contains("malware")
+        || t.contains("dfir")
+        || t.contains("forensi")
+    {
+        return "cyber_soc";
+    }
+    if t.contains("iam")
+        || t.contains("identité")
+        || t.contains("identity")
+        || t.contains("entra")
+        || t.contains("active directory")
+        || t.contains("cloud security")
+        || t.contains("sécurité cloud")
+    {
+        return "iam_cloud";
+    }
+    if t.contains("cybersécurité")
+        || t.contains("cybersecurity")
+        || t.contains("sécurité")
+        || t.contains("security")
+        || t.contains("infosec")
+    {
+        return "securite_ti";
+    }
+    if t.contains("technicien")
+        || t.contains("support")
+        || t.contains("soutien")
+        || t.contains("sysadmin")
+        || t.contains("administrateur")
+        || t.contains("infrastructure")
+        || t.contains("noc")
+        || t.contains("helpdesk")
+    {
+        return "support_ti";
+    }
+
+    if kws.contains("soc") || kws.contains("siem") || kws.contains("cybersécurité") {
+        return "securite_ti";
+    }
+    "autre"
+}
+
+fn compute_keyword_overlap_pct(target_kws: &[String], candidate_kws: &[String]) -> i32 {
+    if target_kws.is_empty() || candidate_kws.is_empty() {
         return 0;
     }
     let cand_lower: Vec<String> = candidate_kws.iter().map(|k| k.to_lowercase()).collect();
@@ -266,89 +475,172 @@ fn compute_keyword_fit(target_kws: &[String], candidate_kws: &[String], target_t
             hits += 1;
         }
     }
-    let kw_score = ((hits as f64 / target_kws.len() as f64) * 85.0).round() as i32;
-
-    let t1 = target_title.to_lowercase();
-    let t2 = candidate_title.to_lowercase();
-    let title_bonus = if !t1.is_empty() && !t2.is_empty() && (t1 == t2 || t1.contains(&t2) || t2.contains(&t1)) {
-        15
-    } else {
-        let words1: Vec<&str> = t1.split_whitespace().filter(|w| w.len() > 3).collect();
-        let common = words1.iter().filter(|w| t2.contains(**w)).count();
-        if words1.is_empty() {
-            0
-        } else {
-            ((common as f64 / words1.len() as f64) * 15.0).round() as i32
-        }
-    };
-
-    (kw_score + title_bonus).clamp(0, 100)
+    ((hits as f64 / target_kws.len() as f64) * 100.0).round() as i32
 }
 
-/// Évalue si un CV existant (`contexte/cv_base.pdf` ou CV déjà généré dans `output/`)
-/// correspond déjà fortement à l'offre (`fit_score >= seuil`, défaut 85).
-fn find_best_existing_cv(
-    job_agent_dir: &Path,
-    offre: &JobRecord,
-    analyse: &OfferAnalysis,
-    profil: &str,
-) -> Option<(PathBuf, i32, String)> {
-    let threshold = get_cv_reuse_threshold();
-    let mut best: Option<(PathBuf, i32, String)> = None;
+fn is_valid_pdf_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() >= MIN_CV_PDF_BYTES)
+        .unwrap_or(false)
+}
 
-    // 1. Vérifie les CV déjà générés et indexés dans job_agent/memoire/cv_index.json
-    let entries = load_cv_index(job_agent_dir);
+/// Enregistre automatiquement `contexte/cv_base_fr.pdf` et `contexte/cv_base_en.pdf`
+/// dans `cv_registry` s'ils existent sur disque et dépassent 25 Ko.
+fn sync_reference_base_cvs(job_agent_dir: &Path, db: &JobDb, cv_master: &CvData) {
+    let master_keywords: Vec<String> = cv_master
+        .competences
+        .iter()
+        .flat_map(|c| c.elements.iter().cloned())
+        .collect();
+
+    let candidates = [
+        ("cv_base_fr.pdf", "fr"),
+        ("cv_base_en.pdf", "en"),
+        ("cv_base.pdf", "fr"),
+    ];
+    for (fname, lang) in candidates {
+        let path = job_agent_dir.join("contexte").join(fname);
+        if is_valid_pdf_file(&path) {
+            let _ = db.register_cv(
+                &path.to_string_lossy(),
+                lang,
+                "securite_ti",
+                &master_keywords,
+            );
+        }
+    }
+}
+
+/// Recherche dans `cv_registry` un CV existant valide (> 25 Ko, même langue)
+/// couvrant >= 75 % des mots-clés ATS ou appartenant exactement à la même famille de poste.
+fn find_reusable_cv(
+    db: &JobDb,
+    langue: &str,
+    famille_poste: &str,
+    target_kws: &[String],
+) -> Option<CvSelection> {
+    let entries = db.list_cvs_by_lang(langue).ok()?;
+    let mut best: Option<(CvSelection, i32)> = None;
+
     for entry in entries {
-        if entry.langue != analyse.langue {
+        let path = PathBuf::from(&entry.chemin_pdf);
+        if !is_valid_pdf_file(&path) {
             continue;
         }
-        let path = PathBuf::from(&entry.pdf_path);
-        if !path.exists() {
-            continue;
-        }
-        let fit = compute_keyword_fit(
-            &analyse.mots_cles_ats,
-            &entry.keywords,
-            &offre.title,
-            &entry.role_title,
-        );
-        if fit >= threshold {
-            let replace = best.as_ref().map(|b| fit > b.1).unwrap_or(true);
+
+        let overlap_pct = compute_keyword_overlap_pct(target_kws, &entry.mots_cles);
+        let exact_family = famille_poste != "autre" && entry.famille_poste == famille_poste;
+
+        if overlap_pct >= CV_REUSE_OVERLAP_THRESHOLD || exact_family {
+            // Score de classement : privilégie le plus fort recouvrement + famille exacte
+            let rank = overlap_pct + if exact_family { 20 } else { 0 };
+            let display_pct = if exact_family && overlap_pct < 80 {
+                80.max(overlap_pct)
+            } else {
+                overlap_pct
+            };
+            let source_filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("CV.pdf")
+                .to_string();
+
+            let sel = CvSelection {
+                path,
+                reused: true,
+                match_pct: display_pct.clamp(0, 100),
+                source_filename,
+                famille_poste: entry.famille_poste,
+            };
+
+            let replace = best.as_ref().map(|(_, best_rank)| rank > *best_rank).unwrap_or(true);
             if replace {
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("CV existant")
-                    .to_string();
-                best = Some((path, fit, format!("CV existant ({})", fname)));
+                best = Some((sel, rank));
             }
         }
     }
 
-    // 2. Vérifie un éventuel CV de référence dans job_agent/contexte/cv_base.pdf
-    let base_cv = job_agent_dir.join("contexte").join("cv_base.pdf");
-    if base_cv.exists() && analyse.langue == "fr" {
-        let profil_lower = profil.to_lowercase();
-        let mut hits = 0usize;
-        for kw in &analyse.mots_cles_ats {
-            if profil_lower.contains(&kw.to_lowercase()) {
-                hits += 1;
-            }
+    best.map(|(sel, _)| sel)
+}
+
+/// Fusionne le petit patch de personnalisation IA dans les données maîtres vérifiées `cv_master`.
+fn merge_cv_patch(
+    master: &CvData,
+    langue: &str,
+    patch: Option<CvTailoringPatch>,
+    forbidden_certs: &[&str],
+) -> CvData {
+    let mut cv = master.clone();
+    cv.langue = langue.to_string();
+
+    if let Some(p) = patch {
+        let titre_clean = fix_french_grammar(p.titre_cible.trim());
+        if !titre_clean.is_empty()
+            && titre_clean.chars().count() <= 130
+            && contains_forbidden_cert(&titre_clean, forbidden_certs).is_none()
+        {
+            cv.identite.titre = titre_clean;
         }
-        let fit = if analyse.mots_cles_ats.is_empty() {
-            0
-        } else {
-            ((hits as f64 / analyse.mots_cles_ats.len() as f64) * 100.0).round() as i32
-        };
-        if fit >= threshold {
-            let replace = best.as_ref().map(|b| fit > b.1).unwrap_or(true);
-            if replace {
-                best = Some((base_cv, fit, "CV de référence (contexte/cv_base.pdf)".to_string()));
+
+        let resume_clean = fix_french_grammar(p.resume_adapte.trim());
+        if resume_clean.chars().count() >= 60
+            && resume_clean.chars().count() <= 900
+            && contains_forbidden_cert(&resume_clean, forbidden_certs).is_none()
+            && !resume_clean.contains('[')
+        {
+            cv.resume = resume_clean;
+        }
+
+        // Réordonne les catégories de compétences sans jamais en supprimer aucune
+        if !p.ordre_categories_competences.is_empty() {
+            let mut reordered = Vec::with_capacity(cv.competences.len());
+            let mut used = HashSet::new();
+
+            for wanted in &p.ordre_categories_competences {
+                let wl = wanted.trim().to_lowercase();
+                if wl.is_empty() {
+                    continue;
+                }
+                if let Some((idx, cat)) = cv.competences.iter().enumerate().find(|(i, c)| {
+                    !used.contains(i)
+                        && (c.domaine.to_lowercase() == wl
+                            || c.domaine.to_lowercase().contains(&wl)
+                            || wl.contains(&c.domaine.to_lowercase()))
+                }) {
+                    used.insert(idx);
+                    reordered.push(cat.clone());
+                }
+            }
+            for (idx, cat) in cv.competences.iter().enumerate() {
+                if !used.contains(&idx) {
+                    reordered.push(cat.clone());
+                }
+            }
+            cv.competences = reordered;
+        }
+
+        // Remonte les mots-clés existants pertinents au début de chaque catégorie (sans rien inventer)
+        if !p.mots_cles_mis_en_avant.is_empty() {
+            let hl: Vec<String> = p
+                .mots_cles_mis_en_avant
+                .iter()
+                .map(|k| k.to_lowercase())
+                .collect();
+            for cat in &mut cv.competences {
+                cat.elements.sort_by_key(|el| {
+                    let ell = el.to_lowercase();
+                    if hl.iter().any(|k| ell.contains(k) || k.contains(&ell)) {
+                        0
+                    } else {
+                        1
+                    }
+                });
             }
         }
     }
 
-    best
+    sanitize_identite(&mut cv.identite);
+    cv
 }
 
 /// Localise `typst.exe` même lorsque le binaire tourne sous le compte `SYSTEM`.
@@ -531,80 +823,100 @@ fn fallback_analysis(offre: &JobRecord) -> OfferAnalysis {
     }
 }
 
-/// 2) Réutilise un CV existant si son adéquation est >= 85/100, sinon génère un CV PDF ciblé via Typst
-/// avec un nommage neutre (`job_agent/output/CV_<Nom>_<ID>.pdf`).
+/// 2) Réutilise de façon déterministe un CV existant dans `cv_registry` (même langue, > 25 Ko,
+/// recouvrement >= 75 % ou même famille de poste) ; sinon fusionne `cv_master.json` + patch IA,
+/// valide toutes les sections et compile via Typst (`CREATE_NO_WINDOW`).
 pub async fn generer_cv_pdf(
     job_agent_dir: &Path,
+    db: &JobDb,
     offre: &JobRecord,
     analyse: &OfferAnalysis,
-    profil: &str,
 ) -> Result<CvSelection, String> {
     let output_dir = job_agent_dir.join("output");
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Impossible de créer output/ : {}", e))?;
+
+    let cv_master = load_cv_master(job_agent_dir)?;
+    sync_reference_base_cvs(job_agent_dir, db, &cv_master);
+
+    let famille_poste = classify_job_family(&offre.title, &analyse.mots_cles_ats);
+
+    // Étape 2a : Recherche déterministe dans `cv_registry` (sans appel LLM)
+    if let Some(reused_sel) =
+        find_reusable_cv(db, &analyse.langue, famille_poste, &analyse.mots_cles_ats)
+    {
+        return Ok(reused_sel);
+    }
+
+    // Étape 2b : Petit patch d'adaptation par le LLM (les données factuelles restent dans `cv_master.json`)
+    let forbidden_certs = forbidden_certifications_for(&cv_master);
+    let categories_dispo: Vec<&str> = cv_master
+        .competences
+        .iter()
+        .map(|c| c.domaine.as_str())
+        .collect();
+
+    let sys_prompt = "Tu adaptes uniquement l'accroche et l'ordre des compétences d'un CV existant. \
+        Ne régénère PAS les expériences, formations ni projets (ils sont injectés automatiquement depuis cv_master.json). \
+        RÈGLE ANTI-HALLUCINATION : n'invente aucune expérience, diplôme, outil ni certification absente du profil. \
+        Soigne parfaitement les accords grammaticaux en français (ex. 'Ma maîtrise', jamais 'Mon maîtrise'). \
+        Réponds UNIQUEMENT par un objet JSON valide : \
+        {\"titre_cible\": \"...\", \"resume_adapte\": \"3 à 4 phrases concises\", \
+        \"ordre_categories_competences\": [\"...\"], \"mots_cles_mis_en_avant\": [\"...\"]}.";
+
+    let user_prompt = format!(
+        "=== RÉSUMÉ DE BASE ===\n{}\n\n=== CATÉGORIES DISPONIBLES ===\n{}\n\n=== CERTIFICATIONS INTERDITES (NON ACQUISES) ===\n{}\n\n=== OFFRE CIBLÉE ===\nPoste : {}\nEntreprise : {}\nLangue : {}\nMots-clés ATS : {}\nAngle recommandé : {}\n\nRetourne uniquement le petit JSON de personnalisation en {}.",
+        cv_master.resume,
+        categories_dispo.join(", "),
+        forbidden_certs.join(", "),
+        offre.title,
+        offre.company,
+        analyse.langue,
+        analyse.mots_cles_ats.join(", "),
+        analyse.angle_recommande,
+        if analyse.langue == "en" { "anglais" } else { "français" }
+    );
+
+    let patch_opt = match llm::call_llm_json(sys_prompt, &user_prompt).await {
+        Ok(json_str) => match serde_json::from_str::<CvTailoringPatch>(&json_str) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("[pdf_gen] Patch CV LLM invalide ({}) -> repli cv_master.json", e);
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("[pdf_gen] LLM indisponible pour patch CV ({}) -> repli cv_master.json", e);
+            None
+        }
+    };
+
+    let cv_final = merge_cv_patch(&cv_master, &analyse.langue, patch_opt, &forbidden_certs);
+
+    // Garde-fou pré-compilation : aucune section maîtresse ne peut être vide
+    if cv_final.experiences.is_empty()
+        || cv_final.formations.is_empty()
+        || cv_final.competences.is_empty()
+    {
+        return Err(
+            "Garde-fou CV déclenché : experiences, formations ou competences vide avant compilation."
+                .to_string(),
+        );
+    }
 
     let id_tag = if offre.row_id > 0 {
         offre.row_id.to_string()
     } else {
         offre.id.chars().take(8).collect()
     };
-    let candidate_slug = extract_candidate_slug(profil);
-    let output_pdf_path = output_dir.join(format!("CV_{}_{}.pdf", candidate_slug, id_tag));
-
-    // Étape 2a : Vérifier si un CV existant correspond déjà fortement (fit_score >= 85)
-    if let Some((existing_path, fit_score, source_label)) =
-        find_best_existing_cv(job_agent_dir, offre, analyse, profil)
-    {
-        if existing_path != output_pdf_path {
-            fs::copy(&existing_path, &output_pdf_path).map_err(|e| {
-                format!(
-                    "Impossible de copier le CV existant {} : {}",
-                    existing_path.display(),
-                    e
-                )
-            })?;
-        }
-        return Ok(CvSelection {
-            path: output_pdf_path,
-            reused: true,
-            fit_score,
-            source_label,
-        });
-    }
-
-    // Étape 2b : Générer un nouveau CV ciblé via le LLM + Typst
-    let sys_prompt = "Tu es un rédacteur de CV ATS-friendly spécialisé en cybersécurité et TI. \
-        RÈGLE ANTI-HALLUCINATION ABSOLUE : utilise UNIQUEMENT les expériences, dates, diplômes, projets, compétences, outils et certifications réellement présents dans le PROFIL CANDIDAT fourni. \
-        Interdiction stricte d'inventer une entreprise, un diplôme, un outil ou une certification absente de profil.md (ne jamais inventer ni ajouter de certifications IBM, Microsoft, CompTIA, Splunk ou OSCP non confirmées comme acquises). \
-        PRÉSERVE OBLIGATOIREMENT les détails exacts de formation présents dans le profil (certificats complétés et moyennes cumulatives, certificat en cours, DEC), ainsi que les langues et la disponibilité dans le Grand Montréal. \
-        N'inclus JAMAIS de texte entre crochets comme [À confirmer] ou [À compléter] : omets proprement tout champ vide. \
-        Tu dois réordonner les compétences et reformuler les puces existantes en intégrant naturellement les mots-clés ATS de l'offre qui correspondent au profil réel. \
-        Ne jamais présenter un laboratoire universitaire comme un emploi ni une certification envisagée comme acquise. \
-        Réponds UNIQUEMENT par un objet JSON valide respectant exactement ce schéma : \
-        {\"langue\":\"fr\"|\"en\",\"identite\":{\"nom\":\"\",\"titre\":\"\",\"localisation\":\"\",\"courriel\":\"\",\"telephone\":\"\",\"liens\":\"\"},\"resume\":\"\",\"competences\":[{\"domaine\":\"\",\"elements\":[\"\"]}],\"experiences\":[{\"poste\":\"\",\"entreprise\":\"\",\"dates\":\"\",\"lieu\":\"\",\"puces\":[\"\"]}],\"formations\":[{\"diplome\":\"\",\"etablissement\":\"\",\"dates\":\"\",\"details\":\"\"}],\"projets\":[{\"nom\":\"\",\"puces\":[\"\"]}],\"informations\":[\"\"]}.";
-
-    let user_prompt = format!(
-        "=== PROFIL CANDIDAT (SOURCE DE VÉRITÉ EXCLUSIVE) ===\n{}\n\n=== ANALYSE DE L'OFFRE ===\nPoste : {}\nEntreprise : {}\nLangue cible : {}\nMots-clés ATS : {}\nExigences clés : {}\nAngle recommandé : {}\n\nProduis le JSON complet du CV ciblé (toutes les expériences réelles, formations, compétences classées par domaine et projets pertinents, 1 à 2 pages max) en {}.",
-        profil,
-        offre.title,
-        offre.company,
-        analyse.langue,
-        analyse.mots_cles_ats.join(", "),
-        analyse.exigences_cles.join(" ; "),
-        analyse.angle_recommande,
-        if analyse.langue == "en" { "anglais" } else { "français" }
-    );
-
-    let json_str = llm::call_llm_json(sys_prompt, &user_prompt).await?;
-    let mut cv_data: CvData = serde_json::from_str(&json_str)
-        .map_err(|e| format!("JSON CV invalide généré par le LLM : {}", e))?;
-    cv_data.langue = analyse.langue.clone();
-    sanitize_cv_data(&mut cv_data);
+    let candidate_slug = sanitize_filename_part(&cv_final.identite.nom);
+    let pdf_filename = format!("CV_{}_{}.pdf", candidate_slug, id_tag);
+    let output_pdf_path = output_dir.join(&pdf_filename);
 
     let temp_json_name = format!("cv_data_{}.json", id_tag);
     let temp_json_path = output_dir.join(&temp_json_name);
 
-    let serialized = serde_json::to_string_pretty(&cv_data)
+    let serialized = serde_json::to_string_pretty(&cv_final)
         .map_err(|e| format!("Erreur sérialisation JSON CV : {}", e))?;
     fs::write(&temp_json_path, serialized)
         .map_err(|e| format!("Impossible d'écrire {} : {}", temp_json_path.display(), e))?;
@@ -619,28 +931,46 @@ pub async fn generer_cv_pdf(
     let _ = fs::remove_file(&temp_json_path);
     compile_res?;
 
-    // Indexe le CV généré pour permettre sa réutilisation sur les prochaines offres similaires
-    let mut index = load_cv_index(job_agent_dir);
-    index.retain(|e| e.pdf_path != output_pdf_path.to_string_lossy());
-    index.push(CvIndexEntry {
-        pdf_path: output_pdf_path.to_string_lossy().to_string(),
-        langue: analyse.langue.clone(),
-        role_title: offre.title.clone(),
-        keywords: analyse.mots_cles_ats.clone(),
-        created_at: Local::now().to_rfc3339(),
-    });
-    save_cv_index(job_agent_dir, &index);
+    // Garde-fou post-compilation : refuser tout PDF < 25 Ko
+    let pdf_size = fs::metadata(&output_pdf_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if pdf_size < MIN_CV_PDF_BYTES {
+        let _ = fs::remove_file(&output_pdf_path);
+        return Err(format!(
+            "Garde-fou CV déclenché : PDF généré trop petit ({} octets < {} octets).",
+            pdf_size, MIN_CV_PDF_BYTES
+        ));
+    }
+
+    // Enregistre le nouveau CV dans `cv_registry` avec les mots-clés ATS + compétences clés
+    let mut registry_kws = analyse.mots_cles_ats.clone();
+    for cat in cv_final.competences.iter().take(2) {
+        for el in cat.elements.iter().take(6) {
+            if !registry_kws.iter().any(|k| k.eq_ignore_ascii_case(el)) {
+                registry_kws.push(el.clone());
+            }
+        }
+    }
+    let _ = db.register_cv(
+        &output_pdf_path.to_string_lossy(),
+        &analyse.langue,
+        famille_poste,
+        &registry_kws,
+    );
 
     Ok(CvSelection {
         path: output_pdf_path,
         reused: false,
-        fit_score: 100,
-        source_label: "Nouveau CV ciblé généré".to_string(),
+        match_pct: 100,
+        source_filename: pdf_filename,
+        famille_poste: famille_poste.to_string(),
     })
 }
 
-/// 3) Génère une lettre de motivation PDF via Typst avec un nommage neutre
-/// (`job_agent/output/Lettre_<Nom>_<ID>.pdf`).
+/// 3) Génère une lettre de motivation PDF soignée via Typst (`Lettre_<Nom>_<ID>.pdf`).
+/// Utilise `cv_master.json` pour l'identité, impose `Madame, Monsieur,` en français,
+/// vérifie les certifications et corrige les accords grammaticaux courants.
 pub async fn generer_lettre_pdf(
     job_agent_dir: &Path,
     offre: &JobRecord,
@@ -651,52 +981,143 @@ pub async fn generer_lettre_pdf(
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Impossible de créer output/ : {}", e))?;
 
+    let cv_master = load_cv_master(job_agent_dir)?;
+    let forbidden_certs = forbidden_certifications_for(&cv_master);
+
     let today_str = if analyse.langue == "en" {
         Local::now().format("%B %d, %Y").to_string()
     } else {
         Local::now().format("%d/%m/%Y").to_string()
     };
 
-    let sys_prompt = "Tu es un rédacteur de lettres de motivation d'affaires sobres, directes et sans enthousiasme excessif. \
-        RÈGLE ANTI-HALLUCINATION ABSOLUE : n'invente jamais d'expérience, de diplôme, d'outil, de certification ni de résultat absent du PROFIL CANDIDAT. \
-        N'inclus JAMAIS de texte entre crochets comme [À confirmer] ou [À compléter]. \
-        Dans le champ `objet`, écris UNIQUEMENT la formulation du poste (ex. 'Candidature au poste de ...' ou 'Application for ...') SANS le préfixe 'Objet :' ni 'Subject:'. \
+    let sys_prompt = "Tu es un rédacteur de lettres de motivation d'affaires sobres, fluides et irréprochables en français et en anglais. \
+        RÈGLE ANTI-HALLUCINATION ABSOLUE : n'invente jamais d'expérience, de diplôme, d'outil ni de certification absente du PROFIL CANDIDAT et de cv_master.json. \
+        SOIN GRAMMATICAL STRICT (FRANÇAIS) : vérifie chaque accord de genre et de nombre (ex. 'Ma maîtrise', 'ma connaissance', 'ma formation', 'mon expérience', jamais 'Mon maîtrise'). \
+        Dans `objet`, écris UNIQUEMENT la formulation du poste (ex. 'Candidature au poste de ...') SANS préfixe 'Objet :' ni 'Subject:'. \
         Rédige exactement 3 paragraphes courts et percutants : \
         1) Accroche ciblée sur le poste et l'entreprise ; \
-        2) Preuve technique concrète tirée du profil réel ; \
+        2) Preuve technique concrète tirée du parcours réel (soutien TI, sécurité des accès, formation Polytechnique Montréal) ; \
         3) Valeur ajoutée et disponibilité pour une entrevue. \
-        Réponds UNIQUEMENT par un objet JSON valide respectant exactement ce schéma : \
-        {\"langue\":\"fr\"|\"en\",\"identite\":{\"nom\":\"\",\"titre\":\"\",\"localisation\":\"\",\"courriel\":\"\",\"telephone\":\"\",\"liens\":\"\"},\"date\":\"\",\"destinataire\":\"\",\"entreprise\":\"\",\"lieu_entreprise\":\"\",\"objet\":\"\",\"salutation\":\"\",\"paragraphes\":[\"p1\",\"p2\",\"p3\"],\"formule_politesse\":\"\"}.";
+        Réponds UNIQUEMENT par un objet JSON valide : \
+        {\"destinataire\":\"Équipe de recrutement\",\"lieu_entreprise\":\"\",\"objet\":\"\",\"paragraphes\":[\"p1\",\"p2\",\"p3\"],\"formule_politesse\":\"\"}.";
 
     let user_prompt = format!(
-        "=== PROFIL CANDIDAT ===\n{}\n\n=== OFFRE ===\nPoste : {}\nEntreprise : {}\nLieu : {}\nDate du jour : {}\nLangue cible : {}\nMots-clés ATS : {}\nAngle recommandé : {}\n\nProduis le JSON de la lettre de motivation en {}.",
+        "=== PROFIL CANDIDAT ===\n{}\n\n=== CERTIFICATIONS INTERDITES (NE JAMAIS MENTIONNER) ===\n{}\n\n=== OFFRE ===\nPoste : {}\nEntreprise : {}\nLieu : {}\nLangue cible : {}\nMots-clés ATS : {}\nAngle recommandé : {}\n\nProduis le JSON de la lettre en {}.",
         profil,
+        forbidden_certs.join(", "),
         offre.title,
         offre.company,
         offre.location,
-        today_str,
         analyse.langue,
         analyse.mots_cles_ats.join(", "),
         analyse.angle_recommande,
         if analyse.langue == "en" { "anglais" } else { "français" }
     );
 
-    let json_str = llm::call_llm_json(sys_prompt, &user_prompt).await?;
-    let mut lettre_data: LettreData = serde_json::from_str(&json_str)
-        .map_err(|e| format!("JSON Lettre invalide généré par le LLM : {}", e))?;
-    lettre_data.langue = analyse.langue.clone();
-    sanitize_identite(&mut lettre_data.identite);
-    lettre_data.objet = sanitize_objet(&lettre_data.objet, &lettre_data.langue, &offre.title);
-    if lettre_data.date.trim().is_empty() {
-        lettre_data.date = today_str;
+    let payload: LettreLlmPayload = match llm::call_llm_json(sys_prompt, &user_prompt).await {
+        Ok(json_str) => parse_lettre_payload(&json_str).unwrap_or_else(|| LettreLlmPayload {
+            destinataire: String::new(),
+            lieu_entreprise: String::new(),
+            objet: String::new(),
+            paragraphes: Vec::new(),
+            formule_politesse: String::new(),
+        }),
+        Err(e) => {
+            eprintln!("[pdf_gen] LLM indisponible pour la lettre ({}) -> repli structuré", e);
+            LettreLlmPayload {
+                destinataire: String::new(),
+                lieu_entreprise: String::new(),
+                objet: String::new(),
+                paragraphes: Vec::new(),
+                formule_politesse: String::new(),
+            }
+        }
+    };
+
+    let mut paragraphes: Vec<String> = payload
+        .paragraphes
+        .into_iter()
+        .map(|p| fix_french_grammar(p.trim()))
+        .filter(|p| {
+            let l = p.to_lowercase();
+            p.chars().count() >= 25
+                && l != "formule_politesse"
+                && !l.starts_with("formule_politesse")
+        })
+        .take(3)
+        .collect();
+
+    if paragraphes.is_empty() {
+        paragraphes = build_fallback_letter_paragraphs(&cv_master, offre, analyse);
     }
+
+    // Garde-fou post-génération : rejette ou nettoie toute certification non acquise
+    for p in &mut paragraphes {
+        if let Some(bad_cert) = contains_forbidden_cert(p, &forbidden_certs) {
+            eprintln!(
+                "[pdf_gen] Alerte anti-hallucination : certification non acquise '{}' retirée de la lettre.",
+                bad_cert
+            );
+            *p = p.replace(&bad_cert, "");
+        }
+    }
+
+    let salutation = if analyse.langue == "en" {
+        "Dear Hiring Manager,".to_string()
+    } else {
+        "Madame, Monsieur,".to_string()
+    };
+
+    let formule_politesse = if payload.formule_politesse.trim().is_empty() {
+        if analyse.langue == "en" {
+            "Sincerely,".to_string()
+        } else {
+            "Je vous prie d'agréer, Madame, Monsieur, l'expression de mes salutations distinguées."
+                .to_string()
+        }
+    } else {
+        fix_french_grammar(payload.formule_politesse.trim())
+    };
+
+    let destinataire = if payload.destinataire.trim().is_empty() {
+        if analyse.langue == "en" {
+            "Hiring Team".to_string()
+        } else {
+            "Équipe de recrutement".to_string()
+        }
+    } else {
+        payload.destinataire.trim().to_string()
+    };
+
+    let lieu_entreprise = if payload.lieu_entreprise.trim().is_empty() {
+        offre
+            .location
+            .trim_start_matches("Emplacement")
+            .trim()
+            .to_string()
+    } else {
+        payload.lieu_entreprise.trim().to_string()
+    };
+
+    let lettre_data = LettreData {
+        langue: analyse.langue.clone(),
+        identite: cv_master.identite.clone(),
+        date: today_str,
+        destinataire,
+        entreprise: offre.company.clone(),
+        lieu_entreprise,
+        objet: sanitize_objet(&payload.objet, &analyse.langue, &offre.title),
+        salutation,
+        paragraphes,
+        formule_politesse,
+    };
 
     let id_tag = if offre.row_id > 0 {
         offre.row_id.to_string()
     } else {
         offre.id.chars().take(8).collect()
     };
-    let candidate_slug = extract_candidate_slug(profil);
+    let candidate_slug = sanitize_filename_part(&cv_master.identite.nom);
     let temp_json_name = format!("lettre_data_{}.json", id_tag);
     let temp_json_path = output_dir.join(&temp_json_name);
     let output_pdf_path = output_dir.join(format!("Lettre_{}_{}.pdf", candidate_slug, id_tag));

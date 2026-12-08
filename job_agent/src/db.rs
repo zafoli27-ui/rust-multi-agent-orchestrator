@@ -1,8 +1,10 @@
 //! Persistance SQLite locale dans `job_agent/memoire/jobs.db`
-//! pour la déduplication des offres et le suivi des statuts.
+//! pour la déduplication stricte des offres, le suivi des statuts et le registre `cv_registry`.
 
 use chrono::Utc;
+use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +28,13 @@ pub struct JobRecord {
     pub notified: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CvRegistryEntry {
+    pub chemin_pdf: String,
+    pub famille_poste: String,
+    pub mots_cles: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct DbStats {
     pub total: i64,
@@ -41,9 +50,12 @@ pub struct JobDb {
     pub db_path: PathBuf,
 }
 
-/// Normalise un champ texte pour la déduplication (minuscules, sans ponctuation superflue ni préfixes).
+/// Normalise un champ texte pour la déduplication : minuscules, suppression des suffixes
+/// entre parenthèses (ex. `(TI)`, `(QC)`, `(H/F)`), préfixes `emplacement`/`lieu` et ponctuation.
 pub fn normalize_dedup_field(raw: &str) -> String {
-    let lower = raw.trim().to_lowercase();
+    let re_parens = Regex::new(r"\([^)]*\)").expect("regex valide");
+    let without_parens = re_parens.replace_all(raw, " ");
+    let lower = without_parens.trim().to_lowercase();
     let stripped = lower
         .trim_start_matches("emplacement")
         .trim_start_matches("lieu")
@@ -106,32 +118,50 @@ impl JobDb {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-            CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(score DESC);",
+            CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(score DESC);
+
+            CREATE TABLE IF NOT EXISTS cv_registry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chemin_pdf TEXT NOT NULL UNIQUE,
+                langue TEXT NOT NULL,
+                famille_poste TEXT NOT NULL,
+                mots_cles_json TEXT NOT NULL,
+                date_creation TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cv_registry_langue ON cv_registry(langue);",
         )?;
 
         let db = Self { conn, db_path };
-        let _ = db.deduplicate_existing();
+        if let Ok(removed) = db.deduplicate_existing() {
+            if removed > 0 {
+                println!("[db] Nettoyage déduplication au démarrage : {} doublon(s) supprimé(s).", removed);
+            }
+        }
         Ok(db)
     }
 
-    /// Supprime les doublons déjà présents en base partageant le même triplet normalisé
-    /// `(entreprise, titre, lieu)`, en conservant l'entrée la mieux scorée / la plus ancienne.
+    /// Recalcule la clé normalisée `(entreprise, titre, lieu)` pour toutes les lignes de `jobs`,
+    /// supprime les doublons (en conservant la meilleure note / plus ancienne) et aligne les `id`.
     pub fn deduplicate_existing(&self) -> Result<usize, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT rowid, company, title, location FROM jobs ORDER BY score DESC, rowid ASC",
+            "SELECT rowid, id, company, title, location FROM jobs ORDER BY score DESC, rowid ASC",
         )?;
-        let rows: Vec<(i64, String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        let rows: Vec<(i64, String, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut to_delete = Vec::new();
-        for (row_id, company, title, location) in rows {
+        let mut to_rekey = Vec::new();
+
+        for (row_id, current_id, company, title, location) in rows {
             let key = compute_job_id(&company, &title, &location);
-            if !seen.insert(key) {
+            if !seen.insert(key.clone()) {
                 to_delete.push(row_id);
+            } else if current_id != key {
+                to_rekey.push((row_id, key));
             }
         }
 
@@ -139,6 +169,13 @@ impl JobDb {
             self.conn
                 .execute("DELETE FROM jobs WHERE rowid = ?1", params![row_id])?;
         }
+        for (row_id, new_key) in to_rekey {
+            let _ = self.conn.execute(
+                "UPDATE jobs SET id = ?1 WHERE rowid = ?2",
+                params![new_key, row_id],
+            );
+        }
+
         Ok(to_delete.len())
     }
 
@@ -302,6 +339,50 @@ impl JobDb {
             |r| r.get(0),
         )?;
         Ok((valid, rejected))
+    }
+
+    /// Enregistre ou met à jour un CV PDF valide dans le registre `cv_registry`.
+    pub fn register_cv(
+        &self,
+        chemin_pdf: &str,
+        langue: &str,
+        famille_poste: &str,
+        mots_cles: &[String],
+    ) -> Result<(), rusqlite::Error> {
+        let now = Utc::now().to_rfc3339();
+        let mots_cles_json =
+            serde_json::to_string(mots_cles).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT INTO cv_registry (chemin_pdf, langue, famille_poste, mots_cles_json, date_creation)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(chemin_pdf) DO UPDATE SET
+                langue = excluded.langue,
+                famille_poste = excluded.famille_poste,
+                mots_cles_json = excluded.mots_cles_json,
+                date_creation = excluded.date_creation",
+            params![chemin_pdf, langue, famille_poste, mots_cles_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Liste les CV enregistrés dans `cv_registry` pour une langue donnée (`fr` ou `en`).
+    pub fn list_cvs_by_lang(&self, langue: &str) -> Result<Vec<CvRegistryEntry>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chemin_pdf, famille_poste, mots_cles_json
+             FROM cv_registry
+             WHERE langue = ?1
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![langue], |row| {
+            let kw_json: String = row.get(2)?;
+            let mots_cles: Vec<String> = serde_json::from_str(&kw_json).unwrap_or_default();
+            Ok(CvRegistryEntry {
+                chemin_pdf: row.get(0)?,
+                famille_poste: row.get(1)?,
+                mots_cles,
+            })
+        })?;
+        rows.collect()
     }
 
     pub fn get_stats(&self) -> Result<DbStats, rusqlite::Error> {
