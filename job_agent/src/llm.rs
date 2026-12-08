@@ -66,8 +66,37 @@ pub async fn call_llm_json(system_prompt: &str, user_prompt: &str) -> Result<Str
         .ok_or_else(|| "JSON introuvable dans la réponse du LLM".to_string())
 }
 
-/// Évalue une offre sur 100 avec le LLM configuré dans `.env`, ou via le scorer local en repli.
+/// Évalue une offre sur 100 avec garde-fous déterministes pré-LLM (géographie & hors-sujet),
+/// puis scoring par le LLM configuré dans `.env` ou via le scorer local en repli.
 pub async fn score_job(ctx: &CandidateContext, job: &RawJob) -> ScoreResult {
+    // 1. Garde-fou géographique dur AVANT l'appel LLM (plafonné à 20/100)
+    if !crate::collector::is_location_allowed(&job.location, &job.title, &job.description) {
+        return ScoreResult {
+            score: 20,
+            matched_skills: Vec::new(),
+            missing_skills: vec!["Localisation hors Grand Montréal / Montérégie ou télétravail non admissible".to_string()],
+            reason: format!(
+                "Rejeté par le filtre géographique strict ({}) : hors Grand Montréal, Montérégie ou télétravail Québec/Canada.",
+                job.location
+            ),
+            via_llm: false,
+        };
+    }
+
+    // 2. Garde-fou métier anti-hors-sujet AVANT l'appel LLM (plafonné à 25/100)
+    if crate::collector::is_off_topic_role(&job.title, &job.description) {
+        return ScoreResult {
+            score: 25,
+            matched_skills: Vec::new(),
+            missing_skills: vec!["Poste hors cible cybersécurité / infrastructure / support TI".to_string()],
+            reason: format!(
+                "Rejeté par le filtre métier ({}) : poste orienté développement web/logiciel ou vente sans rôle sécurité/TI.",
+                job.title
+            ),
+            via_llm: false,
+        };
+    }
+
     let (sys_prompt, user_prompt) = build_scoring_prompt(ctx, job);
     match call_llm_json(&sys_prompt, &user_prompt)
         .await

@@ -137,7 +137,58 @@ impl JobDb {
                 println!("[db] Nettoyage déduplication au démarrage : {} doublon(s) supprimé(s).", removed);
             }
         }
+        if let Ok(demoted) = db.cleanup_non_matching_offers() {
+            if demoted > 0 {
+                println!(
+                    "[db] Nettoyage géographique & métier au démarrage : {} offre(s) rétrogradée(s) (score=20, statut=ignoree).",
+                    demoted
+                );
+            }
+        }
         Ok(db)
+    }
+
+    /// Rétrograde (`score = 20`, `status = 'ignoree'`) les offres déjà enregistrées en base
+    /// qui échouent au filtre géographique strict (`is_location_allowed`) ou au filtre hors-sujet.
+    pub fn cleanup_non_matching_offers(&self) -> Result<usize, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, title, location, description, score, status FROM jobs",
+        )?;
+        let rows: Vec<(i64, String, String, String, i32, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let now = Utc::now().to_rfc3339();
+        let mut count = 0usize;
+        for (row_id, title, location, description, score, status) in rows {
+            let bad_loc = !crate::collector::is_location_allowed(&location, &title, &description);
+            let bad_role = crate::collector::is_off_topic_role(&title, &description);
+            if (bad_loc || bad_role) && (score > 20 || status != "ignoree") {
+                let reason = if bad_loc {
+                    "Écartée automatiquement : hors Grand Montréal / Montérégie ou télétravail non admissible."
+                } else {
+                    "Écartée automatiquement : poste hors cible cybersécurité / infrastructure / support TI."
+                };
+                self.conn.execute(
+                    "UPDATE jobs SET score = 20, status = 'ignoree', score_reason = ?1, updated_at = ?2 WHERE rowid = ?3",
+                    params![reason, now, row_id],
+                )?;
+                count += 1;
+            }
+        }
+
+        Ok(count)
     }
 
     /// Recalcule la clé normalisée `(entreprise, titre, lieu)` pour toutes les lignes de `jobs`,

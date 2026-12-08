@@ -11,7 +11,7 @@
 //! - `OLLAMA_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle Ollama.
 //! - `JOB_LLM_PROVIDER` *(optionnel, `ollama` ou `gemini`)* + `GEMINI_API_KEY` / `GEMINI_MODEL`.
 //! - `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` *(optionnels)* : API Adzuna Canada.
-//! - `JOB_MIN_SCORE` *(optionnel, défaut `55`)* et `JOB_MAX_ALERTS` *(optionnel, défaut `10`)*.
+//! - `JOB_MIN_SCORE` *(optionnel, défaut `70`)* et `JOB_MAX_ALERTS` *(optionnel, défaut `10`)*.
 //!
 //! ## Règles de sécurité
 //! - Filtrage strict sur `TELEGRAM_CHAT_ID` pour tous les messages et `callback_query`.
@@ -61,7 +61,7 @@ fn get_min_score() -> i32 {
     env::var("JOB_MIN_SCORE")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(55)
+        .unwrap_or(70)
 }
 
 fn get_max_alerts() -> usize {

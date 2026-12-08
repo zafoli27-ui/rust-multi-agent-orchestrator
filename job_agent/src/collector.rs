@@ -1,5 +1,7 @@
-//! Collecteur multi-sources d'offres d'emploi (Québec / Canada).
-//! Utilise exclusivement des API officielles et pages publiques autorisées (aucun contournement CAPTCHA).
+//! Collecteur multi-sources d'offres d'emploi (Québec / Grand Montréal & Montérégie).
+//! Sources sans CAPTCHA : Guichet-Emplois Canada (QC), Jobillico (QC), Remotive (IT/DevOps CA/Global)
+//! et Adzuna Canada (si configuré dans `.env`).
+//! Inclut les filtres déterministes `is_location_allowed` et `is_off_topic_role`.
 
 use crate::context::CandidateContext;
 use crate::db::compute_job_id;
@@ -32,108 +34,264 @@ fn clean_html(input: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&rsquo;", "'")
         .replace("&nbsp;", " ");
     let re_ws = Regex::new(r"\s+").expect("regex valide");
     re_ws.replace_all(&decoded, " ").trim().to_string()
 }
 
-/// Vérifie si une offre respecte le filtre géographique strict :
-/// Grand Montréal, Montérégie (Longueuil, Brossard, Saint-Hubert, etc.) ou télétravail explicite.
-/// Exclut les postes en présentiel hors Grand Montréal / Montérégie (ex. Ontario, Saskatchewan, etc.).
-pub fn is_location_allowed(location: &str, description: &str) -> bool {
-    let loc = location.to_lowercase();
-    let desc = description.to_lowercase();
+/// Filtre géographique dur et déterministe :
+/// - Accepte uniquement les postes situés dans le **Grand Montréal ou la Montérégie**
+///   OU explicitement en **télétravail admissible au Québec / Canada / Worldwide**
+///   (en excluant `Americas`, `LATAM`, `US only`, `United States`, `USA`).
+/// - Rejette tout poste présentiel/hybride hors Grand Montréal / Montérégie (ON, SK, AB, BC, etc.).
+pub fn is_location_allowed(lieu: &str, titre: &str, description: &str) -> bool {
+    let loc = lieu.to_lowercase();
+    let title_l = titre.to_lowercase();
+    let desc_l = description.to_lowercase();
 
+    // 1. Villes du Grand Montréal et de la Montérégie (toujours acceptées)
+    let grand_montreal_monteregie = [
+        "longueuil",
+        "brossard",
+        "saint-hubert",
+        "st-hubert",
+        "boucherville",
+        "saint-bruno",
+        "st-bruno",
+        "saint-lambert",
+        "st-lambert",
+        "chambly",
+        "la prairie",
+        "laprairie",
+        "candiac",
+        "châteauguay",
+        "chateauguay",
+        "saint-jean-sur-richelieu",
+        "beloeil",
+        "sainte-julie",
+        "ste-julie",
+        "varennes",
+        "saint-constant",
+        "delson",
+        "sainte-catherine",
+        "greenfield park",
+        "lemoyne",
+        "montérégie",
+        "monteregie",
+        "rive-sud",
+        "montréal",
+        "montreal",
+        "grand montréal",
+        "grand montreal",
+        "laval",
+        "dorval",
+        "saint-laurent",
+        "st-laurent",
+        "pointe-claire",
+        "anjou",
+        "verdun",
+        "lasalle",
+        "westmount",
+        "outremont",
+        "lachine",
+        "kirkland",
+        "dollard-des-ormeaux",
+        "terrebonne",
+        "blainville",
+        "repentigny",
+        "boisbriand",
+        "mirabel",
+        "vaudreuil",
+    ];
+    if grand_montreal_monteregie.iter().any(|c| loc.contains(c)) {
+        return true;
+    }
+
+    // 2. Exclusions explicites des zones étrangères / ambiguës pour le télétravail
+    let blocked_regions = [
+        "americas",
+        "latam",
+        "latin america",
+        "us only",
+        "usa only",
+        "united states",
+        "u.s. only",
+        "usa",
+        "europe only",
+        "emea",
+        "uk only",
+        "apac",
+    ];
+    if blocked_regions.iter().any(|m| loc.contains(m)) {
+        return false;
+    }
+
+    // 3. Exclusions des provinces / villes canadiennes hors Grand Montréal & Montérégie (sauf télétravail explicite QC/CA)
     let is_explicit_remote = loc.contains("télétravail")
         || loc.contains("teletravail")
         || loc.contains("remote")
         || loc.contains("à distance")
-        || desc.contains("100% télétravail")
-        || desc.contains("100 % télétravail")
-        || desc.contains("full remote");
-    if is_explicit_remote {
-        return true;
-    }
+        || title_l.contains("télétravail")
+        || title_l.contains("remote")
+        || desc_l.contains("100% télétravail")
+        || desc_l.contains("100 % télétravail")
+        || desc_l.contains("full remote");
 
-    let grand_montreal_monteregie = [
-        "longueuil",
-        "saint-hubert",
-        "st-hubert",
-        "brossard",
-        "montérégie",
-        "monteregie",
-        "rive-sud",
-        "boucherville",
-        "saint-bruno",
-        "saint-lambert",
-        "chambly",
-        "laprairie",
-        "la prairie",
-        "candiac",
-        "châteauguay",
-        "saint-jean-sur-richelieu",
-        "montréal",
-        "montreal",
-        "laval",
-        "westmount",
-        "dorval",
-        "pointe-claire",
-        "saint-laurent",
-        "st-laurent",
-        "verdun",
-        "lasalle",
-        "anjou",
-        "terrebonne",
-        "blainville",
-        "repentigny",
-    ];
-    if grand_montreal_monteregie.iter().any(|city| loc.contains(city)) {
-        return true;
-    }
-
-    // Rejet explicite des provinces / villes hors Grand Montréal & Montérégie en présentiel
-    let outside_markers = [
+    let outside_cities_provinces = [
         "(on)", "(sk)", "(ab)", "(bc)", "(mb)", "(nb)", "(ns)", "(nl)", "(pe)",
-        "ontario", "saskatchewan", "alberta", "british columbia", "manitoba",
-        "toronto", "markham", "north york", "mississauga", "brampton", "ottawa",
-        "regina", "saskatoon", "calgary", "edmonton", "vancouver", "winnipeg",
-        "halifax", "gatineau", "sherbrooke", "trois-rivières", "saguenay", "lévis",
+        "ontario", "saskatchewan", "alberta", "british columbia", "colombie-britannique",
+        "manitoba", "toronto", "markham", "north york", "mississauga", "brampton",
+        "ottawa", "waterloo", "regina", "saskatoon", "calgary", "edmonton",
+        "vancouver", "victoria", "winnipeg", "halifax", "berthierville",
+        "gatineau", "sherbrooke", "trois-rivières", "saguenay", "lévis", "levis",
+        "rimouski", "drummondville", "granby", "victoriaville", "shawinigan",
     ];
-    if outside_markers.iter().any(|m| loc.contains(m)) {
+    if outside_cities_provinces.iter().any(|m| loc.contains(m)) {
         return false;
     }
 
-    // Autorise "Québec (QC)" générique uniquement si hybride/télétravail mentionné
-    if loc.contains("qc") || loc.contains("québec") || loc.contains("quebec") {
-        return desc.contains("hybride") || desc.contains("hybrid");
+    // 4. Télétravail explicitement admissible au Québec / Canada / Worldwide
+    if is_explicit_remote {
+        let eligible_remote = loc.contains("québec")
+            || loc.contains("quebec")
+            || loc.contains("qc")
+            || loc.contains("canada")
+            || loc.contains("worldwide")
+            || loc.contains("anywhere")
+            || loc == "télétravail"
+            || loc == "remote";
+        return eligible_remote;
     }
 
     false
 }
 
-/// Lance la collecte sur toutes les sources publiques configurées et déduplique en mémoire.
+/// Filtre métier déterministe anti-hors-sujet : retourne `true` si le poste est purement
+/// développement web/logiciel, vente, marketing ou non-TI sans composante sécurité/infra/support TI.
+pub fn is_off_topic_role(titre: &str, description: &str) -> bool {
+    let t = titre.to_lowercase();
+    let d = description.to_lowercase();
+
+    let cyber_it_anchors = [
+        "cybersécurité",
+        "cybersecurite",
+        "cybersecurity",
+        "sécurité",
+        "securite",
+        "security",
+        "soc ",
+        " soc",
+        "siem",
+        "iam",
+        "active directory",
+        "entra id",
+        "incident",
+        "forensi",
+        "dfir",
+        "malware",
+        "vulnérabilité",
+        "vulnerability",
+        "technicien informatique",
+        "support informatique",
+        "soutien informatique",
+        "support technique",
+        "soutien technique",
+        "administrateur système",
+        "administrateur systeme",
+        "sysadmin",
+        "system administrator",
+        "systems administrator",
+        "infrastructure ti",
+        "réseau",
+        "reseau",
+        "network",
+        "noc ",
+        "helpdesk",
+        "help desk",
+        "it technician",
+        "it support",
+        "devops",
+        "cloud engineer",
+    ];
+    let has_target_role = cyber_it_anchors.iter().any(|a| t.contains(a));
+    if has_target_role {
+        return false;
+    }
+
+    let off_topic_title_markers = [
+        "wordpress",
+        "frontend",
+        "front-end",
+        "front end",
+        "full-stack",
+        "fullstack",
+        "full stack",
+        "react",
+        "angular",
+        "vue.js",
+        "shopify",
+        "sales",
+        "ventes",
+        "vendeur",
+        "account executive",
+        "business development",
+        "office assistant",
+        "adjoint administratif",
+        "plomberie",
+        "électricité",
+        "électricien",
+        "entrepreneur",
+        "marketing",
+        "seo ",
+        "copywriter",
+        "graphic designer",
+        "data engineer",
+        "data scientist",
+        "ios developer",
+        "android developer",
+        "mobile developer",
+        "php developer",
+        "ruby developer",
+        "qa engineer",
+        "comptable",
+        "ressources humaines",
+    ];
+
+    if off_topic_title_markers.iter().any(|m| t.contains(m)) {
+        return true;
+    }
+
+    // Rejet supplémentaire si le titre parle de "developer"/"développeur" sans sécurité/infra/IT
+    if (t.contains("developer") || t.contains("développeur") || t.contains("developpeur"))
+        && !d.contains("cybersécurité")
+        && !d.contains("cybersecurity")
+        && !d.contains("soc")
+        && !d.contains("siem")
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Lance la collecte sur toutes les sources publiques Québec/Canada configurées et déduplique en mémoire.
 pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
     let client = Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) JobAgent/0.1 (Research)")
+        .timeout(Duration::from_secs(20))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
         .build()
         .unwrap_or_else(|_| Client::new());
 
     let mut all_jobs = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    // 1. Guichet-Emplois Canada (Montréal / Québec) — source publique officielle du gouvernement du Canada
-    let guichet_queries: Vec<String> = ctx
-        .search_queries
-        .iter()
-        .take(4)
-        .cloned()
-        .collect();
-    for query in &guichet_queries {
-        match fetch_guichet_emplois(&client, query).await {
+    // 1. Guichet-Emplois Canada ciblé Québec / Grand Montréal (jusqu'à 25 offres par requête)
+    for query in ctx.search_queries.iter().take(8) {
+        match fetch_guichet_emplois_qc(&client, query).await {
             Ok(jobs) => {
                 println!(
-                    "[collect] Guichet-Emplois ('{}') : {} offre(s) trouvée(s)",
+                    "[collect] Guichet-Emplois QC ('{}') : {} offre(s) retenue(s)",
                     query,
                     jobs.len()
                 );
@@ -144,19 +302,40 @@ pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
                 }
             }
             Err(e) => {
-                eprintln!("[collect] Guichet-Emplois ('{}') indisponible : {}", query, e);
+                eprintln!("[collect] Guichet-Emplois QC ('{}') indisponible : {}", query, e);
             }
         }
     }
 
-    // 2. Adzuna Canada API (optionnel si ADZUNA_APP_ID & ADZUNA_APP_KEY présents dans .env)
+    // 2. Jobillico (Québec / Grand Montréal & Rive-Sud — sans CAPTCHA)
+    for query in ctx.search_queries.iter().take(6) {
+        match fetch_jobillico_qc(&client, query).await {
+            Ok(jobs) => {
+                println!(
+                    "[collect] Jobillico QC ('{}') : {} offre(s) retenue(s)",
+                    query,
+                    jobs.len()
+                );
+                for job in jobs {
+                    if seen_ids.insert(job.id.clone()) {
+                        all_jobs.push(job);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[collect] Jobillico QC ('{}') indisponible : {}", query, e);
+            }
+        }
+    }
+
+    // 3. Adzuna Canada API (optionnel si ADZUNA_APP_ID & ADZUNA_APP_KEY présents dans .env)
     if let (Ok(app_id), Ok(app_key)) = (env::var("ADZUNA_APP_ID"), env::var("ADZUNA_APP_KEY")) {
         if !app_id.trim().is_empty() && !app_key.trim().is_empty() {
-            for query in ctx.search_queries.iter().take(3) {
+            for query in ctx.search_queries.iter().take(4) {
                 match fetch_adzuna_canada(&client, &app_id, &app_key, query).await {
                     Ok(jobs) => {
                         println!(
-                            "[collect] Adzuna CA ('{}') : {} offre(s) trouvée(s)",
+                            "[collect] Adzuna CA ('{}') : {} offre(s) retenue(s)",
                             query,
                             jobs.len()
                         );
@@ -174,11 +353,11 @@ pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
         }
     }
 
-    // 3. Remotive (API JSON publique gratuite — filtrée Canada / Worldwide + mots-clés profil)
-    match fetch_remotive_canada(&client, ctx).await {
+    // 4. Remotive — uniquement catégories DevOps/Sysadmin et Information Technology, Canada/Worldwide uniquement
+    match fetch_remotive_targeted(&client, ctx).await {
         Ok(jobs) => {
             println!(
-                "[collect] Remotive (Remote CA/Global) : {} offre(s) pertinente(s)",
+                "[collect] Remotive (IT/DevOps CA/Worldwide) : {} offre(s) retenue(s)",
                 jobs.len()
             );
             for job in jobs {
@@ -195,13 +374,14 @@ pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
     all_jobs
 }
 
-/// Collecte depuis la recherche publique de Guichet-Emplois Canada (Montréal, QC).
-async fn fetch_guichet_emplois(client: &Client, query: &str) -> Result<Vec<RawJob>, String> {
+/// Collecte Guichet-Emplois Canada filtrée sur la province de Québec (`fprov=QC`) et Montréal/Longueuil.
+async fn fetch_guichet_emplois_qc(client: &Client, query: &str) -> Result<Vec<RawJob>, String> {
     let resp = client
         .get("https://www.guichetemplois.gc.ca/jobsearch/jobsearch")
         .query(&[
             ("searchstring", query),
             ("locationstring", "Montréal, QC"),
+            ("fprov", "QC"),
             ("sort", "D"),
         ])
         .send()
@@ -227,7 +407,7 @@ async fn fetch_guichet_emplois(client: &Client, query: &str) -> Result<Vec<RawJo
         .expect("regex valide");
 
     let mut jobs = Vec::new();
-    for cap in re_article.captures_iter(&html).take(12) {
+    for cap in re_article.captures_iter(&html).take(25) {
         let post_id = cap[1].trim();
         let body = &cap[2];
 
@@ -248,9 +428,14 @@ async fn fetch_guichet_emplois(client: &Client, query: &str) -> Result<Vec<RawJo
         let location = re_location
             .captures(body)
             .map(|c| clean_html(&c[1]))
-            .map(|s| s.trim_start_matches("Lieu").trim().to_string())
+            .map(|s| {
+                s.trim_start_matches("Emplacement")
+                    .trim_start_matches("Lieu")
+                    .trim()
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Québec / Canada".to_string());
+            .unwrap_or_else(|| "Montréal (QC)".to_string());
 
         let salary = re_salary
             .captures(body)
@@ -273,14 +458,131 @@ async fn fetch_guichet_emplois(client: &Client, query: &str) -> Result<Vec<RawJo
             "Poste : {} | Entreprise : {} | Lieu : {} | Salaire : {} | Requête : {}",
             title, company, location, salary, query
         );
-        if !is_location_allowed(&location, &description) {
+
+        if !is_location_allowed(&location, &title, &description)
+            || is_off_topic_role(&title, &description)
+        {
             continue;
         }
-        let id = compute_job_id(&company, &title, &location);
 
+        let id = compute_job_id(&company, &title, &location);
         jobs.push(RawJob {
             id,
             source: "Guichet-Emplois".to_string(),
+            title,
+            company,
+            location,
+            salary,
+            published_at,
+            url,
+            description,
+        });
+    }
+
+    Ok(jobs)
+}
+
+/// Collecte publique sur Jobillico (Montréal / Rive-Sud / Québec — sans CAPTCHA).
+async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJob>, String> {
+    let resp = client
+        .get("https://www.jobillico.com/recherche-emploi")
+        .query(&[("skwd", query), ("l", "Montréal")])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+
+    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let re_card = Regex::new(
+        r#"(?s)<header class="[^"]*v2-se-card__head">(.*?)</header>(.*?)<li class="list__item v2-se-card__meta__item v2-se-card__meta__item--fav">"#,
+    )
+    .expect("regex valide");
+    let re_title_link = Regex::new(
+        r#"(?s)<h2 class="v2-se-card__title[^"]*">\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#,
+    )
+    .expect("regex valide");
+    let re_company = Regex::new(r#"(?s)<h3 class="v2-se-card__company"[^>]*>(.*?)</h3>"#)
+        .expect("regex valide");
+    let re_desc = Regex::new(r#"(?s)<p class="v2-se-card__desc[^"]*">(.*?)</p>"#)
+        .expect("regex valide");
+    let re_salary = Regex::new(r#"(?s)icon--information--money"></span>\s*<p[^>]*>(.*?)</p>"#)
+        .expect("regex valide");
+    let re_pos = Regex::new(r#"(?s)icon--information--position"></span>\s*<p[^>]*>(.*?)</p>"#)
+        .expect("regex valide");
+    let re_time = Regex::new(r#"<time[^>]*datetime="([^"]+)""#).expect("regex valide");
+
+    let mut jobs = Vec::new();
+    for cap in re_card.captures_iter(&html).take(25) {
+        let head = &cap[1];
+        let body = &cap[2];
+
+        // Ignore les cartes sponsorisées génériques hors requête
+        if head.contains("gtm_searchEngine-featuredJob") {
+            continue;
+        }
+
+        let Some(tl) = re_title_link.captures(head) else {
+            continue;
+        };
+        let href_raw = tl[1].trim();
+        let clean_href = href_raw.split('?').next().unwrap_or(href_raw);
+        let url = if clean_href.starts_with("http") {
+            clean_href.to_string()
+        } else {
+            format!("https://www.jobillico.com{}", clean_href)
+        };
+        let title = clean_html(&tl[2]);
+        if title.is_empty() {
+            continue;
+        }
+
+        let company = re_company
+            .captures(head)
+            .map(|c| clean_html(&c[1]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Employeur non précisé".to_string());
+
+        let desc_snippet = re_desc
+            .captures(body)
+            .map(|c| clean_html(&c[1]))
+            .unwrap_or_default();
+
+        let location = re_pos
+            .captures(body)
+            .map(|c| clean_html(&c[1]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Québec".to_string());
+
+        let salary = re_salary
+            .captures(body)
+            .map(|c| clean_html(&c[1]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Non précisé".to_string());
+
+        let published_at = re_time
+            .captures(body)
+            .map(|c| c[1].trim().to_string())
+            .unwrap_or_else(|| "Inconnue".to_string());
+
+        let description = if desc_snippet.is_empty() {
+            format!("Poste : {} | Entreprise : {} | Lieu : {}", title, company, location)
+        } else {
+            desc_snippet
+        };
+
+        if !is_location_allowed(&location, &title, &description)
+            || is_off_topic_role(&title, &description)
+        {
+            continue;
+        }
+
+        let id = compute_job_id(&company, &title, &location);
+        jobs.push(RawJob {
+            id,
+            source: "Jobillico".to_string(),
             title,
             company,
             location,
@@ -308,7 +610,7 @@ async fn fetch_adzuna_canada(
             ("app_key", app_key),
             ("what", query),
             ("where", "Montreal"),
-            ("results_per_page", "10"),
+            ("results_per_page", "20"),
             ("sort_by", "date"),
         ])
         .send()
@@ -348,7 +650,11 @@ async fn fetch_adzuna_canada(
                 _ => "Non précisé".to_string(),
             };
 
-            if title.is_empty() || url.is_empty() || !is_location_allowed(&location, &description) {
+            if title.is_empty()
+                || url.is_empty()
+                || !is_location_allowed(&location, &title, &description)
+                || is_off_topic_role(&title, &description)
+            {
                 continue;
             }
 
@@ -370,21 +676,14 @@ async fn fetch_adzuna_canada(
     Ok(jobs)
 }
 
-/// Collecte depuis l'API publique Remotive (filtrée Canada/Worldwide + pertinence cyber/IT).
-async fn fetch_remotive_canada(client: &Client, ctx: &CandidateContext) -> Result<Vec<RawJob>, String> {
-    let resp = client
-        .get("https://remotive.com/api/remote-jobs")
-        .query(&[("limit", "50")])
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-
-    let json: Value = resp.json().await.map_err(|e| e.to_string())?;
+/// Collecte Remotive restreinte aux catégories `devops` et `information-technology`,
+/// filtrée strictement sur `Canada` ou `Worldwide` (exclut `Americas`, `LATAM`, `USA`).
+async fn fetch_remotive_targeted(
+    client: &Client,
+    ctx: &CandidateContext,
+) -> Result<Vec<RawJob>, String> {
     let mut jobs = Vec::new();
+    let mut seen = HashSet::new();
 
     let kw_lowers: Vec<String> = ctx
         .priority_keywords
@@ -399,9 +698,10 @@ async fn fetch_remotive_canada(client: &Client, ctx: &CandidateContext) -> Resul
                 "iam",
                 "infosec",
                 "helpdesk",
-                "support",
+                "it support",
                 "sysadmin",
-                "cloud",
+                "active directory",
+                "entra",
                 "network",
             ]
             .iter()
@@ -409,68 +709,101 @@ async fn fetch_remotive_canada(client: &Client, ctx: &CandidateContext) -> Resul
         )
         .collect();
 
-    if let Some(list) = json["jobs"].as_array() {
-        for item in list {
-            let location = item["candidate_required_location"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let loc_lower = location.to_lowercase();
-            let canada_ok = loc_lower.is_empty()
-                || loc_lower.contains("canada")
-                || loc_lower.contains("worldwide")
-                || loc_lower.contains("north america")
-                || loc_lower.contains("americas")
-                || loc_lower.contains("anywhere");
-            if !canada_ok {
-                continue;
+    for category in ["devops", "information-technology"] {
+        let resp = client
+            .get("https://remotive.com/api/remote-jobs")
+            .query(&[("category", category), ("limit", "40")])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !resp.status().is_success() {
+            continue;
+        }
+
+        let json: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(list) = json["jobs"].as_array() {
+            for item in list {
+                let location_raw = item["candidate_required_location"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let loc_l = location_raw.to_lowercase();
+
+                // Exclure explicitement Americas, LATAM, USA / US only
+                if loc_l.contains("americas")
+                    || loc_l.contains("latam")
+                    || loc_l.contains("usa")
+                    || loc_l.contains("united states")
+                    || loc_l.contains("us only")
+                {
+                    continue;
+                }
+
+                // Accepter strictement Canada ou Worldwide / Anywhere
+                let ok_ca_world = loc_l.is_empty()
+                    || loc_l.contains("canada")
+                    || loc_l.contains("worldwide")
+                    || loc_l.contains("anywhere");
+                if !ok_ca_world {
+                    continue;
+                }
+
+                let title = item["title"].as_str().unwrap_or("").trim().to_string();
+                let company = item["company_name"]
+                    .as_str()
+                    .unwrap_or("Employeur non précisé")
+                    .trim()
+                    .to_string();
+                let url = item["url"].as_str().unwrap_or("").trim().to_string();
+                let raw_desc = clean_html(item["description"].as_str().unwrap_or(""));
+                let description: String = raw_desc.chars().take(1200).collect();
+
+                if title.is_empty() || url.is_empty() || is_off_topic_role(&title, &description) {
+                    continue;
+                }
+
+                let combined = format!("{} {}", title, description).to_lowercase();
+                if !kw_lowers.iter().any(|k| combined.contains(k)) {
+                    continue;
+                }
+
+                let final_location = if location_raw.is_empty() {
+                    "Télétravail (Worldwide)".to_string()
+                } else {
+                    format!("Télétravail ({})", location_raw)
+                };
+                if !is_location_allowed(&final_location, &title, &description) {
+                    continue;
+                }
+
+                let salary = item["salary"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Non précisé")
+                    .to_string();
+                let published_at = item["publication_date"]
+                    .as_str()
+                    .unwrap_or("Inconnue")
+                    .to_string();
+
+                let id = compute_job_id(&company, &title, &final_location);
+                if seen.insert(id.clone()) {
+                    jobs.push(RawJob {
+                        id,
+                        source: "Remotive".to_string(),
+                        title,
+                        company,
+                        location: final_location,
+                        salary,
+                        published_at,
+                        url,
+                        description,
+                    });
+                }
             }
-
-            let title = item["title"].as_str().unwrap_or("").trim().to_string();
-            let company = item["company_name"]
-                .as_str()
-                .unwrap_or("Employeur non précisé")
-                .trim()
-                .to_string();
-            let url = item["url"].as_str().unwrap_or("").trim().to_string();
-            let raw_desc = clean_html(item["description"].as_str().unwrap_or(""));
-            let description: String = raw_desc.chars().take(1200).collect();
-
-            let combined = format!("{} {}", title, description).to_lowercase();
-            let is_relevant = kw_lowers.iter().any(|k| combined.contains(k));
-            if !is_relevant || title.is_empty() || url.is_empty() {
-                continue;
-            }
-
-            let salary = item["salary"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Non précisé")
-                .to_string();
-            let published_at = item["publication_date"]
-                .as_str()
-                .unwrap_or("Inconnue")
-                .to_string();
-
-            let final_location = if location.is_empty() {
-                "Télétravail (Global)".to_string()
-            } else {
-                format!("Télétravail ({})", location)
-            };
-            let id = compute_job_id(&company, &title, &final_location);
-            jobs.push(RawJob {
-                id,
-                source: "Remotive".to_string(),
-                title,
-                company,
-                location: final_location,
-                salary,
-                published_at,
-                url,
-                description,
-            });
         }
     }
 

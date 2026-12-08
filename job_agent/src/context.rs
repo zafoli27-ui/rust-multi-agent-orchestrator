@@ -107,12 +107,32 @@ fn extract_backtick_keywords(criteres: &str) -> Vec<String> {
     out
 }
 
-/// Extrait les requêtes de recherche ciblées à partir des titres de postes dans `criteres.md`.
+/// Extrait les requêtes de recherche ciblées à partir des titres de postes dans `criteres.md`,
+/// en incluant un socle équilibré de requêtes locales Québec/Canada accessibles (cybersécurité, SOC, IAM, AD, N2/sysadmin).
 fn extract_search_queries(criteres: &str, profil: &str) -> Vec<String> {
     let mut queries = Vec::new();
     let mut seen = HashSet::new();
-    let mut in_postes_section = false;
 
+    // Socle prioritaire ciblé Québec / Grand Montréal (si le profil est orienté cyber/TI)
+    let lower_all = format!("{} {}", criteres, profil).to_lowercase();
+    if lower_all.contains("cybersécurité") || lower_all.contains("soc") || lower_all.contains("active directory") {
+        for q in [
+            "analyste cybersécurité",
+            "analyste sécurité informatique",
+            "technicien sécurité informatique",
+            "analyste SOC",
+            "gestion des accès IAM",
+            "administrateur Active Directory",
+            "technicien informatique niveau 2",
+            "administrateur systèmes réseau",
+        ] {
+            if seen.insert(q.to_lowercase()) {
+                queries.push(q.to_string());
+            }
+        }
+    }
+
+    let mut in_postes_section = false;
     for raw_line in criteres.lines() {
         let line = raw_line.trim();
         if line.starts_with("## 1.") || line.to_lowercase().contains("postes visés") {
@@ -125,15 +145,10 @@ fn extract_search_queries(criteres: &str, profil: &str) -> Vec<String> {
         if in_postes_section && line.starts_with("- ") {
             let content = line.trim_start_matches("- ").trim();
             for part in content.split('/') {
-                // Nettoie les parenthèses longues pour obtenir une requête de recherche propre
-                let clean = part
-                    .split('(')
-                    .next()
-                    .unwrap_or(part)
-                    .trim();
-                if clean.len() >= 4 && clean.len() <= 45 {
+                let clean = part.split('(').next().unwrap_or(part).trim();
+                if clean.len() >= 5 && clean.len() <= 45 {
                     let key = clean.to_lowercase();
-                    if seen.insert(key) {
+                    if key != "tier 1" && seen.insert(key) {
                         queries.push(clean.to_string());
                     }
                 }
@@ -141,23 +156,11 @@ fn extract_search_queries(criteres: &str, profil: &str) -> Vec<String> {
         }
     }
 
-    // Repli si aucun poste n'a été trouvé dans criteres.md
     if queries.is_empty() {
-        let lower_profil = profil.to_lowercase();
-        if lower_profil.contains("cybersécurité") || lower_profil.contains("soc") {
-            queries.extend([
-                "Analyste cybersécurité".to_string(),
-                "SOC Analyst".to_string(),
-                "Cybersecurity Analyst".to_string(),
-                "Technicien informatique".to_string(),
-            ]);
-        } else {
-            queries.push("IT Specialist".to_string());
-        }
+        queries.push("IT Specialist".to_string());
     }
 
-    // Conserve un jeu équilibré des 8 meilleures requêtes pour la collecte
-    queries.truncate(8);
+    queries.truncate(10);
     queries
 }
 
