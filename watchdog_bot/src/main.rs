@@ -23,8 +23,10 @@
 use chrono::Local;
 use serde_json::{json, Value};
 use std::env;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 use sysinfo::{Disks, System};
@@ -35,22 +37,78 @@ fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
 }
 
-fn find_executable(name: &str) -> String {
-    let candidates = vec![
-        format!("./target/release/{}", name),
-        format!("../target/release/{}", name),
-        format!("./{}", name),
-        format!("../{}", name),
-        format!("C:/Agents/target/release/{}", name),
-        format!("C:/Agents/chat_bot/target/release/{}", name),
-        format!("C:/Agents/job_agent/target/release/{}", name),
-    ];
+/// Résout le répertoire racine du workspace à partir de l'exécutable (portable même sous `SYSTEM`).
+fn resolve_workspace_dir() -> PathBuf {
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            // Ex. C:\Agents\target\release\watchdog_bot.exe -> C:\Agents
+            if let Some(target_dir) = exe_dir.parent() {
+                if let Some(root_dir) = target_dir.parent() {
+                    if root_dir.join(".env").exists() || root_dir.join("Cargo.toml").exists() {
+                        return root_dir.to_path_buf();
+                    }
+                }
+            }
+            if exe_dir.join(".env").exists() {
+                return exe_dir.to_path_buf();
+            }
+        }
+    }
+    let default_root = PathBuf::from("C:/Agents");
+    if default_root.exists() {
+        return default_root;
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Charge `.env` depuis le dossier de l'exécutable, le workspace racine ou `C:\Agents\.env`.
+fn load_env_reliably(workspace_dir: &Path) {
+    let mut candidates = vec![workspace_dir.join(".env")];
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join(".env"));
+        }
+    }
+    candidates.push(PathBuf::from("C:/Agents/.env"));
+    candidates.push(PathBuf::from("./.env"));
+    candidates.push(PathBuf::from("../.env"));
+
     for path in candidates {
-        if Path::new(&path).exists() {
+        if path.exists() {
+            let _ = dotenvy::from_path(&path);
+            if env::var("TELEGRAM_WATCH_TOKEN").is_ok() || env::var("TELEGRAM_BOT_TOKEN").is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+/// Journalise un événement minimal (sans aucun secret) dans `watchdog_startup.log`.
+fn log_boot_event(workspace_dir: &Path, message: &str) {
+    let log_path = workspace_dir.join("watchdog_startup.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), message);
+    }
+}
+
+fn find_executable(workspace_dir: &Path, name: &str) -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join(name));
+        }
+    }
+    candidates.push(workspace_dir.join("target").join("release").join(name));
+    candidates.push(PathBuf::from(format!("./target/release/{}", name)));
+    candidates.push(PathBuf::from(format!("../target/release/{}", name)));
+    candidates.push(PathBuf::from(format!("C:/Agents/target/release/{}", name)));
+
+    for path in candidates {
+        if path.exists() {
             return path;
         }
     }
-    name.to_string()
+    PathBuf::from(name)
 }
 
 fn get_process_pids(exe_name: &str) -> Vec<u32> {
@@ -97,11 +155,11 @@ fn stop_process(exe_name: &str) -> Result<String, String> {
     }
 }
 
-fn start_process(exe_name: &str) -> Result<String, String> {
-    let path = find_executable(exe_name);
-    let target = if Path::new(&path).exists() { &path } else { exe_name };
+fn start_process(workspace_dir: &Path, exe_name: &str) -> Result<String, String> {
+    let target = find_executable(workspace_dir, exe_name);
 
-    let res = StdCommand::new(target)
+    let res = StdCommand::new(&target)
+        .current_dir(workspace_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 
@@ -312,11 +370,15 @@ async fn edit_message(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
-    dotenvy::from_path("C:/Agents/.env").ok();
-    if env::var("TELEGRAM_WATCH_TOKEN").is_err() && Path::new("../.env").exists() {
-        dotenvy::from_filename("../.env").ok();
-    }
+    let workspace_dir = resolve_workspace_dir();
+    load_env_reliably(&workspace_dir);
+    log_boot_event(
+        &workspace_dir,
+        &format!(
+            "Démarrage watchdog_bot (workspace: {})",
+            workspace_dir.display()
+        ),
+    );
 
     let token = env::var("TELEGRAM_WATCH_TOKEN")
         .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
@@ -327,6 +389,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .timeout(Duration::from_secs(45))
         .build()?;
     let tg_url = format!("https://api.telegram.org/bot{}", token);
+
+    // Résilience au démarrage Windows (Wi-Fi / DNS encore en cours d'initialisation) :
+    // attend que l'API Telegram réponde sans jamais quitter sur erreur réseau.
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        match client.get(format!("{}/getMe", tg_url)).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                log_boot_event(
+                    &workspace_dir,
+                    &format!("Connecté à l'API Telegram (tentative {})", attempt),
+                );
+                break;
+            }
+            Ok(resp) => {
+                let msg = format!(
+                    "API Telegram non prête au démarrage (HTTP {}, tentative {}), nouvel essai dans 5s...",
+                    resp.status(),
+                    attempt
+                );
+                eprintln!("{}", msg);
+                if attempt <= 3 || attempt % 6 == 0 {
+                    log_boot_event(&workspace_dir, &msg);
+                }
+            }
+            Err(_) => {
+                let msg = format!(
+                    "Réseau/Wi-Fi indisponible au démarrage (tentative {}), nouvel essai dans 5s...",
+                    attempt
+                );
+                eprintln!("{}", msg);
+                if attempt <= 3 || attempt % 6 == 0 {
+                    log_boot_event(&workspace_dir, &msg);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 
     println!("watchdog_bot actif sur Telegram.");
 
@@ -341,11 +441,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let updates: Value = match res {
             Ok(r) => match r.json().await {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
             },
-            Err(e) => {
-                eprintln!("Erreur réseau Telegram : {}", e);
-                tokio::time::sleep(Duration::from_secs(3)).await;
+            Err(_) => {
+                eprintln!("Erreur réseau Telegram (nouvel essai dans 5s)...");
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
         };
@@ -429,7 +532,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("job"))).await;
                         }
                         "action_start_chat" => {
-                            let note = start_process("chat_bot.exe").unwrap_or_else(|e| e);
+                            let note = start_process(&workspace_dir, "chat_bot.exe").unwrap_or_else(|e| e);
                             tokio::time::sleep(Duration::from_millis(800)).await;
                             let body = build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
                             edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("chat"))).await;
@@ -443,7 +546,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "action_restart_chat" => {
                             let _ = stop_process("chat_bot.exe");
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let note = match start_process("chat_bot.exe") {
+                            let note = match start_process(&workspace_dir, "chat_bot.exe") {
                                 Ok(m) => format!("🔄 Redémarrage effectué : {}", m),
                                 Err(e) => e,
                             };
@@ -452,7 +555,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("chat"))).await;
                         }
                         "action_start_job" => {
-                            let note = start_process("job_agent.exe").unwrap_or_else(|e| e);
+                            let note = start_process(&workspace_dir, "job_agent.exe").unwrap_or_else(|e| e);
                             tokio::time::sleep(Duration::from_millis(800)).await;
                             let body = build_bot_panel_text("💼", "job_agent", "job_agent.exe", Some(&note));
                             edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("job"))).await;
@@ -466,7 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "action_restart_job" => {
                             let _ = stop_process("job_agent.exe");
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let note = match start_process("job_agent.exe") {
+                            let note = match start_process(&workspace_dir, "job_agent.exe") {
                                 Ok(m) => format!("🔄 Redémarrage effectué : {}", m),
                                 Err(e) => e,
                             };
