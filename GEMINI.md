@@ -63,3 +63,8 @@ Le projet est organisé en un workspace Cargo unique (`C:\Agents\Cargo.toml`, `r
 - **Portabilité et hygiène Git** :
   - Le dépôt doit rester réutilisable par n'importe quel utilisateur après un simple `git clone` (aucun secret, CV, profil personnel ou chemin/nom en dur dans les fichiers versionnés).
   - Les fichiers sensibles et personnels (`.env`, `job_agent/contexte/*` hors `*.example.*`, PDF/DOCX, `/target/`) doivent rester exclus via `.gitignore` ; fournir à la place des modèles versionnés (`.env.example`, `*.example.md`).
+- **Convention d'interface Telegram (agents opérationnels uniquement — hors `chat_bot`)** :
+  - Tous les agents opérationnels (`watchdog_bot`, `job_agent` et futurs agents de supervision/automatisation, **à l'exclusion explicite de `chat_bot`** qui reste un bot conversationnel libre) doivent respecter ces 3 règles :
+    1. **Ne jamais supprimer l'historique de discussion** : interdiction d'appeler `deleteMessage` pour nettoyer le chat ; conserver les messages, logs et fichiers PDF précédents.
+    2. **Mise à jour sur place via `editMessageText` + `answerCallbackQuery`** : mettre à jour le message de menu courant avec l'état réel à jour et un horodatage (`HH:MM:SS`) pour éviter l'erreur Telegram `message is not modified`, et proposer un bouton `🔄 Actualiser` sur les vues d'état/listes.
+    3. **Navigation cohérente** : toujours afficher un bouton `🏠 Menu principal` (en plus d'un éventuel `⬅️ Retour` contextuel) sur chaque sous-menu et fiche détaillée.

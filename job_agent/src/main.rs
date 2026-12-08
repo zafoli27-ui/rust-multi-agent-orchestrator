@@ -115,6 +115,10 @@ fn format_job_alert(job: &JobRecord) -> String {
     )
 }
 
+fn now_hms() -> String {
+    Local::now().format("%H:%M:%S").to_string()
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -123,24 +127,71 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn job_inline_keyboard(job: &JobRecord, back_callback: Option<&str>) -> Value {
+fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
+    let (valid_count, rejected_count) = db
+        .count_offers_by_threshold(min_score as i64)
+        .unwrap_or((0, 0));
+    let stats = db.get_stats().unwrap_or_default();
+
+    let text = format!(
+        "💼 job_agent — Menu principal\n\n\
+         📊 Mémoire SQLite : {} offre(s) (✅ {} validée(s) >= {}/100 | ❌ {} écartée(s))\n\
+         📁 En préparation : {} | 💾 Sauvegardées : {}\n\n\
+         Commandes : /start, /offres, /scan, /generate <id>, /keywords, /stats\n\
+         🕒 Mis à jour : {}",
+        stats.total,
+        valid_count,
+        min_score,
+        rejected_count,
+        stats.en_preparation,
+        stats.sauvegardees,
+        now_hms()
+    );
+
+    let markup = json!({
+        "inline_keyboard": [
+            [
+                { "text": format!("📋 Offres (✅ {} / ❌ {})", valid_count, rejected_count), "callback_data": "offers:menu" }
+            ],
+            [
+                { "text": "🔎 Lancer un scan", "callback_data": "menu:scan" },
+                { "text": "📊 Statistiques", "callback_data": "menu:stats" }
+            ],
+            [
+                { "text": "🏷️ Mots-clés", "callback_data": "menu:keywords" },
+                { "text": "🔄 Actualiser", "callback_data": "menu:main" }
+            ]
+        ]
+    });
+
+    (text, markup)
+}
+
+fn job_inline_keyboard(job: &JobRecord, origin: Option<&str>) -> Value {
+    let suffix = origin.unwrap_or("alert");
     let mut rows = vec![
         json!([
             { "text": "✅ Postuler", "callback_data": format!("apply:{}", job.id) },
             { "text": "🔗 Voir l'offre", "url": job.url }
         ]),
         json!([
-            { "text": "💾 Sauvegarder", "callback_data": format!("save:{}", job.id) },
+            { "text": "💾 Sauvegarder", "callback_data": format!("save:{}:{}", job.id, suffix) },
             { "text": "🔍 Analyser", "callback_data": format!("detail:{}", job.id) },
-            { "text": "❌ Ignorer", "callback_data": format!("ignore:{}", job.id) }
+            { "text": "❌ Ignorer", "callback_data": format!("ignore:{}:{}", job.id, suffix) }
         ]),
     ];
 
-    if let Some(cb) = back_callback {
-        rows.push(json!([
-            { "text": "⬅️ Retour", "callback_data": cb }
-        ]));
+    let mut nav_row = Vec::new();
+    if let Some(orig) = origin {
+        let back_cb = match orig {
+            "rejected" => "offers:rejected",
+            "valid" => "offers:valid",
+            _ => "offers:menu",
+        };
+        nav_row.push(json!({ "text": "⬅️ Retour", "callback_data": back_cb }));
     }
+    nav_row.push(json!({ "text": "🏠 Menu principal", "callback_data": "menu:main" }));
+    rows.push(Value::Array(nav_row));
 
     json!({ "inline_keyboard": rows })
 }
@@ -154,15 +205,22 @@ fn build_offers_dashboard(db: &JobDb, min_score: i32) -> (String, Value) {
         "📋 Consultation des offres (seuil >= {}/100)\n\n\
          ✅ Offres validées : {}\n\
          ❌ Offres écartées : {}\n\n\
-         Choisis une liste ci-dessous pour consulter ou repêcher une offre :",
-        min_score, valid_count, rejected_count
+         Choisis une liste ci-dessous pour consulter ou repêcher une offre :\n\
+         🕒 Mis à jour : {}",
+        min_score, valid_count, rejected_count, now_hms()
     );
 
     let markup = json!({
-        "inline_keyboard": [[
-            { "text": format!("✅ Offres validées ({})", valid_count), "callback_data": "offers:valid" },
-            { "text": format!("❌ Offres écartées ({})", rejected_count), "callback_data": "offers:rejected" }
-        ]]
+        "inline_keyboard": [
+            [
+                { "text": format!("✅ Offres validées ({})", valid_count), "callback_data": "offers:valid" },
+                { "text": format!("❌ Offres écartées ({})", rejected_count), "callback_data": "offers:rejected" }
+            ],
+            [
+                { "text": "🔄 Actualiser", "callback_data": "offers:menu" },
+                { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+            ]
+        ]
     });
 
     (text, markup)
@@ -173,12 +231,28 @@ fn build_offers_list_view(
     offers: &[JobRecord],
     origin: &str,
 ) -> (String, Value) {
+    let refresh_cb = if origin == "rejected" {
+        "offers:rejected"
+    } else {
+        "offers:valid"
+    };
+
     if offers.is_empty() {
-        let text = format!("{}\n\nAucune offre dans cette catégorie pour le moment.", heading);
+        let text = format!(
+            "{}\n\nAucune offre dans cette catégorie pour le moment.\n\n🕒 Mis à jour : {}",
+            heading,
+            now_hms()
+        );
         let markup = json!({
-            "inline_keyboard": [[
-                { "text": "⬅️ Retour", "callback_data": "offers:menu" }
-            ]]
+            "inline_keyboard": [
+                [
+                    { "text": "🔄 Actualiser", "callback_data": refresh_cb },
+                    { "text": "⬅️ Retour", "callback_data": "offers:menu" }
+                ],
+                [
+                    { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                ]
+            ]
         });
         return (text, markup);
     }
@@ -195,6 +269,7 @@ fn build_offers_list_view(
             job.row_id, job.score, short_title, short_company, short_loc, job.status, short_reason
         ));
     }
+    lines.push(format!("🕒 Mis à jour : {}", now_hms()));
 
     let text = truncate_chars(&lines.join("\n\n"), 3900);
 
@@ -212,10 +287,77 @@ fn build_offers_list_view(
         rows.push(Value::Array(row));
     }
     rows.push(json!([
+        { "text": "🔄 Actualiser", "callback_data": refresh_cb },
         { "text": "⬅️ Retour", "callback_data": "offers:menu" }
+    ]));
+    rows.push(json!([
+        { "text": "🏠 Menu principal", "callback_data": "menu:main" }
     ]));
 
     (text, json!({ "inline_keyboard": rows }))
+}
+
+fn build_offer_detail_text(job: &JobRecord, status_note: Option<&str>) -> String {
+    let note_line = match status_note {
+        Some(n) => format!("{}\n\n", n),
+        None => String::new(),
+    };
+    format!(
+        "[#{}] Statut : {}\n{}{}\n\n🕒 Mis à jour : {}",
+        job.row_id,
+        job.status,
+        note_line,
+        format_job_alert(job),
+        now_hms()
+    )
+}
+
+fn build_stats_view(db: &JobDb) -> (String, Value) {
+    let body = match db.get_stats() {
+        Ok(s) => format!(
+            "📊 Mémoire SQLite (jobs.db)\n\
+             • Total offres : {}\n\
+             • Nouvelles : {}\n\
+             • Sauvegardées : {}\n\
+             • En préparation : {}\n\
+             • Ignorées : {}\n\
+             • Score moyen : {:.1}/100\n\n\
+             🕒 Mis à jour : {}",
+            s.total,
+            s.nouvelles,
+            s.sauvegardees,
+            s.en_preparation,
+            s.ignorees,
+            s.avg_score,
+            now_hms()
+        ),
+        Err(e) => format!("Erreur lecture SQLite : {}\n🕒 {}", e, now_hms()),
+    };
+    let markup = json!({
+        "inline_keyboard": [[
+            { "text": "🔄 Actualiser", "callback_data": "menu:stats" },
+            { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+        ]]
+    });
+    (body, markup)
+}
+
+fn build_keywords_view(ctx: &CandidateContext) -> (String, Value) {
+    let body = format!(
+        "🔎 Requêtes de recherche ({}) :\n• {}\n\n🏷️ Mots-clés prioritaires ({}) :\n{}\n\n🕒 Mis à jour : {}",
+        ctx.search_queries.len(),
+        ctx.search_queries.join("\n• "),
+        ctx.priority_keywords.len(),
+        ctx.priority_keywords.join(", "),
+        now_hms()
+    );
+    let markup = json!({
+        "inline_keyboard": [[
+            { "text": "🔄 Actualiser", "callback_data": "menu:keywords" },
+            { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+        ]]
+    });
+    (body, markup)
 }
 
 async fn send_tg_message(
@@ -732,16 +874,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     match text {
-                        "/start" | "/help" => {
-                            let help = "💼 job_agent (Phases 1 & 2 — Veille, Scoring & PDF Typst)\n\n\
-                                Commandes disponibles :\n\
-                                • /offres — Consulter et repêcher les offres validées ou écartées\n\
-                                • /generate <id> — Générer CV + lettre PDF pour une offre (#ID)\n\
-                                • /scan — Lancer une veille immédiate et scorer les nouvelles offres\n\
-                                • /keywords — Voir les requêtes et mots-clés extraits de ton contexte\n\
-                                • /stats — Voir les statistiques de la base SQLite\n\
-                                • /help — Afficher cette aide";
-                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, help, None).await;
+                        "/start" | "/menu" | "/help" => {
+                            let (body, markup) = build_main_menu_view(&db, get_min_score());
+                            send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                &body,
+                                Some(markup),
+                            )
+                            .await;
                         }
                         _ if text.starts_with("/generate") => {
                             let arg = text.trim_start_matches("/generate").trim().trim_start_matches('#');
@@ -750,7 +892,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &tg_client,
                                     &tg_url,
                                     &allowed_chat_id,
-                                    "Usage : /generate <id> (ex. /generate 1 — utilise /offres pour voir les #ID).",
+                                    "Usage : /generate <id> (ex. /generate 6 — utilise /offres pour voir les #ID).",
                                     None,
                                 )
                                 .await;
@@ -800,35 +942,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "/keywords" => {
                             let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
-                            let body = format!(
-                                "🔎 Requêtes de recherche ({}) :\n• {}\n\n🏷️ Mots-clés prioritaires ({}) :\n{}",
-                                fresh_ctx.search_queries.len(),
-                                fresh_ctx.search_queries.join("\n• "),
-                                fresh_ctx.priority_keywords.len(),
-                                fresh_ctx.priority_keywords.join(", ")
-                            );
-                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &body, None).await;
+                            let (body, markup) = build_keywords_view(&fresh_ctx);
+                            send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                &body,
+                                Some(markup),
+                            )
+                            .await;
                         }
                         "/stats" => {
-                            let body = match db.get_stats() {
-                                Ok(s) => format!(
-                                    "📊 Mémoire SQLite (jobs.db)\n\
-                                     • Total offres : {}\n\
-                                     • Nouvelles : {}\n\
-                                     • Sauvegardées : {}\n\
-                                     • En préparation : {}\n\
-                                     • Ignorées : {}\n\
-                                     • Score moyen : {:.1}/100",
-                                    s.total,
-                                    s.nouvelles,
-                                    s.sauvegardees,
-                                    s.en_preparation,
-                                    s.ignorees,
-                                    s.avg_score
-                                ),
-                                Err(e) => format!("Erreur lecture SQLite : {}", e),
-                            };
-                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &body, None).await;
+                            let (body, markup) = build_stats_view(&db);
+                            send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                &body,
+                                Some(markup),
+                            )
+                            .await;
                         }
                         "/scan" => {
                             send_tg_message(
@@ -893,6 +1026,108 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .send()
                         .await;
 
+                    if data == "menu:main" {
+                        let (body, markup) = build_main_menu_view(&db, get_min_score());
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    if data == "menu:stats" {
+                        let (body, markup) = build_stats_view(&db);
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    if data == "menu:keywords" {
+                        let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
+                        let (body, markup) = build_keywords_view(&fresh_ctx);
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    if data == "menu:scan" {
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &format!(
+                                "🔎 Veille en cours (collecte + déduplication SQLite + scoring IA)...\n\n🕒 {}",
+                                now_hms()
+                            ),
+                            Some(json!({
+                                "inline_keyboard": [[
+                                    { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                                ]]
+                            })),
+                        )
+                        .await;
+
+                        let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
+                        let recap = match run_scan_cycle(
+                            &fresh_ctx,
+                            &db,
+                            Some((&tg_client, &tg_url, &allowed_chat_id)),
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(summary) => format!(
+                                "✅ Scan terminé : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s) (seuil >= {}/100).\n\n🕒 Mis à jour : {}",
+                                summary.collected,
+                                summary.new_inserted,
+                                summary.notified,
+                                get_min_score(),
+                                now_hms()
+                            ),
+                            Err(e) => format!("❌ Erreur pendant le scan : {}\n\n🕒 {}", e, now_hms()),
+                        };
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &recap,
+                            Some(json!({
+                                "inline_keyboard": [
+                                    [
+                                        { "text": "📋 Consulter /offres", "callback_data": "offers:menu" },
+                                        { "text": "🔄 Relancer un scan", "callback_data": "menu:scan" }
+                                    ],
+                                    [
+                                        { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                                    ]
+                                ]
+                            })),
+                        )
+                        .await;
+                        continue;
+                    }
+
                     if data == "offers:menu" {
                         let (body, markup) = build_offers_dashboard(&db, get_min_score());
                         edit_tg_message(
@@ -947,41 +1182,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut parts = rest.split(':');
                         let row_id = parts.next().and_then(|s| s.parse::<i64>().ok());
                         let origin = parts.next().unwrap_or("valid");
-                        let back_cb = if origin == "rejected" {
-                            "offers:rejected"
-                        } else {
-                            "offers:valid"
-                        };
 
                         if let Some(id_num) = row_id {
                             if let Ok(Some(job)) = db.get_offer_by_id(id_num) {
-                                let header = format!("[#{}] Statut : {}\n\n", job.row_id, job.status);
-                                let body = format!("{}{}", header, format_job_alert(&job));
+                                let body = build_offer_detail_text(&job, None);
                                 edit_tg_message(
                                     &tg_client,
                                     &tg_url,
                                     &allowed_chat_id,
                                     message_id,
                                     &body,
-                                    Some(job_inline_keyboard(&job, Some(back_cb))),
+                                    Some(job_inline_keyboard(&job, Some(origin))),
                                 )
                                 .await;
                                 continue;
                             }
                         }
 
-                        send_tg_message(
+                        edit_tg_message(
                             &tg_client,
                             &tg_url,
                             &allowed_chat_id,
-                            "Offre introuvable dans la base locale.",
-                            None,
+                            message_id,
+                            &format!("Offre introuvable dans la base locale.\n\n🕒 {}", now_hms()),
+                            Some(json!({
+                                "inline_keyboard": [[
+                                    { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                                ]]
+                            })),
                         )
                         .await;
                         continue;
                     }
 
-                    if let Some((action, job_id)) = data.split_once(':') {
+                    if let Some((action, rest)) = data.split_once(':') {
+                        let (job_id, origin_opt) = match rest.split_once(':') {
+                            Some((id_part, orig)) => (id_part, if orig == "alert" { None } else { Some(orig) }),
+                            None => (rest, None),
+                        };
+
                         match action {
                             "apply" => match db.get_by_id(job_id) {
                                 Ok(Some(job)) => {
@@ -1010,25 +1249,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             },
                             "save" => {
                                 let _ = db.update_status(job_id, "sauvegardee");
-                                send_tg_message(
-                                    &tg_client,
-                                    &tg_url,
-                                    &allowed_chat_id,
-                                    "💾 Offre sauvegardée dans la base SQLite.",
-                                    None,
-                                )
-                                .await;
+                                if let Ok(Some(job)) = db.get_by_id(job_id) {
+                                    let body = build_offer_detail_text(
+                                        &job,
+                                        Some("💾 Statut mis à jour : sauvegardée dans SQLite."),
+                                    );
+                                    edit_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        message_id,
+                                        &body,
+                                        Some(job_inline_keyboard(&job, origin_opt)),
+                                    )
+                                    .await;
+                                }
                             }
                             "ignore" => {
                                 let _ = db.update_status(job_id, "ignoree");
-                                send_tg_message(
-                                    &tg_client,
-                                    &tg_url,
-                                    &allowed_chat_id,
-                                    "🗑️ Offre marquée comme ignorée (ne sera plus proposée).",
-                                    None,
-                                )
-                                .await;
+                                if let Ok(Some(job)) = db.get_by_id(job_id) {
+                                    let body = build_offer_detail_text(
+                                        &job,
+                                        Some("🗑️ Statut mis à jour : ignorée (ne sera plus proposée)."),
+                                    );
+                                    edit_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        message_id,
+                                        &body,
+                                        Some(job_inline_keyboard(&job, origin_opt)),
+                                    )
+                                    .await;
+                                }
                             }
                             "detail" => match db.get_by_id(job_id) {
                                 Ok(Some(job)) => {

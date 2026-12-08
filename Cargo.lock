@@ -1839,6 +1839,7 @@ dependencies = [
 name = "watchdog_bot"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dotenvy",
  "reqwest",
  "serde",
