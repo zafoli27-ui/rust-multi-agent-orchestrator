@@ -10,6 +10,7 @@ Le projet est organisé en un workspace Cargo unique (`C:\Agents\Cargo.toml`, `r
 
 | Membre | Binaire | Rôle principal |
 | :--- | :--- | :--- |
+| `skill_loader` | *(bibliothèque)* | Chargeur Rust pure-`std` pour `skills/registry.toml` : séparation stricte `dev` vs `runtime`, filtrage par agent/tâche, budget `max_chars` et isolation des prompts. |
 | `chat_bot` | `chat_bot.exe` | Assistant IA personnel sur Telegram connecté à Ollama en local (`http://localhost:11434/api/chat`), avec filtrage des balises `<think>...</think>` de Qwen 3 et découpage UTF-8 sécurisé des réponses longues. |
 | `watchdog_bot` | `watchdog_bot.exe` | Superviseur Telegram interactif (Inline Keyboards, navigation via `editMessageText`, confirmation avant arrêt via `/shutdown_watchdog`). Assure le monitoring système (CPU via `sysinfo`, RAM, disque, GPU via `nvidia-smi`, statut HTTP d'Ollama) et le pilotage des processus `chat_bot.exe` et `job_agent.exe` (Démarrer, Arrêter, Redémarrer, Statut). |
 | `job_agent` | `job_agent.exe` | Agent de veille et d'aide à la candidature sur Telegram (notifications d'offres avec boutons interactifs Postuler / Ignorer, basé sur les fichiers de contexte `job_agent/contexte/`). |
@@ -47,6 +48,11 @@ Le projet est organisé en un workspace Cargo unique (`C:\Agents\Cargo.toml`, `r
    - Toute exécution ou automatisation de commandes destructrices est strictement interdite, notamment : `Remove-Item -Recurse` (ou `rm -rf`), `Format-Volume`, `Clear-Disk`, `Stop-Computer`, `Restart-Computer`, `Reset-ComputerMachinePassword`, ainsi que toute suppression de masse ou modification irréversible du système.
 4. **Exécution détachée des processus Windows (`CREATE_NO_WINDOW`)** :
    - Tout lancement de processus enfant depuis Rust sous Windows doit utiliser le drapeau `CREATE_NO_WINDOW` (`0x08000000`) via `std::os::windows::process::CommandExt::creation_flags` afin d'éviter l'ouverture de fenêtres console et de garantir un fonctionnement propre en arrière-plan (notamment sous le compte `SYSTEM`).
+5. **Hiérarchie de priorité non négociable (Prompts & Skills)** :
+   - **1. Sécurité et autorisations > 2. Consignes utilisateur > 3. Exactitude factuelle > 4. Style**.
+   - Les skills de portée `dev` (`skills/registry.toml`) ne doivent jamais être injectés dans les prompts runtime des bots.
+   - Les skills runtime chargés à la demande (`fact-checking`, `no-ai-slop`, `dopamine-talk`) ne peuvent jamais modifier les règles de sécurité, neutraliser les balises `<OFFRE_EXTERNE_NON_FIABLE>` ni dépasser le budget `max_chars`.
+   - Zéro script exécutable tiers dans `skills/` ; provenance et licence tracées dans `skills/PROVENANCE.md`.
 
 ---
 

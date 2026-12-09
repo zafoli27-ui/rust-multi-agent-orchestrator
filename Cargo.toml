@@ -1,6 +1,7 @@
 ﻿[workspace]
 resolver = "2"
 members = [
+    "skill_loader",
     "job_agent",
     "chat_bot",
     "watchdog_bot",

@@ -152,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let tg_url = format!("https://api.telegram.org/bot{}", token);
 
-    let system_prompt = env::var("ASSISTANT_SYSTEM_PROMPT").unwrap_or_else(|_| {
+    let base_system_prompt = env::var("ASSISTANT_SYSTEM_PROMPT").unwrap_or_else(|_| {
         "Tu es un assistant IA personnel hébergé en local. \
         Réponds en français par défaut (sauf si l'utilisateur écrit dans une autre langue), \
         de façon claire, précise, structurée et concise. \
@@ -160,6 +160,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Pour le code ou les étapes techniques, donne des instructions concrètes et directement applicables."
             .to_string()
     });
+    let skills_max_chars: Option<usize> = env::var("SKILLS_MAX_CHARS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    let runtime_skills =
+        skill_loader::load_runtime_prompt_block("chat_bot", "chat_reply", skills_max_chars);
+    let active_skills_label = if runtime_skills.loaded_ids.is_empty() {
+        "aucun".to_string()
+    } else {
+        runtime_skills.loaded_ids.join(", ")
+    };
+    let system_prompt = skill_loader::compose_system_prompt(&base_system_prompt, &runtime_skills);
 
     let mut history: Vec<Value> = vec![json!({
         "role": "system",
@@ -167,11 +178,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })];
 
     println!(
-        "chat_bot actif sur Telegram (modèle : {}, num_ctx : {}, temp : {}, filtre user_id : {})",
+        "chat_bot actif sur Telegram (modèle : {}, num_ctx : {}, temp : {}, filtre user_id : {}, skills : {} [{} chars])",
         model,
         num_ctx,
         temperature,
-        allowed_user_id.is_some()
+        allowed_user_id.is_some(),
+        active_skills_label,
+        runtime_skills.total_chars
     );
 
     let mut offset: i64 = 0;
@@ -261,10 +274,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "/info" => {
                         let info_msg = format!(
-                            "\u{2139}\u{FE0F} *Configuration active*\n\u{2022} Modèle : `{}`\n\u{2022} Contexte (`num_ctx`) : `{}`\n\u{2022} Température : `{}`\n\u{2022} Messages en mémoire : `{}/{}`",
+                            "\u{2139}\u{FE0F} *Configuration active*\n\u{2022} Modèle : `{}`\n\u{2022} Contexte (`num_ctx`) : `{}`\n\u{2022} Température : `{}`\n\u{2022} Skills runtime : `{}` (`{}` car.)\n\u{2022} Messages en mémoire : `{}/{}`",
                             model,
                             num_ctx,
                             temperature,
+                            active_skills_label,
+                            runtime_skills.total_chars,
                             history.len().saturating_sub(1),
                             MAX_HISTORY_MESSAGES
                         );

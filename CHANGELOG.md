@@ -6,6 +6,11 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Skills, Chaîne de Confiance & Chargeur Rust (Lot P1 — branche `feat/hardening-skills-portfolio`)
+- **Couche `skills/` & gouvernance (`skills/PROVENANCE.md`, `skills/registry.toml`)** : intégration déclarative uniquement (zéro script exécutable tiers) de 4 skills tiers inspectés et figés sur commit vérifié avec licence MIT (`no-ai-slop` @ `000650b1`, `dopamine-talk` / `dopamine-readme` / `dopamine-changelog` @ `28cfe2c9`, bloc d'override amont retiré de `dopamine-talk`) et création de 5 skills internes (`fact-checking`, `technical-writing`, `code-review`, `self-evaluation`, `linkedin-writing`).
+- **Séparation `dev` / `runtime` & chargeur `skill_loader`** : nouvelle bibliothèque workspace 100 % `std` (zéro dépendance externe ajoutée) filtrant strictement par portée (`dev` jamais injecté dans les bots), `enabled`, agent et tâche, avec plafond strict `max_chars`, sanitisation anti-override/balises et composition prioritaire (`1. Sécurité > 2. Consignes > 3. Faits > 4. Style`, inscrite dans `GEMINI.md`).
+- **Intégration ciblée & évaluation empirique** : branchement de `skill_loader` dans `job_agent` (`offer_extraction`, `cv_generation`, `cover_letter`) et `chat_bot` (`chat_reply`, affiché dans `/info`), 5 tests unitaires dédiés dans `skill_loader`, et rapport d'évaluation comparative réelle sur `huihui_ai/qwen3-abliterated:8b` dans `docs/EVALUATION_SKILLS.md`.
+
 ### Sécurité & Fiabilité (Lot P0 — branche `feat/hardening-skills-portfolio`)
 - **Protection des secrets & OpSec** : sanitisation complète des erreurs `reqwest::Error` dans `chat_bot`, `job_agent`, `watchdog_bot` et `llm.rs` (aucune URL ni token Telegram dans `stderr`) ; passage de `GITHUB_TOKEN` via variables d'environnement temporaires `GIT_CONFIG_COUNT`/`KEY_0`/`VALUE_0` nettoyées en `finally` dans `scripts/push_github.ps1` ; chemins dynamiques via `$PSScriptRoot` dans `setup_watchdog_autostart.ps1` et `scripts/fix_watchdog_autostart.ps1`.
 - **Authentification Telegram stricte (`i64`)** : validation numérique de `chat.id` (`TELEGRAM_CHAT_ID`) et `from.id` (`TELEGRAM_USER_ID` optionnel/recommandé) sur les messages et `CallbackQuery` des 3 bots, avec journalisation numérique des refus.

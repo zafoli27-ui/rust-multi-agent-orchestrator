@@ -1,0 +1,114 @@
+# Registre déclaratif des skills — Workspace C:\Agents
+# Ordre de priorité non négociable :
+# 1. Sécurité et autorisations > 2. Consignes utilisateur > 3. Exactitude factuelle > 4. Style
+
+[budget]
+default_max_chars = 2400
+hard_max_chars = 3200
+
+# ============================================================================
+# SKILLS RUNTIME (chargés à la demande par job_agent et chat_bot uniquement)
+# ============================================================================
+
+[[skills]]
+id = "fact-checking"
+scope = "runtime"
+origin = "custom"
+enabled = true
+agents = ["job_agent", "chat_bot"]
+tasks = ["offer_extraction", "cv_generation", "cover_letter", "chat_reply"]
+priority = 10
+max_chars = 850
+path = "skills/fact-checking/SKILL.md"
+
+[[skills]]
+id = "no-ai-slop"
+scope = "runtime"
+origin = "third-party"
+enabled = true
+agents = ["job_agent", "chat_bot"]
+tasks = ["cv_generation", "cover_letter", "chat_reply"]
+priority = 20
+max_chars = 850
+path = "skills/no-ai-slop/SKILL.md"
+
+[[skills]]
+id = "dopamine-talk"
+scope = "runtime"
+origin = "third-party"
+enabled = true
+agents = ["chat_bot"]
+tasks = ["chat_reply"]
+priority = 30
+max_chars = 650
+path = "skills/dopamine-talk/SKILL.md"
+
+# ============================================================================
+# SKILLS DEV (développement & documentation — JAMAIS injectés dans les bots)
+# ============================================================================
+
+[[skills]]
+id = "code-review"
+scope = "dev"
+origin = "custom"
+enabled = true
+agents = []
+tasks = ["code_review"]
+priority = 10
+max_chars = 2000
+path = "skills/code-review/SKILL.md"
+
+[[skills]]
+id = "self-evaluation"
+scope = "dev"
+origin = "custom"
+enabled = true
+agents = []
+tasks = ["self_evaluation"]
+priority = 20
+max_chars = 2000
+path = "skills/self-evaluation/SKILL.md"
+
+[[skills]]
+id = "technical-writing"
+scope = "dev"
+origin = "custom"
+enabled = true
+agents = []
+tasks = ["technical_writing"]
+priority = 30
+max_chars = 2000
+path = "skills/technical-writing/SKILL.md"
+
+[[skills]]
+id = "dopamine-readme"
+scope = "dev"
+origin = "third-party"
+enabled = true
+agents = []
+tasks = ["readme_writing"]
+priority = 40
+max_chars = 2000
+path = "skills/dopamine-readme/SKILL.md"
+
+[[skills]]
+id = "dopamine-changelog"
+scope = "dev"
+origin = "third-party"
+enabled = true
+agents = []
+tasks = ["changelog_writing"]
+priority = 50
+max_chars = 2000
+path = "skills/dopamine-changelog/SKILL.md"
+
+[[skills]]
+id = "linkedin-writing"
+scope = "dev"
+origin = "custom"
+enabled = true
+agents = []
+tasks = ["linkedin_post"]
+priority = 60
+max_chars = 2000
+path = "skills/linkedin-writing/SKILL.md"
