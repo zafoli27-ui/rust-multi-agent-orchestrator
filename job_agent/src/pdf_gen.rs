@@ -279,41 +279,67 @@ fn build_fallback_letter_paragraphs(
 ) -> Vec<String> {
     let top_kws: Vec<String> = analyse.mots_cles_ats.iter().take(5).cloned().collect();
     let kws_str = if top_kws.is_empty() {
-        "cybersécurité, Active Directory, Entra ID et gestion des incidents".to_string()
+        "cybersécurité, systèmes et gestion des incidents".to_string()
     } else {
         top_kws.join(", ")
+    };
+
+    let primary_edu = cv_master
+        .formations
+        .first()
+        .map(|f| format!("{} ({})", f.diplome, f.etablissement))
+        .unwrap_or_else(|| "mon parcours de formation spécialisée".to_string());
+    let exp1 = cv_master
+        .experiences
+        .first()
+        .map(|e| e.entreprise.as_str())
+        .unwrap_or("mon organisation précédente");
+    let exp2 = cv_master
+        .experiences
+        .get(1)
+        .map(|e| e.entreprise.as_str());
+    let exp_phrase_fr = match exp2 {
+        Some(e2) => format!("chez {} et {}", exp1, e2),
+        None => format!("chez {}", exp1),
+    };
+    let exp_phrase_en = match exp2 {
+        Some(e2) => format!("at {} and {}", exp1, e2),
+        None => format!("at {}", exp1),
+    };
+    let loc_label = if cv_master.identite.localisation.trim().is_empty() {
+        "votre région".to_string()
+    } else {
+        cv_master.identite.localisation.clone()
     };
 
     if analyse.langue == "en" {
         vec![
             format!(
-                "I am writing to express my strong interest in the {} position at {}. Currently completing a Bachelor's degree in Cybersecurity at Polytechnique Montréal alongside hands-on IT support and security operations experience, I am eager to contribute my skills in {}.",
-                offre.title, offre.company, kws_str
+                "I am writing to express my strong interest in the {} position at {}. Building on {} and hands-on IT and security experience, I am eager to contribute my skills in {}.",
+                offre.title, offre.company, primary_edu, kws_str
             ),
             format!(
-                "Through my roles at {} and {}, I handled initial security incident triage (phishing, malware alerts, endpoint containment and escalation), administered Active Directory, Microsoft Entra ID and MFA access controls, and documented remediation steps in enterprise environments.",
-                cv_master.experiences.first().map(|e| e.entreprise.as_str()).unwrap_or("enterprise IT teams"),
-                cv_master.experiences.get(1).map(|e| e.entreprise.as_str()).unwrap_or("municipal IT environments")
+                "Through my roles {}, I handled security incident triage, access management, system administration, and structured escalation in enterprise environments.",
+                exp_phrase_en
             ),
             format!(
-                "Rigorous, quick to learn, and available in the Greater Montreal area, I would welcome the opportunity to discuss how my practical background and cybersecurity training can support {}'s security objectives.",
-                offre.company
+                "Rigorous, quick to learn, and available ({}), I would welcome the opportunity to discuss how my practical background can support {}'s objectives.",
+                loc_label, offre.company
             ),
         ]
     } else {
         vec![
             format!(
-                "Je vous soumets avec intérêt ma candidature pour le poste de {} au sein de {}. Étudiant au baccalauréat par cumul en cybersécurité à Polytechnique Montréal et titulaire d'un DEC en Réseautique : Sécurité et virtualisation, je souhaite mettre à profit mes compétences en {}.",
-                offre.title, offre.company, kws_str
+                "Je vous soumets avec intérêt ma candidature pour le poste de {} au sein de {}. Fort de {} et d'une expérience pratique en environnement TI, je souhaite mettre à profit mes compétences en {}.",
+                offre.title, offre.company, primary_edu, kws_str
             ),
             format!(
-                "Lors de mes expériences en soutien informatique chez {} et à la {}, j'ai participé au traitement initial et à l'escalade d'incidents de sécurité (phishing, alertes malware, confinement de postes), ainsi qu'à l'administration sécurisée des comptes Active Directory, Microsoft Entra ID et des mécanismes MFA.",
-                cv_master.experiences.first().map(|e| e.entreprise.as_str()).unwrap_or("RONA"),
-                cv_master.experiences.get(1).map(|e| e.entreprise.as_str()).unwrap_or("Ville de Montréal")
+                "Lors de mes expériences {}, j'ai contribué au traitement et à l'escalade d'incidents de sécurité, à la gestion sécurisée des accès ainsi qu'au maintien opérationnel des infrastructures.",
+                exp_phrase_fr
             ),
             format!(
-                "Reconnu pour ma rigueur analytique et ma capacité d'adaptation, je suis disponible dans le Grand Montréal et la Montérégie pour échanger en entrevue sur ma contribution au sein de {}.",
-                offre.company
+                "Reconnu pour ma rigueur analytique et ma capacité d'adaptation, je suis disponible ({}) pour échanger en entrevue sur ma contribution au sein de {}.",
+                loc_label, offre.company
             ),
         ]
     }
@@ -996,7 +1022,7 @@ pub async fn generer_lettre_pdf(
         Dans `objet`, écris UNIQUEMENT la formulation du poste (ex. 'Candidature au poste de ...') SANS préfixe 'Objet :' ni 'Subject:'. \
         Rédige exactement 3 paragraphes courts et percutants : \
         1) Accroche ciblée sur le poste et l'entreprise ; \
-        2) Preuve technique concrète tirée du parcours réel (soutien TI, sécurité des accès, formation Polytechnique Montréal) ; \
+        2) Preuve technique concrète tirée du parcours réel (expériences TI, sécurité des accès et formation) ; \
         3) Valeur ajoutée et disponibilité pour une entrevue. \
         Réponds UNIQUEMENT par un objet JSON valide : \
         {\"destinataire\":\"Équipe de recrutement\",\"lieu_entreprise\":\"\",\"objet\":\"\",\"paragraphes\":[\"p1\",\"p2\",\"p3\"],\"formule_politesse\":\"\"}.";

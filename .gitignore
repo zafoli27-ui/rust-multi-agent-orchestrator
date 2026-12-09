@@ -1,5 +1,6 @@
 ﻿# Secrets et configuration locale (ne JAMAIS committer)
 .env
+.env.*
 *.env
 !.env.example
 
@@ -13,16 +14,24 @@
 job_agent/contexte/*
 !job_agent/contexte/*.example.*
 !job_agent/contexte/.gitkeep
+**/contexte/profil.md
+**/contexte/criteres.md
+**/contexte/instructions.md
+**/contexte/cv_master.json
+**/contexte/cv_base*.pdf
 job_agent/memoire/
 job_agent/output/
+**/output/*.pdf
 *.pdf
 *.docx
 
-# Logs et bases locales
+# Logs et bases SQLite locales
 *.log
-*.db
-*.sqlite
-*.sqlite3
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
 
 # Fichiers OS / éditeurs
 .DS_Store
