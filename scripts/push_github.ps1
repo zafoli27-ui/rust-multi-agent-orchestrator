@@ -5,7 +5,7 @@ param(
     [string]$Message = "chore: mise a jour workspace agents"
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
@@ -88,36 +88,40 @@ if ($violations.Count -gt 0) {
 Write-Host "✅ Contrôle OpSec validé : aucun fichier sensible ni secret détecté." -ForegroundColor Green
 
 Write-Host "`n=== 2. Vérification compilation Cargo (cargo check --workspace) ===" -ForegroundColor Cyan
-cargo check --workspace 2>&1 | Write-Host
-if ($LASTEXITCODE -ne 0) {
+$cargoOut = & cargo check --workspace 2>&1
+$cargoExit = $LASTEXITCODE
+$cargoOut | ForEach-Object { Write-Host $_ }
+if ($cargoExit -ne 0) {
     Write-Host "❌ Échec de cargo check --workspace. Push annulé." -ForegroundColor Red
     exit 1
 }
 Write-Host "✅ Compilation workspace validée." -ForegroundColor Green
 
 Write-Host "`n=== 3. Commit & Push vers origin ===" -ForegroundColor Cyan
-git add -A
+& git add -A 2>&1 | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "❌ Échec de git add -A." -ForegroundColor Red
     exit 1
 }
 
 # Double contrôle OpSec sur l'index stagé avant commit
-$stagedFiles = git diff --cached --name-only 2>&1
+$stagedFiles = & git diff --cached --name-only 2>&1
 foreach ($sf in $stagedFiles) {
-    if (Test-ForbiddenPath $sf) {
-        git reset HEAD -- $sf | Out-Null
+    if (Test-ForbiddenPath "$sf") {
+        & git reset HEAD -- "$sf" | Out-Null
         Write-Host "❌ BLOCAGE OPSEC sur fichier stagé : $sf. Push annulé." -ForegroundColor Red
         exit 1
     }
 }
 
 $hasChanges = $false
-git diff --cached --quiet
+& git diff --cached --quiet
 if ($LASTEXITCODE -ne 0) {
     $hasChanges = $true
-    git commit -m $Message 2>&1 | Write-Host
-    if ($LASTEXITCODE -ne 0) {
+    $commitOut = & git commit -m $Message 2>&1
+    $commitExit = $LASTEXITCODE
+    $commitOut | ForEach-Object { Write-Host $_ }
+    if ($commitExit -ne 0) {
         Write-Host "❌ Échec de git commit." -ForegroundColor Red
         exit 1
     }
@@ -125,9 +129,9 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "ℹ️ Aucun nouveau changement local à committer (synchronisation du push uniquement)." -ForegroundColor Yellow
 }
 
-$pushOut = git push -u origin HEAD 2>&1
+$pushOut = & git push -u origin HEAD 2>&1
 $pushExit = $LASTEXITCODE
-$pushOut | Write-Host
+$pushOut | ForEach-Object { Write-Host $_ }
 if ($pushExit -ne 0) {
     Write-Host "❌ Échec de git push -u origin HEAD." -ForegroundColor Red
     exit 1
