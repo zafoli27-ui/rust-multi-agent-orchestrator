@@ -3,55 +3,136 @@
 //! Superviseur Telegram interactif du workspace `C:\Agents` (Inline Keyboards,
 //! mise à jour sur place via `editMessageText` + horodatage `HH:MM:SS`, boutons
 //! `🔄 Actualiser` et `🏠 Menu principal` sur chaque sous-menu, aucune suppression
-//! d'historique, confirmation explicite pour `/shutdown_watchdog`).
+//! d'historique, confirmations explicites en deux temps avant les actions sensibles).
 //! Fournit le suivi des performances système (CPU via `sysinfo`, RAM, disque, GPU via
-//! `nvidia-smi`, statut HTTP d'Ollama sur le port `11434`) et le contrôle des processus
-//! `chat_bot.exe` et `job_agent.exe` (Démarrer, Arrêter, Redémarrer, Statut + PID).
-//! Conçu pour tourner au démarrage via la tâche planifiée `WatchdogBotAutostart` (`SYSTEM`).
+//! `nvidia-smi` avec repli compteurs Windows, statut HTTP d'Ollama configuré via `OLLAMA_URL`)
+//! et le contrôle des processus `chat_bot.exe` et `job_agent.exe` (Démarrer, Arrêter,
+//! Redémarrer, Statut + PID) ainsi que le push GitHub avec timeout explicite (60 s).
 //!
 //! ## Variables `.env` requises
 //! - `TELEGRAM_WATCH_TOKEN` (repli sur `TELEGRAM_BOT_TOKEN`) : jeton du bot Telegram Watchdog.
-//! - `TELEGRAM_CHAT_ID` : identifiant numérique unique du chat autorisé.
-//!   *(Chargement automatique depuis `.env`, `C:/Agents/.env` ou `../.env`.)*
+//! - `TELEGRAM_CHAT_ID` : identifiant numérique (`i64`) du chat autorisé.
+//! - `TELEGRAM_USER_ID` *(optionnel, recommandé)* : identifiant numérique (`i64`) de l'utilisateur autorisé (`from.id`).
+//! - `OLLAMA_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : endpoint Ollama local ou distant (ex. tour RX 7900 XT).
 //!
 //! ## Règles de sécurité
-//! - Filtrage strict des messages et `callback_query` sur `TELEGRAM_CHAT_ID`.
-//! - Interdiction stricte de logger ou d'exposer les valeurs secrètes de `.env`.
-//! - Lancement détaché des processus enfants Windows avec le drapeau `CREATE_NO_WINDOW` (`0x08000000`).
-//! - Aucune exécution de commande PowerShell destructrice (`Remove-Item -Recurse`, `Format-Volume`, `Stop-Computer`, etc.).
+//! - Validation numérique stricte (`i64`) sur `chat.id` et `from.id` (messages et `callback_query`).
+//! - Interdiction stricte de logger ou d'exposer les valeurs secrètes de `.env` (tokens, URLs Telegram).
+//! - Lancement détaché des processus enfants Windows avec `CREATE_NO_WINDOW` (`0x08000000`).
+//! - Confirmations en deux temps avant arrêt/redémarrage d'un agent, push GitHub ou extinction du Watchdog.
 
 use chrono::Local;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::env;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 use sysinfo::{Disks, System};
+use tokio::process::Command as TokioCommand;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const GITHUB_PUSH_TIMEOUT_SECS: u64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuMetrics {
+    util_pct: u32,
+    vram_used_mib: u32,
+    vram_total_mib: u32,
+}
 
 fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
 }
 
-/// Résout le répertoire racine du workspace à partir de l'exécutable (portable même sous `SYSTEM`).
+/// Retourne une catégorie d'erreur sanitisée sans jamais exposer l'URL ni le token Telegram.
+fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("HTTP {}", status.as_u16());
+    }
+    if err.is_timeout() {
+        return "délai dépassé (timeout)".to_string();
+    }
+    if err.is_connect() {
+        return "échec de connexion réseau".to_string();
+    }
+    if err.is_decode() {
+        return "corps JSON illisible".to_string();
+    }
+    "erreur HTTP/réseau".to_string()
+}
+
+/// Validation numérique stricte (`i64`) d'un message Telegram entrant (`chat.id` + `from.id` si configuré).
+fn is_authorized_message(msg: &Value, allowed_chat_id: i64, allowed_user_id: Option<i64>) -> bool {
+    if msg["chat"]["id"].as_i64() != Some(allowed_chat_id) {
+        return false;
+    }
+    match allowed_user_id {
+        Some(uid) => msg["from"]["id"].as_i64() == Some(uid),
+        None => true,
+    }
+}
+
+/// Validation numérique stricte (`i64`) d'un `callback_query` Telegram (`message.chat.id` + `from.id`).
+fn is_authorized_callback(cb: &Value, allowed_chat_id: i64, allowed_user_id: Option<i64>) -> bool {
+    if cb["message"]["chat"]["id"].as_i64() != Some(allowed_chat_id) {
+        return false;
+    }
+    match allowed_user_id {
+        Some(uid) => cb["from"]["id"].as_i64() == Some(uid),
+        None => true,
+    }
+}
+
+/// Parse proprement la sortie CSV de `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits`.
+fn parse_nvidia_smi_csv(raw: &str) -> Option<GpuMetrics> {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty())?;
+    let parts: Vec<&str> = first_line.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let util_pct = parts[0].parse::<u32>().ok()?;
+    let vram_used_mib = parts[1].parse::<u32>().ok()?;
+    let vram_total_mib = parts[2].parse::<u32>().ok()?;
+    Some(GpuMetrics {
+        util_pct,
+        vram_used_mib,
+        vram_total_mib,
+    })
+}
+
+/// Normalise `OLLAMA_URL` (ex. `http://192.168.1.50:11434/api/chat`) en URL de sonde racine (`http://192.168.1.50:11434/`).
+fn normalize_ollama_probe_url(raw: Option<&str>) -> String {
+    let candidate = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:11434");
+
+    if let Some(scheme_idx) = candidate.find("://") {
+        let after_scheme = &candidate[scheme_idx + 3..];
+        let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
+        if !host_port.is_empty() {
+            return format!("{}/", &candidate[..scheme_idx + 3 + host_port.len()]);
+        }
+    }
+    "http://127.0.0.1:11434/".to_string()
+}
+
+/// Résout le répertoire racine du workspace à partir de l'exécutable (portable même sous compte de service).
 fn resolve_workspace_dir() -> PathBuf {
-    if let Ok(exe_path) = env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            // Ex. C:\Agents\target\release\watchdog_bot.exe -> C:\Agents
-            if let Some(target_dir) = exe_dir.parent() {
-                if let Some(root_dir) = target_dir.parent() {
-                    if root_dir.join(".env").exists() || root_dir.join("Cargo.toml").exists() {
-                        return root_dir.to_path_buf();
-                    }
-                }
-            }
-            if exe_dir.join(".env").exists() {
-                return exe_dir.to_path_buf();
-            }
+    if let Ok(exe_path) = env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        if let Some(target_dir) = exe_dir.parent()
+            && let Some(root_dir) = target_dir.parent()
+            && (root_dir.join(".env").exists() || root_dir.join("Cargo.toml").exists())
+        {
+            return root_dir.to_path_buf();
+        }
+        if exe_dir.join(".env").exists() {
+            return exe_dir.to_path_buf();
         }
     }
     let default_root = PathBuf::from("C:/Agents");
@@ -64,10 +145,10 @@ fn resolve_workspace_dir() -> PathBuf {
 /// Charge `.env` depuis le dossier de l'exécutable, le workspace racine ou `C:\Agents\.env`.
 fn load_env_reliably(workspace_dir: &Path) {
     let mut candidates = vec![workspace_dir.join(".env")];
-    if let Ok(exe_path) = env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join(".env"));
-        }
+    if let Ok(exe_path) = env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        candidates.push(exe_dir.join(".env"));
     }
     candidates.push(PathBuf::from("C:/Agents/.env"));
     candidates.push(PathBuf::from("./.env"));
@@ -87,16 +168,21 @@ fn load_env_reliably(workspace_dir: &Path) {
 fn log_boot_event(workspace_dir: &Path, message: &str) {
     let log_path = workspace_dir.join("watchdog_startup.log");
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), message);
+        let _ = writeln!(
+            file,
+            "[{}] {}",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            message
+        );
     }
 }
 
 fn find_executable(workspace_dir: &Path, name: &str) -> PathBuf {
     let mut candidates = Vec::new();
-    if let Ok(exe_path) = env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join(name));
-        }
+    if let Ok(exe_path) = env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        candidates.push(exe_dir.join(name));
     }
     candidates.push(workspace_dir.join("target").join("release").join(name));
     candidates.push(PathBuf::from(format!("./target/release/{}", name)));
@@ -164,8 +250,75 @@ fn start_process(workspace_dir: &Path, exe_name: &str) -> Result<String, String>
         .spawn();
 
     match res {
-        Ok(_) => Ok(format!("▶️ Démarrage demandé pour {} (CREATE_NO_WINDOW).", exe_name)),
+        Ok(_) => Ok(format!(
+            "▶️ Démarrage demandé pour {} (CREATE_NO_WINDOW).",
+            exe_name
+        )),
         Err(e) => Err(format!("❌ Erreur au démarrage de {} : {}", exe_name, e)),
+    }
+}
+
+/// Repli GPU Windows via compteurs de performance uniquement si `nvidia-smi` est absent.
+fn probe_windows_gpu_counter() -> Option<f64> {
+    let output = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-Counter '\\GPU Engine(*engtype_3D)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum | Select-Object -ExpandProperty Sum",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .replace(',', ".");
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Lit les métriques GPU réelles : `nvidia-smi` en priorité sur le ROG, repli compteurs Windows si
+/// `nvidia-smi` est absent, sinon `GPU : indisponible` (aucune valeur simulée).
+fn probe_gpu_status() -> String {
+    let nv_res = StdCommand::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match nv_res {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(m) = parse_nvidia_smi_csv(&stdout) {
+                format!(
+                    "GPU (NVIDIA) : {} % | VRAM : {} / {} MiB",
+                    m.util_pct, m.vram_used_mib, m.vram_total_mib
+                )
+            } else {
+                eprintln!("[gpu] Sortie nvidia-smi non parsable.");
+                "GPU : indisponible".to_string()
+            }
+        }
+        Ok(output) => {
+            eprintln!(
+                "[gpu] nvidia-smi a retourné un code d'erreur ({:?}).",
+                output.status.code()
+            );
+            "GPU : indisponible".to_string()
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => match probe_windows_gpu_counter() {
+            Some(pct) => format!("GPU (Windows 3D) : {:.1} %", pct.min(100.0)),
+            None => "GPU : indisponible".to_string(),
+        },
+        Err(e) => {
+            eprintln!("[gpu] Erreur exécution nvidia-smi ({}).", e.kind());
+            "GPU : indisponible".to_string()
+        }
     }
 }
 
@@ -185,7 +338,7 @@ async fn get_performance_stats() -> String {
     };
 
     let disks = Disks::new_with_refreshed_list();
-    let mut disk_info = "Disque : Non disponible".to_string();
+    let mut disk_info = "Disque : indisponible".to_string();
     for disk in disks.list() {
         let mount = disk.mount_point().to_string_lossy();
         let total = disk.total_space() as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -200,28 +353,29 @@ async fn get_performance_stats() -> String {
         }
     }
 
-    let gpu_info = match StdCommand::new("nvidia-smi")
-        .args([
-            "--query-gpu=utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            format!("GPU (NVIDIA) : {} (util %, VRAM MiB)", out_str)
-        }
-        _ => "GPU : Non détecté / Non NVIDIA".to_string(),
-    };
+    let gpu_info = tokio::task::spawn_blocking(probe_gpu_status)
+        .await
+        .unwrap_or_else(|_| "GPU : indisponible".to_string());
+
+    let ollama_env = env::var("OLLAMA_URL").ok();
+    let ollama_probe_url = normalize_ollama_probe_url(ollama_env.as_deref());
+    let ollama_label = ollama_probe_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
-    let ollama_status = match client.get("http://localhost:11434/").send().await {
-        Ok(res) if res.status().is_success() => "🟢 En ligne (Port 11434)",
-        _ => "🔴 Hors ligne / Injoignable",
+    let ollama_status = match client.get(&ollama_probe_url).send().await {
+        Ok(res) if res.status().is_success() => format!("🟢 En ligne ({})", ollama_label),
+        Ok(res) => format!(
+            "🟡 Réponse HTTP {} ({})",
+            res.status().as_u16(),
+            ollama_label
+        ),
+        Err(_) => format!("🔴 Hors ligne / Injoignable ({})", ollama_label),
     };
 
     format!(
@@ -276,26 +430,27 @@ fn build_bot_panel_text(icon: &str, label: &str, exe_name: &str, note: Option<&s
     )
 }
 
-fn run_github_push(workspace_dir: &Path) -> String {
+/// Exécute `scripts/push_github.ps1` avec `CREATE_NO_WINDOW` et un timeout explicite de 60 s.
+async fn run_github_push(workspace_dir: &Path) -> String {
     let script_path = workspace_dir.join("scripts").join("push_github.ps1");
     if !script_path.exists() {
         return format!("❌ Script introuvable : {}", script_path.display());
     }
 
-    let output = StdCommand::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
-        .current_dir(workspace_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let mut cmd = TokioCommand::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &script_path.to_string_lossy(),
+    ])
+    .current_dir(workspace_dir)
+    .creation_flags(CREATE_NO_WINDOW)
+    .kill_on_drop(true);
 
-    match output {
-        Ok(res) => {
+    match tokio::time::timeout(Duration::from_secs(GITHUB_PUSH_TIMEOUT_SECS), cmd.output()).await {
+        Ok(Ok(res)) => {
             let stdout = String::from_utf8_lossy(&res.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
             let combined = if stderr.is_empty() {
@@ -305,7 +460,6 @@ fn run_github_push(workspace_dir: &Path) -> String {
             } else {
                 format!("{}\n{}", stdout, stderr)
             };
-            // Conserve les lignes finales utiles pour tenir confortablement dans Telegram
             let tail: String = combined
                 .lines()
                 .rev()
@@ -323,7 +477,11 @@ fn run_github_push(workspace_dir: &Path) -> String {
                 format!("❌ Push GitHub échoué / bloqué\n\n{}", truncated)
             }
         }
-        Err(e) => format!("❌ Erreur lancement push_github.ps1 : {}", e),
+        Ok(Err(e)) => format!("❌ Erreur lancement push_github.ps1 ({}).", e.kind()),
+        Err(_) => format!(
+            "⏱️ Timeout dépassé ({} s) : exécution de push_github.ps1 interrompue.",
+            GITHUB_PUSH_TIMEOUT_SECS
+        ),
     }
 }
 
@@ -333,7 +491,7 @@ fn get_main_menu() -> Value {
             [{"text": "📊 Performances", "callback_data": "menu_perf"}],
             [{"text": "🤖 Gérer chat_bot", "callback_data": "menu_chat"}],
             [{"text": "💼 Gérer job_agent", "callback_data": "menu_job"}],
-            [{"text": "☁️ Push GitHub", "callback_data": "action_push_github"}],
+            [{"text": "☁️ Push GitHub", "callback_data": "confirm_push_github"}],
             [
                 {"text": "🔄 Actualiser", "callback_data": "menu_main"},
                 {"text": "🔴 Arrêter Watchdog", "callback_data": "confirm_shutdown"}
@@ -346,7 +504,7 @@ fn get_github_result_menu() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "☁️ Relancer Push", "callback_data": "action_push_github"},
+                {"text": "☁️ Relancer Push", "callback_data": "confirm_push_github"},
                 {"text": "🏠 Menu principal", "callback_data": "menu_main"}
             ]
         ]
@@ -366,8 +524,8 @@ fn get_perf_menu() -> Value {
 
 fn get_bot_menu(bot_key: &str) -> Value {
     let start_cb = format!("action_start_{}", bot_key);
-    let stop_cb = format!("action_stop_{}", bot_key);
-    let restart_cb = format!("action_restart_{}", bot_key);
+    let stop_cb = format!("confirm_stop_{}", bot_key);
+    let restart_cb = format!("confirm_restart_{}", bot_key);
     let refresh_cb = format!("menu_{}", bot_key);
 
     json!({
@@ -387,17 +545,26 @@ fn get_bot_menu(bot_key: &str) -> Value {
     })
 }
 
-fn get_shutdown_confirm_menu() -> Value {
+fn get_confirm_menu(confirm_label: &str, confirm_cb: &str, cancel_cb: &str) -> Value {
     json!({
         "inline_keyboard": [
-            [{"text": "✅ Oui, éteindre le Watchdog", "callback_data": "do_shutdown"}],
-            [{"text": "🏠 Menu principal", "callback_data": "menu_main"}]
+            [{"text": confirm_label, "callback_data": confirm_cb}],
+            [
+                {"text": "⬅️ Annuler", "callback_data": cancel_cb},
+                {"text": "🏠 Menu principal", "callback_data": "menu_main"}
+            ]
         ]
     })
 }
 
-async fn send_message(client: &reqwest::Client, tg_url: &str, chat_id: &str, text: &str, markup: Value) {
-    let _ = client
+async fn send_message(
+    client: &reqwest::Client,
+    tg_url: &str,
+    chat_id: i64,
+    text: &str,
+    markup: Value,
+) {
+    match client
         .post(format!("{}/sendMessage", tg_url))
         .json(&json!({
             "chat_id": chat_id,
@@ -405,13 +572,28 @@ async fn send_message(client: &reqwest::Client, tg_url: &str, chat_id: &str, tex
             "reply_markup": markup
         }))
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            eprintln!(
+                "[telegram] sendMessage refusé (HTTP {}).",
+                resp.status().as_u16()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "[telegram] Erreur sendMessage ({}).",
+                sanitize_reqwest_error(&e)
+            );
+        }
+    }
 }
 
 async fn edit_message(
     client: &reqwest::Client,
     tg_url: &str,
-    chat_id: &str,
+    chat_id: i64,
     message_id: i64,
     text: &str,
     markup: Option<Value>,
@@ -424,11 +606,26 @@ async fn edit_message(
     if let Some(m) = markup {
         payload["reply_markup"] = m;
     }
-    let _ = client
+    match client
         .post(format!("{}/editMessageText", tg_url))
         .json(&payload)
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            eprintln!(
+                "[telegram] editMessageText refusé (HTTP {}).",
+                resp.status().as_u16()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "[telegram] Erreur editMessageText ({}).",
+                sanitize_reqwest_error(&e)
+            );
+        }
+    }
 }
 
 #[tokio::main]
@@ -446,7 +643,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = env::var("TELEGRAM_WATCH_TOKEN")
         .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
         .expect("TELEGRAM_WATCH_TOKEN ou TELEGRAM_BOT_TOKEN manquant dans .env");
-    let allowed_chat_id = env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
+    let allowed_chat_id: i64 = env::var("TELEGRAM_CHAT_ID")
+        .expect("TELEGRAM_CHAT_ID manquant dans .env")
+        .trim()
+        .parse()
+        .expect("TELEGRAM_CHAT_ID doit être un entier i64 valide");
+    let allowed_user_id: Option<i64> = env::var("TELEGRAM_USER_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<i64>()
+                .expect("TELEGRAM_USER_ID doit être un entier i64 valide")
+        });
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
@@ -469,21 +678,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(resp) => {
                 let msg = format!(
                     "API Telegram non prête au démarrage (HTTP {}, tentative {}), nouvel essai dans 5s...",
-                    resp.status(),
+                    resp.status().as_u16(),
                     attempt
                 );
                 eprintln!("{}", msg);
-                if attempt <= 3 || attempt % 6 == 0 {
+                if attempt <= 3 || attempt.is_multiple_of(6) {
                     log_boot_event(&workspace_dir, &msg);
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 let msg = format!(
-                    "Réseau/Wi-Fi indisponible au démarrage (tentative {}), nouvel essai dans 5s...",
+                    "Réseau/Wi-Fi indisponible au démarrage ({}, tentative {}), nouvel essai dans 5s...",
+                    sanitize_reqwest_error(&e),
                     attempt
                 );
                 eprintln!("{}", msg);
-                if attempt <= 3 || attempt % 6 == 0 {
+                if attempt <= 3 || attempt.is_multiple_of(6) {
                     log_boot_event(&workspace_dir, &msg);
                 }
             }
@@ -491,7 +701,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 
-    println!("watchdog_bot actif sur Telegram.");
+    println!(
+        "watchdog_bot actif sur Telegram (filtre user_id : {}).",
+        allowed_user_id.is_some()
+    );
 
     let mut offset: i64 = 0;
     loop {
@@ -502,15 +715,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
 
         let updates: Value = match res {
-            Ok(r) => match r.json().await {
+            Ok(r) if r.status().is_success() => match r.json().await {
                 Ok(v) => v,
-                Err(_) => {
+                Err(e) => {
+                    eprintln!(
+                        "[telegram] Erreur décodage getUpdates ({}), pause 2s.",
+                        sanitize_reqwest_error(&e)
+                    );
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             },
-            Err(_) => {
-                eprintln!("Erreur réseau Telegram (nouvel essai dans 5s)...");
+            Ok(r) => {
+                eprintln!(
+                    "[telegram] Erreur HTTP getUpdates (HTTP {}), pause 5s.",
+                    r.status().as_u16()
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[telegram] Erreur réseau getUpdates ({}), pause 5s.",
+                    sanitize_reqwest_error(&e)
+                );
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
@@ -523,30 +751,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if let Some(msg) = update.get("message") {
-                    if msg["chat"]["id"].to_string() != allowed_chat_id {
+                    if !is_authorized_message(msg, allowed_chat_id, allowed_user_id) {
+                        eprintln!(
+                            "[auth] Message refusé (chat_id={:?}, user_id={:?})",
+                            msg["chat"]["id"].as_i64(),
+                            msg["from"]["id"].as_i64()
+                        );
                         continue;
                     }
                     if let Some(text) = msg["text"].as_str().map(str::trim) {
                         match text {
                             "/start" | "/menu" => {
                                 let body = build_main_menu_text();
-                                send_message(&client, &tg_url, &allowed_chat_id, &body, get_main_menu()).await;
+                                send_message(
+                                    &client,
+                                    &tg_url,
+                                    allowed_chat_id,
+                                    &body,
+                                    get_main_menu(),
+                                )
+                                .await;
                             }
                             "/perf" => {
                                 let stats = get_performance_stats().await;
-                                send_message(&client, &tg_url, &allowed_chat_id, &stats, get_perf_menu()).await;
+                                send_message(
+                                    &client,
+                                    &tg_url,
+                                    allowed_chat_id,
+                                    &stats,
+                                    get_perf_menu(),
+                                )
+                                .await;
                             }
                             "/shutdown_watchdog" => {
                                 let text = format!(
-                                    "⚠️ Es-tu sûr de vouloir éteindre complètement le Watchdog ?\n\n🕒 {}",
+                                    "⚠️ Confirmation requise : éteindre complètement le Watchdog ?\n\n🕒 {}",
                                     now_hms()
                                 );
                                 send_message(
                                     &client,
                                     &tg_url,
-                                    &allowed_chat_id,
+                                    allowed_chat_id,
                                     &text,
-                                    get_shutdown_confirm_menu(),
+                                    get_confirm_menu(
+                                        "✅ Oui, éteindre le Watchdog",
+                                        "do_shutdown",
+                                        "menu_main",
+                                    ),
                                 )
                                 .await;
                             }
@@ -555,41 +806,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "Commande inconnue. Utilise /menu ou /start.\n\n{}",
                                     build_main_menu_text()
                                 );
-                                send_message(&client, &tg_url, &allowed_chat_id, &body, get_main_menu()).await;
+                                send_message(
+                                    &client,
+                                    &tg_url,
+                                    allowed_chat_id,
+                                    &body,
+                                    get_main_menu(),
+                                )
+                                .await;
                             }
                         }
                     }
                 }
 
                 if let Some(cb) = update.get("callback_query") {
-                    let data = cb["data"].as_str().unwrap_or("");
-                    let cb_id = cb["id"].as_str().unwrap_or("");
-                    let chat_id = cb["message"]["chat"]["id"].to_string();
-                    let message_id = cb["message"]["message_id"].as_i64().unwrap_or(0);
-
-                    if chat_id != allowed_chat_id {
+                    if !is_authorized_callback(cb, allowed_chat_id, allowed_user_id) {
+                        eprintln!(
+                            "[auth] Callback refusé (chat_id={:?}, user_id={:?})",
+                            cb["message"]["chat"]["id"].as_i64(),
+                            cb["from"]["id"].as_i64()
+                        );
                         continue;
                     }
 
-                    let _ = client
+                    let data = cb["data"].as_str().unwrap_or("");
+                    let cb_id = cb["id"].as_str().unwrap_or("");
+                    let message_id = cb["message"]["message_id"].as_i64().unwrap_or(0);
+
+                    if let Err(e) = client
                         .post(format!("{}/answerCallbackQuery", tg_url))
                         .json(&json!({ "callback_query_id": cb_id }))
                         .send()
-                        .await;
+                        .await
+                    {
+                        eprintln!(
+                            "[telegram] Erreur answerCallbackQuery ({}).",
+                            sanitize_reqwest_error(&e)
+                        );
+                    }
 
                     match data {
                         "menu_main" => {
                             let body = build_main_menu_text();
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_main_menu())).await;
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_main_menu()),
+                            )
+                            .await;
+                        }
+                        "confirm_push_github" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : exécuter le contrôle OpSec, cargo check et le push vers GitHub ?\n\n🕒 {}",
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer Push GitHub",
+                                    "action_push_github",
+                                    "menu_main",
+                                )),
+                            )
+                            .await;
                         }
                         "action_push_github" => {
                             edit_message(
                                 &client,
                                 &tg_url,
-                                &chat_id,
+                                allowed_chat_id,
                                 message_id,
                                 &format!(
-                                    "☁️ Contrôle OpSec, cargo check et push GitHub en cours...\n\n🕒 {}",
+                                    "☁️ Contrôle OpSec, cargo check et push GitHub en cours (timeout {} s)...\n\n🕒 {}",
+                                    GITHUB_PUSH_TIMEOUT_SECS,
                                     now_hms()
                                 ),
                                 Some(json!({
@@ -600,15 +896,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
 
-                            let ws_clone = workspace_dir.clone();
-                            let result_txt = tokio::task::spawn_blocking(move || run_github_push(&ws_clone))
-                                .await
-                                .unwrap_or_else(|e| format!("❌ Erreur tâche push : {}", e));
+                            let result_txt = run_github_push(&workspace_dir).await;
                             let body = format!("{}\n\n🕒 Mis à jour : {}", result_txt, now_hms());
                             edit_message(
                                 &client,
                                 &tg_url,
-                                &chat_id,
+                                allowed_chat_id,
                                 message_id,
                                 &body,
                                 Some(get_github_result_menu()),
@@ -617,27 +910,151 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "menu_perf" => {
                             let stats = get_performance_stats().await;
-                            edit_message(&client, &tg_url, &chat_id, message_id, &stats, Some(get_perf_menu())).await;
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &stats,
+                                Some(get_perf_menu()),
+                            )
+                            .await;
                         }
                         "menu_chat" | "action_status_chat" => {
                             let body = build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", None);
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("chat"))).await;
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("chat")),
+                            )
+                            .await;
                         }
                         "menu_job" | "action_status_job" => {
-                            let body = build_bot_panel_text("💼", "job_agent", "job_agent.exe", None);
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("job"))).await;
+                            let body =
+                                build_bot_panel_text("💼", "job_agent", "job_agent.exe", None);
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("job")),
+                            )
+                            .await;
+                        }
+                        "confirm_stop_chat" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : arrêter chat_bot.exe ?\n\nStatut réel : {}\n🕒 {}",
+                                format_process_status("chat_bot.exe"),
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer l'arrêt de chat_bot",
+                                    "action_stop_chat",
+                                    "menu_chat",
+                                )),
+                            )
+                            .await;
+                        }
+                        "confirm_restart_chat" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : redémarrer chat_bot.exe ?\n\nStatut réel : {}\n🕒 {}",
+                                format_process_status("chat_bot.exe"),
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer le redémarrage de chat_bot",
+                                    "action_restart_chat",
+                                    "menu_chat",
+                                )),
+                            )
+                            .await;
+                        }
+                        "confirm_stop_job" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : arrêter job_agent.exe ?\n\nStatut réel : {}\n🕒 {}",
+                                format_process_status("job_agent.exe"),
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer l'arrêt de job_agent",
+                                    "action_stop_job",
+                                    "menu_job",
+                                )),
+                            )
+                            .await;
+                        }
+                        "confirm_restart_job" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : redémarrer job_agent.exe ?\n\nStatut réel : {}\n🕒 {}",
+                                format_process_status("job_agent.exe"),
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer le redémarrage de job_agent",
+                                    "action_restart_job",
+                                    "menu_job",
+                                )),
+                            )
+                            .await;
                         }
                         "action_start_chat" => {
-                            let note = start_process(&workspace_dir, "chat_bot.exe").unwrap_or_else(|e| e);
+                            let note =
+                                start_process(&workspace_dir, "chat_bot.exe").unwrap_or_else(|e| e);
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let body = build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("chat"))).await;
+                            let body =
+                                build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("chat")),
+                            )
+                            .await;
                         }
                         "action_stop_chat" => {
                             let note = stop_process("chat_bot.exe").unwrap_or_else(|e| e);
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let body = build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("chat"))).await;
+                            let body =
+                                build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("chat")),
+                            )
+                            .await;
                         }
                         "action_restart_chat" => {
                             let _ = stop_process("chat_bot.exe");
@@ -647,20 +1064,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Err(e) => e,
                             };
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let body = build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("chat"))).await;
+                            let body =
+                                build_bot_panel_text("🤖", "chat_bot", "chat_bot.exe", Some(&note));
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("chat")),
+                            )
+                            .await;
                         }
                         "action_start_job" => {
-                            let note = start_process(&workspace_dir, "job_agent.exe").unwrap_or_else(|e| e);
+                            let note = start_process(&workspace_dir, "job_agent.exe")
+                                .unwrap_or_else(|e| e);
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let body = build_bot_panel_text("💼", "job_agent", "job_agent.exe", Some(&note));
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("job"))).await;
+                            let body = build_bot_panel_text(
+                                "💼",
+                                "job_agent",
+                                "job_agent.exe",
+                                Some(&note),
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("job")),
+                            )
+                            .await;
                         }
                         "action_stop_job" => {
                             let note = stop_process("job_agent.exe").unwrap_or_else(|e| e);
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let body = build_bot_panel_text("💼", "job_agent", "job_agent.exe", Some(&note));
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("job"))).await;
+                            let body = build_bot_panel_text(
+                                "💼",
+                                "job_agent",
+                                "job_agent.exe",
+                                Some(&note),
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("job")),
+                            )
+                            .await;
                         }
                         "action_restart_job" => {
                             let _ = stop_process("job_agent.exe");
@@ -670,21 +1123,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Err(e) => e,
                             };
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            let body = build_bot_panel_text("💼", "job_agent", "job_agent.exe", Some(&note));
-                            edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_bot_menu("job"))).await;
+                            let body = build_bot_panel_text(
+                                "💼",
+                                "job_agent",
+                                "job_agent.exe",
+                                Some(&note),
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("job")),
+                            )
+                            .await;
                         }
                         "confirm_shutdown" => {
                             let text = format!(
-                                "⚠️ Es-tu sûr de vouloir éteindre complètement le Watchdog ?\n\n🕒 {}",
+                                "⚠️ Confirmation requise : éteindre complètement le Watchdog ?\n\n🕒 {}",
                                 now_hms()
                             );
                             edit_message(
                                 &client,
                                 &tg_url,
-                                &chat_id,
+                                allowed_chat_id,
                                 message_id,
                                 &text,
-                                Some(get_shutdown_confirm_menu()),
+                                Some(get_confirm_menu(
+                                    "✅ Oui, éteindre le Watchdog",
+                                    "do_shutdown",
+                                    "menu_main",
+                                )),
                             )
                             .await;
                         }
@@ -692,7 +1162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             edit_message(
                                 &client,
                                 &tg_url,
-                                &chat_id,
+                                allowed_chat_id,
                                 message_id,
                                 &format!("🔴 Arrêt du Watchdog Bot en cours... ({})", now_hms()),
                                 None,
@@ -706,5 +1176,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_message_and_callback_require_matching_i64_ids() {
+        let msg = json!({
+            "chat": { "id": 1001_i64 },
+            "from": { "id": 2002_i64 }
+        });
+        assert!(is_authorized_message(&msg, 1001, None));
+        assert!(is_authorized_message(&msg, 1001, Some(2002)));
+        assert!(!is_authorized_message(&msg, 1001, Some(9999)));
+        assert!(!is_authorized_message(&msg, 8888, Some(2002)));
+
+        let cb = json!({
+            "id": "cb1",
+            "from": { "id": 2002_i64 },
+            "message": { "message_id": 42_i64, "chat": { "id": 1001_i64 } }
+        });
+        assert!(is_authorized_callback(&cb, 1001, None));
+        assert!(is_authorized_callback(&cb, 1001, Some(2002)));
+        assert!(!is_authorized_callback(&cb, 1001, Some(3003)));
+        assert!(!is_authorized_callback(&cb, 7777, Some(2002)));
+    }
+
+    #[test]
+    fn nvidia_smi_csv_parsing_and_fallback() {
+        let parsed = parse_nvidia_smi_csv("24, 3450, 8192\n").expect("CSV valide");
+        assert_eq!(
+            parsed,
+            GpuMetrics {
+                util_pct: 24,
+                vram_used_mib: 3450,
+                vram_total_mib: 8192
+            }
+        );
+
+        assert_eq!(parse_nvidia_smi_csv(""), None);
+        assert_eq!(parse_nvidia_smi_csv("NVIDIA-SMI has failed"), None);
+        assert_eq!(parse_nvidia_smi_csv("N/A, N/A, 8192"), None);
+    }
+
+    #[test]
+    fn ollama_probe_url_normalization_supports_local_and_remote() {
+        assert_eq!(normalize_ollama_probe_url(None), "http://127.0.0.1:11434/");
+        assert_eq!(
+            normalize_ollama_probe_url(Some("http://localhost:11434/api/chat")),
+            "http://localhost:11434/"
+        );
+        assert_eq!(
+            normalize_ollama_probe_url(Some("http://192.168.1.42:11434/api/chat")),
+            "http://192.168.1.42:11434/"
+        );
     }
 }

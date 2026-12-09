@@ -6,7 +6,8 @@
 //!
 //! ## Variables `.env` requises
 //! - `TELEGRAM_JOB_TOKEN` *(repli sur `TELEGRAM_BOT_TOKEN`)* : jeton du bot Telegram `job_agent`.
-//! - `TELEGRAM_CHAT_ID` : identifiant numérique unique du chat autorisé.
+//! - `TELEGRAM_CHAT_ID` : identifiant numérique (`i64`) unique du chat autorisé.
+//! - `TELEGRAM_USER_ID` *(optionnel, recommandé)* : identifiant numérique (`i64`) de l'utilisateur autorisé (`from.id`).
 //! - `OLLAMA_URL` *(optionnel, défaut `http://localhost:11434/api/chat`)* : Ollama local ou tour RX 7900 XT.
 //! - `OLLAMA_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle Ollama.
 //! - `JOB_LLM_PROVIDER` *(optionnel, `ollama` ou `gemini`)* + `GEMINI_API_KEY` / `GEMINI_MODEL`.
@@ -14,9 +15,9 @@
 //! - `JOB_MIN_SCORE` *(optionnel, défaut `70`)* et `JOB_MAX_ALERTS` *(optionnel, défaut `10`)*.
 //!
 //! ## Règles de sécurité
-//! - Filtrage strict sur `TELEGRAM_CHAT_ID` pour tous les messages et `callback_query`.
-//! - Interdiction stricte de logger ou d'exposer le contenu de `.env` (tokens et secrets).
-//! - Anti-prompt-injection : tout texte d'offre externe est traité comme donnée non fiable.
+//! - Validation numérique stricte (`i64`) sur `chat.id` (`TELEGRAM_CHAT_ID`) et `from.id` (`TELEGRAM_USER_ID` si configuré).
+//! - Interdiction stricte de logger ou d'exposer le contenu de `.env` (tokens et URLs Telegram).
+//! - Anti-prompt-injection : tout texte d'offre externe est sanitisé et isolé comme donnée non fiable.
 //! - Aucune soumission externe sans validation explicite ; aucun contournement de CAPTCHA.
 
 mod collector;
@@ -28,8 +29,8 @@ mod pdf_gen;
 use chrono::{Local, Timelike};
 use context::CandidateContext;
 use db::{JobDb, JobRecord};
-use reqwest::{multipart, Client};
-use serde_json::{json, Value};
+use reqwest::{Client, multipart};
+use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -179,7 +180,10 @@ fn format_offer_button_label(job: &JobRecord) -> String {
     };
     let short_title = truncate_chars(&job.title, 22);
     let short_company = truncate_chars(&job.company, 16);
-    let label = format!("{} {}% | {} • {}", badge, job.score, short_title, short_company);
+    let label = format!(
+        "{} {}% | {} • {}",
+        badge, job.score, short_title, short_company
+    );
     truncate_chars(&label, 48)
 }
 
@@ -223,7 +227,10 @@ fn build_offers_dashboard(db: &JobDb, min_score: i32) -> (String, Value) {
          ❌ Offres écartées : {}\n\n\
          Choisis une liste ci-dessous pour consulter ou repêcher une offre :\n\
          🕒 Mis à jour : {}",
-        min_score, valid_count, rejected_count, now_hms()
+        min_score,
+        valid_count,
+        rejected_count,
+        now_hms()
     );
 
     let markup = json!({
@@ -381,6 +388,45 @@ fn build_keywords_view(ctx: &CandidateContext) -> (String, Value) {
     (body, markup)
 }
 
+/// Retourne une catégorie d'erreur sanitisée sans jamais exposer l'URL ni le token Telegram.
+fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("HTTP {}", status.as_u16());
+    }
+    if err.is_timeout() {
+        return "délai dépassé (timeout)".to_string();
+    }
+    if err.is_connect() {
+        return "échec de connexion réseau".to_string();
+    }
+    if err.is_decode() {
+        return "corps JSON illisible".to_string();
+    }
+    "erreur HTTP/réseau".to_string()
+}
+
+/// Validation numérique stricte (`i64`) d'un message Telegram entrant (`chat.id` + `from.id`).
+fn is_authorized_message(msg: &Value, allowed_chat_id: i64, allowed_user_id: Option<i64>) -> bool {
+    if msg["chat"]["id"].as_i64() != Some(allowed_chat_id) {
+        return false;
+    }
+    match allowed_user_id {
+        Some(uid) => msg["from"]["id"].as_i64() == Some(uid),
+        None => true,
+    }
+}
+
+/// Validation numérique stricte (`i64`) d'un `callback_query` Telegram (`message.chat.id` + `from.id`).
+fn is_authorized_callback(cb: &Value, allowed_chat_id: i64, allowed_user_id: Option<i64>) -> bool {
+    if cb["message"]["chat"]["id"].as_i64() != Some(allowed_chat_id) {
+        return false;
+    }
+    match allowed_user_id {
+        Some(uid) => cb["from"]["id"].as_i64() == Some(uid),
+        None => true,
+    }
+}
+
 async fn send_tg_message(
     client: &Client,
     tg_url: &str,
@@ -396,13 +442,25 @@ async fn send_tg_message(
         payload["reply_markup"] = markup;
     }
 
-    if let Err(e) = client
+    match client
         .post(format!("{}/sendMessage", tg_url))
         .json(&payload)
         .send()
         .await
     {
-        eprintln!("[telegram] Erreur sendMessage : {}", e);
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            eprintln!(
+                "[telegram] sendMessage refusé (HTTP {}).",
+                resp.status().as_u16()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "[telegram] Erreur sendMessage ({}).",
+                sanitize_reqwest_error(&e)
+            );
+        }
     }
 }
 
@@ -423,13 +481,25 @@ async fn edit_tg_message(
         payload["reply_markup"] = markup;
     }
 
-    if let Err(e) = client
+    match client
         .post(format!("{}/editMessageText", tg_url))
         .json(&payload)
         .send()
         .await
     {
-        eprintln!("[telegram] Erreur editMessageText : {}", e);
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            eprintln!(
+                "[telegram] editMessageText refusé (HTTP {}).",
+                resp.status().as_u16()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "[telegram] Erreur editMessageText ({}).",
+                sanitize_reqwest_error(&e)
+            );
+        }
     }
 }
 
@@ -451,7 +521,7 @@ async fn send_tg_document(
     let part = multipart::Part::bytes(bytes)
         .file_name(filename)
         .mime_str("application/pdf")
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_reqwest_error(&e))?;
 
     let form = multipart::Form::new()
         .text("chat_id", chat_id.to_string())
@@ -463,10 +533,13 @@ async fn send_tg_document(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_reqwest_error(&e))?;
 
     if !resp.status().is_success() {
-        return Err(format!("Telegram sendDocument HTTP {}", resp.status()));
+        return Err(format!(
+            "Telegram sendDocument HTTP {}",
+            resp.status().as_u16()
+        ));
     }
     Ok(())
 }
@@ -640,10 +713,14 @@ async fn run_scan_cycle(
     }
 
     let new_inserted = new_jobs.len();
-    new_jobs.sort_by(|a, b| b.score.cmp(&a.score));
+    new_jobs.sort_by_key(|a| std::cmp::Reverse(a.score));
 
     let mut notified = 0usize;
-    for job in new_jobs.iter().filter(|j| j.score >= min_score).take(max_alerts) {
+    for job in new_jobs
+        .iter()
+        .filter(|j| j.score >= min_score)
+        .take(max_alerts)
+    {
         if dry_run {
             println!(
                 "  [{}/100] {} — {} ({}) [{}]\n    -> {}",
@@ -716,11 +793,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rejected = db.get_rejected_offers(min_score, 20)?;
         println!("=== Offres validées ({}) ===", valid.len());
         for j in valid {
-            println!("  [#{}] {}/100 — {} @ {} ({}) [{}]", j.row_id, j.score, j.title, j.company, j.location, j.status);
+            println!(
+                "  [#{}] {}/100 — {} @ {} ({}) [{}]",
+                j.row_id, j.score, j.title, j.company, j.location, j.status
+            );
         }
         println!("=== Offres écartées ({}) ===", rejected.len());
         for j in rejected {
-            println!("  [#{}] {}/100 — {} @ {} ({}) [{}]", j.row_id, j.score, j.title, j.company, j.location, j.status);
+            println!(
+                "  [#{}] {}/100 — {} @ {} ({}) [{}]",
+                j.row_id, j.score, j.title, j.company, j.location, j.status
+            );
         }
         return Ok(());
     }
@@ -733,7 +816,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db.get_by_id(&id_str)?
             }
         } else {
-            db.get_valid_offers(get_min_score() as i64, 1)?.into_iter().next()
+            db.get_valid_offers(get_min_score() as i64, 1)?
+                .into_iter()
+                .next()
         };
 
         let Some(job) = target_job else {
@@ -796,7 +881,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let token = env::var("TELEGRAM_JOB_TOKEN")
                 .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
                 .expect("TELEGRAM_JOB_TOKEN (ou TELEGRAM_BOT_TOKEN) manquant dans .env");
-            let chat_id = env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
+            let chat_id =
+                env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
             Some((format!("https://api.telegram.org/bot{}", token), chat_id))
         };
 
@@ -820,13 +906,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = env::var("TELEGRAM_JOB_TOKEN")
         .or_else(|_| env::var("TELEGRAM_BOT_TOKEN"))
         .expect("TELEGRAM_JOB_TOKEN (ou TELEGRAM_BOT_TOKEN) manquant dans .env");
-    let allowed_chat_id =
-        env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
+    let allowed_chat_id_num: i64 = env::var("TELEGRAM_CHAT_ID")
+        .expect("TELEGRAM_CHAT_ID manquant dans .env")
+        .trim()
+        .parse()
+        .expect("TELEGRAM_CHAT_ID doit être un entier i64 valide");
+    let allowed_user_id: Option<i64> = env::var("TELEGRAM_USER_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<i64>()
+                .expect("TELEGRAM_USER_ID doit être un entier i64 valide")
+        });
+    let allowed_chat_id = allowed_chat_id_num.to_string();
 
     let tg_client = Client::builder().timeout(Duration::from_secs(45)).build()?;
     let tg_url = format!("https://api.telegram.org/bot{}", token);
 
-    println!("job_agent actif sur Telegram (veille automatique à 08h00 et 17h00).");
+    println!(
+        "job_agent actif sur Telegram (veille automatique à 08h00 et 17h00, filtre user_id : {}).",
+        allowed_user_id.is_some()
+    );
 
     let mut offset: i64 = 0;
     let mut last_auto_slot = String::new();
@@ -840,23 +941,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let slot = format!("{}-{:02}", now.format("%Y-%m-%d"), hour);
             if slot != last_auto_slot {
                 last_auto_slot = slot;
-                if let Ok(fresh_ctx) = context::load_context() {
-                    if let Ok(summary) = run_scan_cycle(
+                if let Ok(fresh_ctx) = context::load_context()
+                    && let Ok(summary) = run_scan_cycle(
                         &fresh_ctx,
                         &db,
                         Some((&tg_client, &tg_url, &allowed_chat_id)),
                         false,
                     )
                     .await
-                    {
-                        if summary.notified > 0 {
-                            let recap = format!(
-                                "📊 Veille automatique ({:02}h00) : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s).",
-                                hour, summary.collected, summary.new_inserted, summary.notified
-                            );
-                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &recap, None).await;
-                        }
-                    }
+                    && summary.notified > 0
+                {
+                    let recap = format!(
+                        "📊 Veille automatique ({:02}h00) : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s).",
+                        hour, summary.collected, summary.new_inserted, summary.notified
+                    );
+                    send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &recap, None).await;
                 }
             }
         }
@@ -868,12 +967,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
 
         let updates: Value = match res {
-            Ok(r) => match r.json().await {
+            Ok(r) if r.status().is_success() => match r.json().await {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(e) => {
+                    eprintln!(
+                        "[telegram] Erreur décodage getUpdates ({}), pause 2s.",
+                        sanitize_reqwest_error(&e)
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
             },
+            Ok(r) => {
+                eprintln!(
+                    "[telegram] Erreur HTTP getUpdates (HTTP {}), pause 3s.",
+                    r.status().as_u16()
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
             Err(e) => {
-                eprintln!("[telegram] Erreur réseau : {}", e);
+                eprintln!(
+                    "[telegram] Erreur réseau getUpdates ({}), pause 3s.",
+                    sanitize_reqwest_error(&e)
+                );
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -885,9 +1002,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     offset = id + 1;
                 }
 
-                // 1. Messages entrants (filtrage strict sur TELEGRAM_CHAT_ID)
+                // 1. Messages entrants (validation numérique stricte i64 chat_id + user_id)
                 if let Some(msg) = update.get("message") {
-                    if msg["chat"]["id"].to_string() != allowed_chat_id {
+                    if !is_authorized_message(msg, allowed_chat_id_num, allowed_user_id) {
+                        eprintln!(
+                            "[auth] Message refusé (chat_id={:?}, user_id={:?})",
+                            msg["chat"]["id"].as_i64(),
+                            msg["from"]["id"].as_i64()
+                        );
                         continue;
                     }
                     let Some(text) = msg["text"].as_str().map(str::trim) else {
@@ -907,7 +1029,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                         }
                         _ if text.starts_with("/generate") => {
-                            let arg = text.trim_start_matches("/generate").trim().trim_start_matches('#');
+                            let arg = text
+                                .trim_start_matches("/generate")
+                                .trim()
+                                .trim_start_matches('#');
                             if arg.is_empty() {
                                 send_tg_message(
                                     &tg_client,
@@ -1011,8 +1136,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         summary.notified,
                                         get_min_score()
                                     );
-                                    send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &recap, None)
-                                        .await;
+                                    send_tg_message(
+                                        &tg_client,
+                                        &tg_url,
+                                        &allowed_chat_id,
+                                        &recap,
+                                        None,
+                                    )
+                                    .await;
                                 }
                                 Err(e) => {
                                     send_tg_message(
@@ -1030,10 +1161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // 2. Boutons interactifs (filtrage strict sur TELEGRAM_CHAT_ID)
+                // 2. Boutons interactifs (validation numérique stricte i64 chat_id + user_id)
                 if let Some(cb) = update.get("callback_query") {
-                    let chat_id = cb["message"]["chat"]["id"].to_string();
-                    if chat_id != allowed_chat_id {
+                    if !is_authorized_callback(cb, allowed_chat_id_num, allowed_user_id) {
+                        eprintln!(
+                            "[auth] Callback refusé (chat_id={:?}, user_id={:?})",
+                            cb["message"]["chat"]["id"].as_i64(),
+                            cb["from"]["id"].as_i64()
+                        );
                         continue;
                     }
 
@@ -1041,11 +1176,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let data = cb["data"].as_str().unwrap_or("");
                     let message_id = cb["message"]["message_id"].as_i64().unwrap_or(0);
 
-                    let _ = tg_client
+                    if let Err(e) = tg_client
                         .post(format!("{}/answerCallbackQuery", tg_url))
                         .json(&json!({ "callback_query_id": cb_id }))
                         .send()
-                        .await;
+                        .await
+                    {
+                        eprintln!(
+                            "[telegram] Erreur answerCallbackQuery ({}).",
+                            sanitize_reqwest_error(&e)
+                        );
+                    }
 
                     if data == "menu:main" {
                         let (body, markup) = build_main_menu_view(&db, get_min_score());
@@ -1125,7 +1266,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 get_min_score(),
                                 now_hms()
                             ),
-                            Err(e) => format!("❌ Erreur pendant le scan : {}\n\n🕒 {}", e, now_hms()),
+                            Err(e) => {
+                                format!("❌ Erreur pendant le scan : {}\n\n🕒 {}", e, now_hms())
+                            }
                         };
                         edit_tg_message(
                             &tg_client,
@@ -1169,9 +1312,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .and_then(|p| p.parse::<usize>().ok())
                             .unwrap_or(0);
                         let min_score = get_min_score();
-                        let offers = db.get_valid_offers(min_score as i64, 100).unwrap_or_default();
+                        let offers = db
+                            .get_valid_offers(min_score as i64, 100)
+                            .unwrap_or_default();
                         let heading = format!("✅ Offres validées (score >= {}/100)", min_score);
-                        let (body, markup) = build_offers_list_view(&heading, &offers, "valid", page);
+                        let (body, markup) =
+                            build_offers_list_view(&heading, &offers, "valid", page);
                         edit_tg_message(
                             &tg_client,
                             &tg_url,
@@ -1217,20 +1363,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(0);
 
-                        if let Some(id_num) = row_id {
-                            if let Ok(Some(job)) = db.get_offer_by_id(id_num) {
-                                let body = build_offer_detail_text(&job, None);
-                                edit_tg_message(
-                                    &tg_client,
-                                    &tg_url,
-                                    &allowed_chat_id,
-                                    message_id,
-                                    &body,
-                                    Some(job_inline_keyboard(&job, Some(origin), page)),
-                                )
-                                .await;
-                                continue;
-                            }
+                        if let Some(id_num) = row_id
+                            && let Ok(Some(job)) = db.get_offer_by_id(id_num)
+                        {
+                            let body = build_offer_detail_text(&job, None);
+                            edit_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(job_inline_keyboard(&job, Some(origin), page)),
+                            )
+                            .await;
+                            continue;
                         }
 
                         edit_tg_message(
@@ -1310,7 +1456,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Ok(Some(job)) = db.get_by_id(job_id) {
                                     let body = build_offer_detail_text(
                                         &job,
-                                        Some("🗑️ Statut mis à jour : ignorée (ne sera plus proposée)."),
+                                        Some(
+                                            "🗑️ Statut mis à jour : ignorée (ne sera plus proposée).",
+                                        ),
                                     );
                                     edit_tg_message(
                                         &tg_client,
@@ -1323,57 +1471,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .await;
                                 }
                             }
-                            "detail" => match db.get_by_id(job_id) {
-                                Ok(Some(job)) => {
-                                    let fresh_ctx =
-                                        context::load_context().unwrap_or_else(|_| ctx.clone());
-                                    send_tg_message(
-                                        &tg_client,
-                                        &tg_url,
-                                        &allowed_chat_id,
-                                        &format!("🔍 Analyse ATS en cours pour [#{}] {}...", job.row_id, job.title),
-                                        None,
-                                    )
-                                    .await;
-                                    let reply = match pdf_gen::analyser_offre(&job, &fresh_ctx.profil).await {
-                                        Ok(a) => format!(
-                                            "🔍 Analyse ATS — [#{}] {} ({})\n\
+                            "detail" => {
+                                match db.get_by_id(job_id) {
+                                    Ok(Some(job)) => {
+                                        let fresh_ctx =
+                                            context::load_context().unwrap_or_else(|_| ctx.clone());
+                                        send_tg_message(
+                                            &tg_client,
+                                            &tg_url,
+                                            &allowed_chat_id,
+                                            &format!(
+                                                "🔍 Analyse ATS en cours pour [#{}] {}...",
+                                                job.row_id, job.title
+                                            ),
+                                            None,
+                                        )
+                                        .await;
+                                        let reply =
+                                            match pdf_gen::analyser_offre(&job, &fresh_ctx.profil)
+                                                .await
+                                            {
+                                                Ok(a) => format!(
+                                                    "🔍 Analyse ATS — [#{}] {} ({})\n\
                                              Score : {}/100 | Langue : {} | Statut : {}\n\
                                              Lieu : {} | Salaire : {}\n\n\
                                              🏷️ Mots-clés ATS ({}) :\n{}\n\n\
                                              📌 Exigences clés :\n• {}\n\n\
                                              🎯 Angle recommandé :\n{}\n\n\
                                              Lien : {}",
-                                            job.row_id,
-                                            job.title,
-                                            job.company,
-                                            job.score,
-                                            a.langue.to_uppercase(),
-                                            job.status,
-                                            job.location,
-                                            job.salary,
-                                            a.mots_cles_ats.len(),
-                                            a.mots_cles_ats.join(", "),
-                                            a.exigences_cles.join("\n• "),
-                                            a.angle_recommande,
-                                            job.url
-                                        ),
-                                        Err(e) => format!("❌ Erreur analyse ATS : {}", e),
-                                    };
-                                    send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &reply, None)
+                                                    job.row_id,
+                                                    job.title,
+                                                    job.company,
+                                                    job.score,
+                                                    a.langue.to_uppercase(),
+                                                    job.status,
+                                                    job.location,
+                                                    job.salary,
+                                                    a.mots_cles_ats.len(),
+                                                    a.mots_cles_ats.join(", "),
+                                                    a.exigences_cles.join("\n• "),
+                                                    a.angle_recommande,
+                                                    job.url
+                                                ),
+                                                Err(e) => format!("❌ Erreur analyse ATS : {}", e),
+                                            };
+                                        send_tg_message(
+                                            &tg_client,
+                                            &tg_url,
+                                            &allowed_chat_id,
+                                            &reply,
+                                            None,
+                                        )
                                         .await;
+                                    }
+                                    _ => {
+                                        send_tg_message(
+                                            &tg_client,
+                                            &tg_url,
+                                            &allowed_chat_id,
+                                            "Offre introuvable dans la base locale.",
+                                            None,
+                                        )
+                                        .await;
+                                    }
                                 }
-                                _ => {
-                                    send_tg_message(
-                                        &tg_client,
-                                        &tg_url,
-                                        &allowed_chat_id,
-                                        "Offre introuvable dans la base locale.",
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            },
+                            }
                             _ => {
                                 send_tg_message(
                                     &tg_client,
@@ -1389,5 +1551,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_message_and_callback_require_exact_i64_chat_and_user() {
+        let msg = json!({
+            "chat": { "id": 555_i64 },
+            "from": { "id": 777_i64 }
+        });
+        assert!(is_authorized_message(&msg, 555, None));
+        assert!(is_authorized_message(&msg, 555, Some(777)));
+        assert!(!is_authorized_message(&msg, 555, Some(888)));
+        assert!(!is_authorized_message(&msg, 444, Some(777)));
+
+        let cb = json!({
+            "id": "cb42",
+            "from": { "id": 777_i64 },
+            "message": { "message_id": 10_i64, "chat": { "id": 555_i64 } }
+        });
+        assert!(is_authorized_callback(&cb, 555, None));
+        assert!(is_authorized_callback(&cb, 555, Some(777)));
+        assert!(!is_authorized_callback(&cb, 555, Some(999)));
+        assert!(!is_authorized_callback(&cb, 111, Some(777)));
     }
 }

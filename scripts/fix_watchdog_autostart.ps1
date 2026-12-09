@@ -1,9 +1,10 @@
 ﻿# Script de diagnostic et de réparation robuste de la tâche planifiée WatchdogBotAutostart
+# Portable (résolution dynamique du workspace via $PSScriptRoot).
 # À exécuter dans un terminal PowerShell en tant qu'Administrateur.
 
 $ErrorActionPreference = "Stop"
 $TaskName = "WatchdogBotAutostart"
-$WorkspaceDir = "C:\Agents"
+$WorkspaceDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $ExePath = Join-Path $WorkspaceDir "target\release\watchdog_bot.exe"
 
 # Vérification des privilèges Administrateur
@@ -14,6 +15,8 @@ if (-not $isAdmin) {
     Write-Error "Ce script doit être exécuté en tant qu'Administrateur (clic droit -> Exécuter en tant qu'administrateur)."
     exit 1
 }
+
+Write-Host "Workspace résolu : $WorkspaceDir" -ForegroundColor Cyan
 
 Write-Host "=== 1. Diagnostic de la tâche existante ===" -ForegroundColor Cyan
 schtasks /Query /TN $TaskName /V /FO LIST 2>&1 | Write-Host
@@ -41,7 +44,7 @@ if ($existing) {
     Start-Sleep -Milliseconds 800
 }
 
-Write-Host "=== 4. Reconfiguration robuste de $TaskName (SYSTEM, AtStartup +15s, batterie, sans limite) ===" -ForegroundColor Cyan
+Write-Host "=== 4. Reconfiguration robuste de $TaskName (AtStartup +15s, batterie, sans limite) ===" -ForegroundColor Cyan
 $Action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $WorkspaceDir
 
 $Trigger = New-ScheduledTaskTrigger -AtStartup
@@ -79,7 +82,7 @@ $proc = Get-Process -Name "watchdog_bot" -ErrorAction SilentlyContinue
 if ($proc) {
     Write-Host "🟢 watchdog_bot.exe est ACTIF (PID: $($proc.Id -join ', ')) !" -ForegroundColor Green
 } else {
-    Write-Warning "🔴 watchdog_bot.exe n'apparaît pas encore. Vérifie C:\Agents\watchdog_startup.log et le Planificateur de tâches."
+    Write-Warning "🔴 watchdog_bot.exe n'apparaît pas encore. Vérifie $WorkspaceDir\watchdog_startup.log et le Planificateur de tâches."
 }
 
 schtasks /Query /TN $TaskName /V /FO LIST | Select-String -Pattern "TaskName|Status|Last Run|Last Result|Next Run|Task To Run|Start In|Schedule Type"

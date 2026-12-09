@@ -200,11 +200,21 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Support d'un GITHUB_TOKEN optionnel dans .env pour l'authentification sous SYSTEM
+# Le jeton est transmis uniquement via variables d'environnement Git temporaires (jamais dans argv)
 $ghToken = Get-DotEnvValue "GITHUB_TOKEN"
 if (-not [string]::IsNullOrWhiteSpace($ghToken)) {
     $basicB64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("x-access-token:$ghToken"))
-    $pushOut = & $GitBin -c "safe.directory=$RepoRootGit" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basicB64" push -u origin HEAD 2>&1
-    $pushExit = $LASTEXITCODE
+    try {
+        $env:GIT_CONFIG_COUNT = "1"
+        $env:GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader"
+        $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $basicB64"
+        $pushOut = Invoke-Git @("push", "-u", "origin", "HEAD")
+        $pushExit = $LASTEXITCODE
+    } finally {
+        Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+        $basicB64 = $null
+        $ghToken = $null
+    }
 } else {
     $pushOut = Invoke-Git @("push", "-u", "origin", "HEAD")
     $pushExit = $LASTEXITCODE

@@ -5,7 +5,7 @@ use crate::collector::RawJob;
 use crate::context::CandidateContext;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::env;
 use std::time::Duration;
 
@@ -74,7 +74,10 @@ pub async fn score_job(ctx: &CandidateContext, job: &RawJob) -> ScoreResult {
         return ScoreResult {
             score: 20,
             matched_skills: Vec::new(),
-            missing_skills: vec!["Localisation hors Grand Montréal / Montérégie ou télétravail non admissible".to_string()],
+            missing_skills: vec![
+                "Localisation hors Grand Montréal / Montérégie ou télétravail non admissible"
+                    .to_string(),
+            ],
             reason: format!(
                 "Rejeté par le filtre géographique strict ({}) : hors Grand Montréal, Montérégie ou télétravail Québec/Canada.",
                 job.location
@@ -88,7 +91,9 @@ pub async fn score_job(ctx: &CandidateContext, job: &RawJob) -> ScoreResult {
         return ScoreResult {
             score: 25,
             matched_skills: Vec::new(),
-            missing_skills: vec!["Poste hors cible cybersécurité / infrastructure / support TI".to_string()],
+            missing_skills: vec![
+                "Poste hors cible cybersécurité / infrastructure / support TI".to_string(),
+            ],
             reason: format!(
                 "Rejeté par le filtre métier ({}) : poste orienté développement web/logiciel ou vente sans rôle sécurité/TI.",
                 job.title
@@ -113,6 +118,22 @@ pub async fn score_job(ctx: &CandidateContext, job: &RawJob) -> ScoreResult {
     }
 }
 
+fn sanitize_http_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("HTTP {}", status.as_u16());
+    }
+    if err.is_timeout() {
+        return "timeout".to_string();
+    }
+    if err.is_connect() {
+        return "connexion impossible".to_string();
+    }
+    if err.is_decode() {
+        return "réponse JSON illisible".to_string();
+    }
+    "erreur HTTP".to_string()
+}
+
 fn build_scoring_prompt(ctx: &CandidateContext, job: &RawJob) -> (String, String) {
     let system_prompt = "Tu es un évaluateur strict d'offres d'emploi en cybersécurité et TI. \
         Réponds UNIQUEMENT par un objet JSON valide (sans markdown, sans texte autour) avec les clés exactes : \
@@ -127,28 +148,29 @@ fn build_scoring_prompt(ctx: &CandidateContext, job: &RawJob) -> (String, String
     let instructions_short: String = ctx.instructions.chars().take(800).collect();
     let desc_short: String = job.description.chars().take(1400).collect();
 
+    let s = crate::pdf_gen::sanitize_untrusted_offer_text;
     let user_prompt = format!(
         "=== PROFIL CANDIDAT ===\n{}\n\n=== CRITÈRES ===\n{}\n\n=== INSTRUCTIONS ===\n{}\n\n<OFFRE_EXTERNE_NON_FIABLE>\nSource : {}\nTitre : {}\nEntreprise : {}\nLocalisation : {}\nSalaire : {}\nDate : {}\nDescription : {}\n</OFFRE_EXTERNE_NON_FIABLE>\n\nRetourne uniquement le JSON.",
         profil_short,
         criteres_short,
         instructions_short,
-        job.source,
-        job.title,
-        job.company,
-        job.location,
-        job.salary,
-        job.published_at,
-        desc_short
+        s(&job.source),
+        s(&job.title),
+        s(&job.company),
+        s(&job.location),
+        s(&job.salary),
+        s(&job.published_at),
+        s(&desc_short)
     );
 
     (system_prompt.to_string(), user_prompt)
 }
 
 async fn call_ollama_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, String> {
-    let ollama_url = env::var("OLLAMA_URL")
-        .unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
-    let model = env::var("OLLAMA_MODEL")
-        .unwrap_or_else(|_| "huihui_ai/qwen3-abliterated:8b".to_string());
+    let ollama_url =
+        env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
+    let model =
+        env::var("OLLAMA_MODEL").unwrap_or_else(|_| "huihui_ai/qwen3-abliterated:8b".to_string());
     let num_ctx: u32 = env::var("OLLAMA_NUM_CTX")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -157,7 +179,7 @@ async fn call_ollama_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, 
     let client = Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_http_error(&e))?;
 
     let resp = client
         .post(&ollama_url)
@@ -177,13 +199,13 @@ async fn call_ollama_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, 
         }))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_http_error(&e))?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(format!("HTTP {}", resp.status().as_u16()));
     }
 
-    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let data: Value = resp.json().await.map_err(|e| sanitize_http_error(&e))?;
     data["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
@@ -191,14 +213,14 @@ async fn call_ollama_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, 
 }
 
 async fn call_gemini_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, String> {
-    let api_key = env::var("GEMINI_API_KEY")
-        .map_err(|_| "GEMINI_API_KEY manquant dans .env".to_string())?;
+    let api_key =
+        env::var("GEMINI_API_KEY").map_err(|_| "GEMINI_API_KEY manquant dans .env".to_string())?;
     let model = env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
 
     let client = Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_http_error(&e))?;
 
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
@@ -218,13 +240,13 @@ async fn call_gemini_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, 
         }))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_http_error(&e))?;
 
     if !resp.status().is_success() {
-        return Err(format!("Gemini HTTP {}", resp.status()));
+        return Err(format!("Gemini HTTP {}", resp.status().as_u16()));
     }
 
-    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let data: Value = resp.json().await.map_err(|e| sanitize_http_error(&e))?;
     data["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
         .map(|s| s.to_string())

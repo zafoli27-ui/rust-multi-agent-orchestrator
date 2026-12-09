@@ -3,10 +3,11 @@
 
 use chrono::Utc;
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct JobRecord {
@@ -53,7 +54,8 @@ pub struct JobDb {
 /// Normalise un champ texte pour la déduplication : minuscules, suppression des suffixes
 /// entre parenthèses (ex. `(TI)`, `(QC)`, `(H/F)`), préfixes `emplacement`/`lieu` et ponctuation.
 pub fn normalize_dedup_field(raw: &str) -> String {
-    let re_parens = Regex::new(r"\([^)]*\)").expect("regex valide");
+    static RE_PARENS: OnceLock<Regex> = OnceLock::new();
+    let re_parens = RE_PARENS.get_or_init(|| Regex::new(r"\([^)]*\)").expect("regex valide"));
     let without_parens = re_parens.replace_all(raw, " ");
     let lower = without_parens.trim().to_lowercase();
     let stripped = lower
@@ -132,35 +134,38 @@ impl JobDb {
         )?;
 
         let db = Self { conn, db_path };
-        if let Ok(removed) = db.deduplicate_existing() {
-            if removed > 0 {
-                println!("[db] Nettoyage déduplication au démarrage : {} doublon(s) supprimé(s).", removed);
-            }
+        if let Ok(removed) = db.deduplicate_existing()
+            && removed > 0
+        {
+            println!(
+                "[db] Nettoyage déduplication au démarrage : {} doublon(s) supprimé(s).",
+                removed
+            );
         }
-        if let Ok(demoted) = db.cleanup_non_matching_offers() {
-            if demoted > 0 {
-                println!(
-                    "[db] Nettoyage géographique & métier au démarrage : {} offre(s) rétrogradée(s) (score=20, statut=ignoree).",
-                    demoted
-                );
-            }
+        if let Ok(demoted) = db.cleanup_non_matching_offers()
+            && demoted > 0
+        {
+            println!(
+                "[db] Nettoyage géographique & métier au démarrage : {} offre(s) rétrogradée(s) (score=20, statut=ignoree).",
+                demoted
+            );
         }
-        if let Ok(repaired) = db.repair_jobillico_urls() {
-            if repaired > 0 {
-                println!(
-                    "[db] Réparation des liens Jobillico au démarrage : {} URL(s) corrigée(s).",
-                    repaired
-                );
-            }
+        if let Ok(repaired) = db.repair_jobillico_urls()
+            && repaired > 0
+        {
+            println!(
+                "[db] Réparation des liens Jobillico au démarrage : {} URL(s) corrigée(s).",
+                repaired
+            );
         }
         Ok(db)
     }
 
     /// Répare les URLs Jobillico invalides, relatives ou terminant par `#` déjà présentes dans `jobs.db`.
     pub fn repair_jobillico_urls(&self) -> Result<usize, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT rowid, title, company, url FROM jobs WHERE source = 'Jobillico'",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rowid, title, company, url FROM jobs WHERE source = 'Jobillico'")?;
         let rows: Vec<(i64, String, String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .filter_map(Result::ok)
@@ -172,7 +177,8 @@ impl JobDb {
 
         for (row_id, title, company, url) in rows {
             let trimmed = url.trim();
-            let is_valid_direct = (trimmed.starts_with("https://www.jobillico.com/fr/offre-d-emploi/")
+            let is_valid_direct = (trimmed
+                .starts_with("https://www.jobillico.com/fr/offre-d-emploi/")
                 || trimmed.starts_with("https://www.jobillico.com/en/job-offer/")
                 || trimmed.starts_with("https://www.jobillico.com/voir-offre/")
                 || trimmed.starts_with("https://www.jobillico.com/recherche-emploi?")
@@ -206,9 +212,9 @@ impl JobDb {
     /// Rétrograde (`score = 20`, `status = 'ignoree'`) les offres déjà enregistrées en base
     /// qui échouent au filtre géographique strict (`is_location_allowed`) ou au filtre hors-sujet.
     pub fn cleanup_non_matching_offers(&self) -> Result<usize, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT rowid, title, location, description, score, status FROM jobs",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rowid, title, location, description, score, status FROM jobs")?;
         let rows: Vec<(i64, String, String, String, i32, String)> = stmt
             .query_map([], |r| {
                 Ok((
@@ -253,7 +259,9 @@ impl JobDb {
             "SELECT rowid, id, company, title, location FROM jobs ORDER BY score DESC, rowid ASC",
         )?;
         let rows: Vec<(i64, String, String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
@@ -288,7 +296,9 @@ impl JobDb {
     pub fn exists(&self, id: &str) -> Result<bool, rusqlite::Error> {
         let found: Option<i64> = self
             .conn
-            .query_row("SELECT 1 FROM jobs WHERE id = ?1", params![id], |r| r.get(0))
+            .query_row("SELECT 1 FROM jobs WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
             .optional()?;
         Ok(found.is_some())
     }
@@ -456,8 +466,7 @@ impl JobDb {
         mots_cles: &[String],
     ) -> Result<(), rusqlite::Error> {
         let now = Utc::now().to_rfc3339();
-        let mots_cles_json =
-            serde_json::to_string(mots_cles).unwrap_or_else(|_| "[]".to_string());
+        let mots_cles_json = serde_json::to_string(mots_cles).unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
             "INSERT INTO cv_registry (chemin_pdf, langue, famille_poste, mots_cles_json, date_creation)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -515,9 +524,11 @@ impl JobDb {
             [],
             |r| r.get(0),
         )?;
-        let avg_score: f64 = self
-            .conn
-            .query_row("SELECT COALESCE(AVG(score), 0.0) FROM jobs", [], |r| r.get(0))?;
+        let avg_score: f64 =
+            self.conn
+                .query_row("SELECT COALESCE(AVG(score), 0.0) FROM jobs", [], |r| {
+                    r.get(0)
+                })?;
 
         Ok(DbStats {
             total,

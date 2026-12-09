@@ -5,6 +5,7 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct CandidateContext {
@@ -59,8 +60,8 @@ pub fn load_context() -> Result<CandidateContext, String> {
     let base_dir = resolve_job_agent_dir();
     let profil = read_context_file(&base_dir, "profil.md")?;
     let criteres = read_context_file(&base_dir, "criteres.md")?;
-    let instructions = read_context_file(&base_dir, "instructions.md")
-        .unwrap_or_else(|_| String::new());
+    let instructions =
+        read_context_file(&base_dir, "instructions.md").unwrap_or_else(|_| String::new());
 
     let priority_keywords = extract_backtick_keywords(&criteres);
     let search_queries = extract_search_queries(&criteres, &profil);
@@ -80,7 +81,8 @@ pub fn load_context() -> Result<CandidateContext, String> {
 /// Extrait les mots-clés entourés de backticks dans `criteres.md` (ex. `SOC`, `SIEM`, `Active Directory`),
 /// en excluant les noms de fichiers, dossiers ou extensions techniques.
 fn extract_backtick_keywords(criteres: &str) -> Vec<String> {
-    let re = Regex::new(r"`([^`]{2,40})`").expect("regex valide");
+    static RE_BT: OnceLock<Regex> = OnceLock::new();
+    let re = RE_BT.get_or_init(|| Regex::new(r"`([^`]{2,40})`").expect("regex valide"));
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
@@ -115,7 +117,10 @@ fn extract_search_queries(criteres: &str, profil: &str) -> Vec<String> {
 
     // Socle prioritaire ciblé Québec / Grand Montréal (si le profil est orienté cyber/TI)
     let lower_all = format!("{} {}", criteres, profil).to_lowercase();
-    if lower_all.contains("cybersécurité") || lower_all.contains("soc") || lower_all.contains("active directory") {
+    if lower_all.contains("cybersécurité")
+        || lower_all.contains("soc")
+        || lower_all.contains("active directory")
+    {
         for q in [
             "analyste cybersécurité",
             "analyste sécurité informatique",
@@ -186,10 +191,7 @@ fn extract_priority_employers(criteres: &str) -> Vec<String> {
                 line.trim_start_matches("- ")
             };
             for item in content.split(',') {
-                let clean = item
-                    .trim()
-                    .trim_end_matches('.')
-                    .replace("**", "");
+                let clean = item.trim().trim_end_matches('.').replace("**", "");
                 if clean.len() >= 2 && clean.len() <= 40 && !clean.starts_with('[') {
                     let lower = clean.to_lowercase();
                     if seen.insert(lower) {

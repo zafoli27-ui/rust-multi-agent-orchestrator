@@ -10,7 +10,8 @@
 //!
 //! ## Variables `.env` requises
 //! - `TELEGRAM_CHAT_TOKEN` : jeton du bot Telegram dédié au chat.
-//! - `TELEGRAM_CHAT_ID` : identifiant numérique unique du chat autorisé.
+//! - `TELEGRAM_CHAT_ID` : identifiant numérique (`i64`) du chat autorisé.
+//! - `TELEGRAM_USER_ID` *(optionnel, recommandé)* : identifiant numérique (`i64`) de l'utilisateur autorisé (`from.id`).
 //! - `OLLAMA_MODEL` *(optionnel)* : modèle Ollama à utiliser (défaut : `huihui_ai/qwen3-abliterated:8b`).
 //! - `OLLAMA_URL` *(optionnel)* : endpoint `/api/chat` Ollama (défaut : `http://localhost:11434/api/chat`).
 //! - `OLLAMA_NUM_CTX` *(optionnel)* : taille du contexte en tokens (défaut : `8192`).
@@ -18,18 +19,48 @@
 //! - `ASSISTANT_SYSTEM_PROMPT` *(optionnel)* : prompt système personnalisé.
 //!
 //! ## Règles de sécurité
-//! - Filtrage strict des messages entrants sur `TELEGRAM_CHAT_ID` (tout autre expéditeur est ignoré).
-//! - Interdiction stricte de logger ou d'exposer le contenu de `.env` (tokens et secrets).
+//! - Validation numérique stricte (`i64`) sur `chat.id` (`TELEGRAM_CHAT_ID`) et `from.id` (`TELEGRAM_USER_ID` si configuré).
+//! - Interdiction stricte de logger ou d'exposer le contenu de `.env` (tokens, URLs avec token).
 //! - Exécution détachée sans fenêtre console (`CREATE_NO_WINDOW`) lorsqu'il est piloté par `watchdog_bot`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::env;
 use std::path::Path;
 use std::time::Duration;
 
 const MAX_HISTORY_MESSAGES: usize = 20;
 
-/// Supprime le bloc <think>...</think> généré par Qwen 3 pour garder une réponse propre
+/// Retourne une description sanitisée d'une erreur `reqwest` sans jamais exposer l'URL ni le token.
+fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
+    if let Some(status) = err.status() {
+        return format!("HTTP {}", status.as_u16());
+    }
+    if err.is_timeout() {
+        return "délai dépassé (timeout)".to_string();
+    }
+    if err.is_connect() {
+        return "échec de connexion réseau".to_string();
+    }
+    if err.is_decode() {
+        return "réponse JSON/corps illisible".to_string();
+    }
+    "erreur HTTP/réseau".to_string()
+}
+
+/// Valide de manière numérique stricte (`i64`) qu'un message Telegram provient du chat
+/// et (si configuré) de l'utilisateur autorisés.
+fn is_authorized_message(msg: &Value, allowed_chat_id: i64, allowed_user_id: Option<i64>) -> bool {
+    let chat_ok = msg["chat"]["id"].as_i64() == Some(allowed_chat_id);
+    if !chat_ok {
+        return false;
+    }
+    match allowed_user_id {
+        Some(expected_uid) => msg["from"]["id"].as_i64() == Some(expected_uid),
+        None => true,
+    }
+}
+
+/// Supprime le bloc `<think>...</think>` généré par Qwen 3 pour garder une réponse propre.
 fn strip_thinking(raw: &str) -> String {
     let cleaned = if let Some(end_idx) = raw.find("</think>") {
         raw[end_idx + "</think>".len()..].trim()
@@ -46,7 +77,7 @@ fn strip_thinking(raw: &str) -> String {
     }
 }
 
-/// Conserve le prompt système et les N derniers messages pour éviter de saturer le contexte
+/// Conserve le prompt système et les N derniers messages pour éviter de saturer le contexte.
 fn trim_history(history: &mut Vec<Value>) {
     if history.len() > MAX_HISTORY_MESSAGES + 1 {
         let excess = history.len() - (MAX_HISTORY_MESSAGES + 1);
@@ -54,7 +85,7 @@ fn trim_history(history: &mut Vec<Value>) {
     }
 }
 
-/// Découpe un texte long en morceaux de 4000 caractères max sans couper un caractère UTF-8
+/// Découpe un texte long en morceaux de `max_chars` caractères max sans couper un caractère UTF-8.
 fn split_utf8(text: &str, max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
@@ -86,11 +117,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let token = env::var("TELEGRAM_CHAT_TOKEN").expect("TELEGRAM_CHAT_TOKEN manquant dans .env");
-    let allowed_chat_id = env::var("TELEGRAM_CHAT_ID").expect("TELEGRAM_CHAT_ID manquant dans .env");
-    let model = env::var("OLLAMA_MODEL")
-        .unwrap_or_else(|_| "huihui_ai/qwen3-abliterated:8b".to_string());
-    let ollama_url = env::var("OLLAMA_URL")
-        .unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
+    let allowed_chat_id: i64 = env::var("TELEGRAM_CHAT_ID")
+        .expect("TELEGRAM_CHAT_ID manquant dans .env")
+        .trim()
+        .parse()
+        .expect("TELEGRAM_CHAT_ID doit être un entier i64 valide");
+    let allowed_user_id: Option<i64> = env::var("TELEGRAM_USER_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<i64>()
+                .expect("TELEGRAM_USER_ID doit être un entier i64 valide")
+        });
+
+    let model =
+        env::var("OLLAMA_MODEL").unwrap_or_else(|_| "huihui_ai/qwen3-abliterated:8b".to_string());
+    let ollama_url =
+        env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
     let num_ctx: u32 = env::var("OLLAMA_NUM_CTX")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -123,8 +167,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })];
 
     println!(
-        "chat_bot actif sur Telegram (modèle : {}, num_ctx : {}, temp : {})",
-        model, num_ctx, temperature
+        "chat_bot actif sur Telegram (modèle : {}, num_ctx : {}, temp : {}, filtre user_id : {})",
+        model,
+        num_ctx,
+        temperature,
+        allowed_user_id.is_some()
     );
 
     let mut offset: i64 = 0;
@@ -136,12 +183,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
 
         let updates: Value = match res {
-            Ok(r) => match r.json().await {
+            Ok(r) if r.status().is_success() => match r.json().await {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(e) => {
+                    eprintln!(
+                        "Erreur décodage réponse Telegram ({}), pause 2s.",
+                        sanitize_reqwest_error(&e)
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
             },
+            Ok(r) => {
+                eprintln!(
+                    "Erreur HTTP Telegram getUpdates (HTTP {}), pause 3s.",
+                    r.status().as_u16()
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
             Err(e) => {
-                eprintln!("Erreur réseau Telegram : {}", e);
+                eprintln!(
+                    "Erreur réseau Telegram ({}), pause 3s.",
+                    sanitize_reqwest_error(&e)
+                );
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -157,7 +222,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
 
-                if msg["chat"]["id"].to_string() != allowed_chat_id {
+                if !is_authorized_message(msg, allowed_chat_id, allowed_user_id) {
+                    eprintln!(
+                        "[auth] Message refusé (chat_id={:?}, user_id={:?})",
+                        msg["chat"]["id"].as_i64(),
+                        msg["from"]["id"].as_i64()
+                    );
                     continue;
                 }
 
@@ -175,7 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "\u{1F916} *Assistant IA (`{}`)*\n\nEnvoie n'importe quel message pour discuter.\n\n*Commandes :*\n\u{2022} `/info` \u{2014} Afficher le modèle et le contexte actif\n\u{2022} `/clear` \u{2014} Effacer la mémoire de la conversation\n\u{2022} `/help` \u{2014} Afficher cette aide",
                             model
                         );
-                        let _ = tg_client
+                        if let Err(e) = tg_client
                             .post(format!("{}/sendMessage", tg_url))
                             .json(&json!({
                                 "chat_id": allowed_chat_id,
@@ -183,7 +253,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "parse_mode": "Markdown"
                             }))
                             .send()
-                            .await;
+                            .await
+                        {
+                            eprintln!("Erreur sendMessage ({})", sanitize_reqwest_error(&e));
+                        }
                         continue;
                     }
                     "/info" => {
@@ -195,7 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             history.len().saturating_sub(1),
                             MAX_HISTORY_MESSAGES
                         );
-                        let _ = tg_client
+                        if let Err(e) = tg_client
                             .post(format!("{}/sendMessage", tg_url))
                             .json(&json!({
                                 "chat_id": allowed_chat_id,
@@ -203,19 +276,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "parse_mode": "Markdown"
                             }))
                             .send()
-                            .await;
+                            .await
+                        {
+                            eprintln!("Erreur sendMessage ({})", sanitize_reqwest_error(&e));
+                        }
                         continue;
                     }
                     "/clear" => {
                         history.truncate(1);
-                        let _ = tg_client
+                        if let Err(e) = tg_client
                             .post(format!("{}/sendMessage", tg_url))
                             .json(&json!({
                                 "chat_id": allowed_chat_id,
                                 "text": "\u{1F9F9} Mémoire effacée. Nouvelle conversation prête."
                             }))
                             .send()
-                            .await;
+                            .await
+                        {
+                            eprintln!("Erreur sendMessage ({})", sanitize_reqwest_error(&e));
+                        }
                         continue;
                     }
                     _ => {}
@@ -258,13 +337,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .unwrap_or("Erreur : réponse vide d'Ollama.");
                             (strip_thinking(raw), true)
                         }
-                        Err(e) => (format!("Erreur lecture JSON Ollama : {}", e), false),
+                        Err(e) => (
+                            format!(
+                                "Erreur lecture JSON Ollama ({}).",
+                                sanitize_reqwest_error(&e)
+                            ),
+                            false,
+                        ),
                     },
                     Ok(resp) => (
-                        format!("Erreur HTTP Ollama ({}).", resp.status()),
+                        format!("Erreur HTTP Ollama (HTTP {}).", resp.status().as_u16()),
                         false,
                     ),
-                    Err(e) => (format!("Ollama injoignable (est-il lancé ?) : {}", e), false),
+                    Err(e) => (
+                        format!("Ollama injoignable ({}).", sanitize_reqwest_error(&e)),
+                        false,
+                    ),
                 };
 
                 if ok {
@@ -275,16 +363,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 for part in split_utf8(&reply, 4000) {
-                    let _ = tg_client
+                    if let Err(e) = tg_client
                         .post(format!("{}/sendMessage", tg_url))
                         .json(&json!({
                             "chat_id": allowed_chat_id,
                             "text": part
                         }))
                         .send()
-                        .await;
+                        .await
+                    {
+                        eprintln!("Erreur sendMessage ({})", sanitize_reqwest_error(&e));
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_message_validates_chat_id_and_optional_user_id() {
+        let valid_msg = json!({
+            "chat": { "id": 123456789_i64 },
+            "from": { "id": 987654321_i64 }
+        });
+        assert!(is_authorized_message(&valid_msg, 123456789, None));
+        assert!(is_authorized_message(
+            &valid_msg,
+            123456789,
+            Some(987654321)
+        ));
+        assert!(!is_authorized_message(
+            &valid_msg,
+            123456789,
+            Some(111111111)
+        ));
+        assert!(!is_authorized_message(
+            &valid_msg,
+            999999999,
+            Some(987654321)
+        ));
+
+        let missing_from = json!({ "chat": { "id": 123456789_i64 } });
+        assert!(is_authorized_message(&missing_from, 123456789, None));
+        assert!(!is_authorized_message(
+            &missing_from,
+            123456789,
+            Some(987654321)
+        ));
+
+        let string_id = json!({ "chat": { "id": "123456789" }, "from": { "id": 987654321_i64 } });
+        assert!(!is_authorized_message(
+            &string_id,
+            123456789,
+            Some(987654321)
+        ));
+    }
+
+    #[test]
+    fn strip_thinking_removes_think_block() {
+        assert_eq!(
+            strip_thinking("<think>raisonnement</think>Réponse finale"),
+            "Réponse finale"
+        );
+        assert_eq!(strip_thinking("Réponse directe"), "Réponse directe");
+    }
+
+    #[test]
+    fn split_utf8_preserves_multibyte_chars() {
+        let chunks = split_utf8("ééééé", 2);
+        assert_eq!(chunks, vec!["éé", "éé", "é"]);
     }
 }
