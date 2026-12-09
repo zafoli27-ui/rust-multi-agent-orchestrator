@@ -276,15 +276,78 @@ fn build_bot_panel_text(icon: &str, label: &str, exe_name: &str, note: Option<&s
     )
 }
 
+fn run_github_push(workspace_dir: &Path) -> String {
+    let script_path = workspace_dir.join("scripts").join("push_github.ps1");
+    if !script_path.exists() {
+        return format!("❌ Script introuvable : {}", script_path.display());
+    }
+
+    let output = StdCommand::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .current_dir(workspace_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match output {
+        Ok(res) => {
+            let stdout = String::from_utf8_lossy(&res.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+            let combined = if stderr.is_empty() {
+                stdout
+            } else if stdout.is_empty() {
+                stderr
+            } else {
+                format!("{}\n{}", stdout, stderr)
+            };
+            // Conserve les lignes finales utiles pour tenir confortablement dans Telegram
+            let tail: String = combined
+                .lines()
+                .rev()
+                .take(18)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let truncated: String = tail.chars().take(3200).collect();
+
+            if res.status.success() {
+                format!("☁️ Push GitHub réussi\n\n{}", truncated)
+            } else {
+                format!("❌ Push GitHub échoué / bloqué\n\n{}", truncated)
+            }
+        }
+        Err(e) => format!("❌ Erreur lancement push_github.ps1 : {}", e),
+    }
+}
+
 fn get_main_menu() -> Value {
     json!({
         "inline_keyboard": [
             [{"text": "📊 Performances", "callback_data": "menu_perf"}],
             [{"text": "🤖 Gérer chat_bot", "callback_data": "menu_chat"}],
             [{"text": "💼 Gérer job_agent", "callback_data": "menu_job"}],
+            [{"text": "☁️ Push GitHub", "callback_data": "action_push_github"}],
             [
                 {"text": "🔄 Actualiser", "callback_data": "menu_main"},
                 {"text": "🔴 Arrêter Watchdog", "callback_data": "confirm_shutdown"}
+            ]
+        ]
+    })
+}
+
+fn get_github_result_menu() -> Value {
+    json!({
+        "inline_keyboard": [
+            [
+                {"text": "☁️ Relancer Push", "callback_data": "action_push_github"},
+                {"text": "🏠 Menu principal", "callback_data": "menu_main"}
             ]
         ]
     })
@@ -518,6 +581,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "menu_main" => {
                             let body = build_main_menu_text();
                             edit_message(&client, &tg_url, &chat_id, message_id, &body, Some(get_main_menu())).await;
+                        }
+                        "action_push_github" => {
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                &chat_id,
+                                message_id,
+                                &format!(
+                                    "☁️ Contrôle OpSec, cargo check et push GitHub en cours...\n\n🕒 {}",
+                                    now_hms()
+                                ),
+                                Some(json!({
+                                    "inline_keyboard": [[
+                                        {"text": "🏠 Menu principal", "callback_data": "menu_main"}
+                                    ]]
+                                })),
+                            )
+                            .await;
+
+                            let ws_clone = workspace_dir.clone();
+                            let result_txt = tokio::task::spawn_blocking(move || run_github_push(&ws_clone))
+                                .await
+                                .unwrap_or_else(|e| format!("❌ Erreur tâche push : {}", e));
+                            let body = format!("{}\n\n🕒 Mis à jour : {}", result_txt, now_hms());
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                &chat_id,
+                                message_id,
+                                &body,
+                                Some(get_github_result_menu()),
+                            )
+                            .await;
                         }
                         "menu_perf" => {
                             let stats = get_performance_stats().await;

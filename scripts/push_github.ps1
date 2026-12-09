@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+$env:GIT_TERMINAL_PROMPT = "0"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 

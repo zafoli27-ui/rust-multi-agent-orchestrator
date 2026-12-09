@@ -7,6 +7,7 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 ## [Unreleased]
 
 ### Ajouté
+- **Publication GitHub & garde-fou OpSec** : création de `README.md` (architecture, stack, principes OpSec, démarrage rapide portable), renforcement de `.gitignore` (`.env.*`, `**/contexte/profil.md`, `cv_master.json`, `cv_base*.pdf`, `**/*.db*`, `**/output/*.pdf`), nettoyage des références personnelles dans les fallbacks de `job_agent/src/pdf_gen.rs`, script `scripts/push_github.ps1` (contrôle OpSec bloquant + `cargo check --workspace` + commit/push), et bouton `☁️ Push GitHub` dans le menu principal de `watchdog_bot` (`CREATE_NO_WINDOW`, `editMessageText`).
 - Documentation de cadrage du workspace dans `GEMINI.md` (architecture Cargo, contraintes matérielles ROG, règles de sécurité strictes, conventions et portabilité Git).
 - Initialisation de `CHANGELOG.md`.
 - En-têtes de documentation de module Rust (`//! ...`) dans `chat_bot/src/main.rs`, `watchdog_bot/src/main.rs` et `job_agent/src/main.rs`.
