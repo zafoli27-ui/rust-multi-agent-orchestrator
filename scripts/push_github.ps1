@@ -1,4 +1,5 @@
 ﻿# Script de sauvegarde GitHub avec garde-fou OpSec bloquant et vérification Cargo
+# Compatible exécution utilisateur ET compte SYSTEM (WatchdogBotAutostart).
 # Usage : powershell -ExecutionPolicy Bypass -File C:\Agents\scripts\push_github.ps1 [-Message "..."]
 
 param(
@@ -7,10 +8,71 @@ param(
 
 $ErrorActionPreference = "Continue"
 $env:GIT_TERMINAL_PROMPT = "0"
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+
+# Force l'encodage UTF-8 pour un affichage propre dans Telegram (évite les '')
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {}
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoRootGit = $RepoRoot -replace '\\', '/'
 Set-Location $RepoRoot
 
-Write-Host "=== 1. Contrôle OpSec bloquant ===" -ForegroundColor Cyan
+# Résolution explicite de git.exe et cargo.exe (utile sous le compte SYSTEM)
+function Resolve-Bin([string]$Name, [string[]]$Fallbacks) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($p in $Fallbacks) {
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    return $Name
+}
+
+$GitBin = Resolve-Bin "git" @(
+    "C:\Program Files\Git\cmd\git.exe",
+    "C:\Program Files\Git\bin\git.exe",
+    "C:\Program Files (x86)\Git\cmd\git.exe"
+)
+$cargoFallbacks = New-Object System.Collections.Generic.List[string]
+if ($env:CARGO_HOME) { $cargoFallbacks.Add((Join-Path $env:CARGO_HOME "bin\cargo.exe")) }
+if ($env:USERPROFILE) { $cargoFallbacks.Add((Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe")) }
+if (Test-Path -LiteralPath "C:\Users") {
+    Get-ChildItem -Path "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $cand = Join-Path $_.FullName ".cargo\bin\cargo.exe"
+        if (Test-Path -LiteralPath $cand) { $cargoFallbacks.Add($cand) }
+    }
+}
+$CargoBin = Resolve-Bin "cargo" $cargoFallbacks.ToArray()
+# Ajoute le dossier cargo/rustc au PATH si manquant sous SYSTEM
+$cargoDir = Split-Path -Parent $CargoBin
+if ($cargoDir -and (Test-Path -LiteralPath $cargoDir) -and ($env:PATH -notlike "*$cargoDir*")) {
+    $env:PATH = "$cargoDir;$env:PATH"
+}
+
+# Exécute Git avec safe.directory pour éviter 'dubious ownership' sous SYSTEM
+function Invoke-Git {
+    param([string[]]$GitArgs)
+    & $GitBin -c "safe.directory=$RepoRootGit" @GitArgs 2>&1
+}
+
+# Charge uniquement GITHUB_TOKEN depuis .env si présent (jamais affiché ni loggé)
+function Get-DotEnvValue([string]$Key) {
+    $envPath = Join-Path $RepoRoot ".env"
+    if (-not (Test-Path -LiteralPath $envPath)) { return $null }
+    foreach ($rawLine in [System.IO.File]::ReadAllLines($envPath)) {
+        $line = $rawLine.Trim()
+        if ($line.StartsWith("#") -or -not $line.Contains("=")) { continue }
+        $idx = $line.IndexOf("=")
+        $k = $line.Substring(0, $idx).Trim()
+        if ($k -eq $Key) {
+            return $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
+        }
+    }
+    return $null
+}
+
+Write-Output "=== 1. Contrôle OpSec bloquant ==="
 
 $forbiddenPatterns = @(
     '(^|/|\\)\.env$',
@@ -40,14 +102,16 @@ function Test-ForbiddenPath([string]$PathToCheck) {
 
 $violations = New-Object System.Collections.Generic.List[string]
 
-$statusLines = git status --porcelain --untracked-files=all 2>&1
+$statusLines = Invoke-Git @("status", "--porcelain", "--untracked-files=all")
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "OpSec/Git : impossible d'exécuter git status."
+    Write-Output "❌ OpSec/Git : impossible d'exécuter git status."
+    $statusLines | ForEach-Object { Write-Output "  $_" }
     exit 1
 }
 foreach ($line in $statusLines) {
-    if ([string]::IsNullOrWhiteSpace($line) -or $line.Length -lt 4) { continue }
-    $filePath = $line.Substring(3).Trim()
+    $s = "$line"
+    if ([string]::IsNullOrWhiteSpace($s) -or $s.Length -lt 4) { continue }
+    $filePath = $s.Substring(3).Trim()
     if ($filePath -like "* -> *") {
         $filePath = ($filePath -split " -> ")[-1].Trim()
     }
@@ -56,92 +120,112 @@ foreach ($line in $statusLines) {
     }
 }
 
-$trackedFiles = git ls-files 2>&1
+$trackedFiles = Invoke-Git @("ls-files")
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "OpSec/Git : impossible d'exécuter git ls-files."
+    Write-Output "❌ OpSec/Git : impossible d'exécuter git ls-files."
+    $trackedFiles | ForEach-Object { Write-Output "  $_" }
     exit 1
 }
 foreach ($tf in $trackedFiles) {
-    if (Test-ForbiddenPath $tf) {
-        $violations.Add("git ls-files -> $tf")
+    $tfStr = "$tf"
+    if (Test-ForbiddenPath $tfStr) {
+        $violations.Add("git ls-files -> $tfStr")
     }
 }
 
-# Scan rapide anti-fuite de tokens Telegram dans les fichiers suivis
+# Scan rapide anti-fuite de tokens Telegram ou PAT GitHub dans les fichiers suivis
 foreach ($tf in $trackedFiles) {
-    if (Test-Path -LiteralPath $tf) {
-        $tokenMatch = Select-String -Path $tf -Pattern 'bot[0-9]{8,}:[A-Za-z0-9_-]{25,}|TELEGRAM_[A-Z_]+=[0-9]{7,}:' -ErrorAction SilentlyContinue
+    $tfStr = "$tf"
+    if (Test-Path -LiteralPath $tfStr) {
+        $tokenMatch = Select-String -Path $tfStr -Pattern 'bot[0-9]{8,}:[A-Za-z0-9_-]{25,}|TELEGRAM_[A-Z_]+=[0-9]{7,}:|github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}' -ErrorAction SilentlyContinue
         if ($tokenMatch) {
-            $violations.Add("secret potentiel détecté dans $tf")
+            $violations.Add("secret potentiel détecté dans $tfStr")
         }
     }
 }
 
 if ($violations.Count -gt 0) {
-    Write-Host "❌ BLOCAGE OPSEC : fichiers ou secrets sensibles détectés !" -ForegroundColor Red
+    Write-Output "❌ BLOCAGE OPSEC : fichiers ou secrets sensibles détectés !"
     foreach ($v in $violations) {
-        Write-Host "  - $v" -ForegroundColor Red
+        Write-Output "  - $v"
     }
-    Write-Host "Push annulé. Corrige .gitignore ou retire ces fichiers avant de réessayer." -ForegroundColor Red
+    Write-Output "Push annulé. Corrige .gitignore ou retire ces fichiers avant de réessayer."
     exit 1
 }
 
-Write-Host "✅ Contrôle OpSec validé : aucun fichier sensible ni secret détecté." -ForegroundColor Green
+Write-Output "✅ Contrôle OpSec validé : aucun fichier sensible ni secret détecté."
 
-Write-Host "`n=== 2. Vérification compilation Cargo (cargo check --workspace) ===" -ForegroundColor Cyan
-$cargoOut = & cargo check --workspace 2>&1
+Write-Output "`n=== 2. Vérification compilation Cargo (cargo check --workspace) ==="
+$cargoOut = & $CargoBin check --workspace 2>&1
 $cargoExit = $LASTEXITCODE
-$cargoOut | ForEach-Object { Write-Host $_ }
 if ($cargoExit -ne 0) {
-    Write-Host "❌ Échec de cargo check --workspace. Push annulé." -ForegroundColor Red
+    $cargoOut | ForEach-Object { Write-Output "$_" }
+    Write-Output "❌ Échec de cargo check --workspace. Push annulé."
     exit 1
 }
-Write-Host "✅ Compilation workspace validée." -ForegroundColor Green
+Write-Output "✅ Compilation workspace validée."
 
-Write-Host "`n=== 3. Commit & Push vers origin ===" -ForegroundColor Cyan
-& git add -A 2>&1 | ForEach-Object { Write-Host $_ }
+Write-Output "`n=== 3. Commit & Push vers origin ==="
+$addOut = Invoke-Git @("add", "-A")
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "❌ Échec de git add -A." -ForegroundColor Red
+    $addOut | ForEach-Object { Write-Output "$_" }
+    Write-Output "❌ Échec de git add -A."
     exit 1
 }
 
 # Double contrôle OpSec sur l'index stagé avant commit
-$stagedFiles = & git diff --cached --name-only 2>&1
+$stagedFiles = Invoke-Git @("diff", "--cached", "--name-only")
 foreach ($sf in $stagedFiles) {
-    if (Test-ForbiddenPath "$sf") {
-        & git reset HEAD -- "$sf" | Out-Null
-        Write-Host "❌ BLOCAGE OPSEC sur fichier stagé : $sf. Push annulé." -ForegroundColor Red
+    $sfStr = "$sf"
+    if (Test-ForbiddenPath $sfStr) {
+        Invoke-Git @("reset", "HEAD", "--", $sfStr) | Out-Null
+        Write-Output "❌ BLOCAGE OPSEC sur fichier stagé : $sfStr. Push annulé."
         exit 1
     }
 }
 
 $hasChanges = $false
-& git diff --cached --quiet
+Invoke-Git @("diff", "--cached", "--quiet") | Out-Null
 if ($LASTEXITCODE -ne 0) {
     $hasChanges = $true
-    $commitOut = & git commit -m $Message 2>&1
+    $commitOut = Invoke-Git @("commit", "-m", $Message)
     $commitExit = $LASTEXITCODE
-    $commitOut | ForEach-Object { Write-Host $_ }
     if ($commitExit -ne 0) {
-        Write-Host "❌ Échec de git commit." -ForegroundColor Red
+        $commitOut | ForEach-Object { Write-Output "$_" }
+        Write-Output "❌ Échec de git commit."
         exit 1
     }
 } else {
-    Write-Host "ℹ️ Aucun nouveau changement local à committer (synchronisation du push uniquement)." -ForegroundColor Yellow
+    Write-Output "ℹ️ Aucun nouveau changement local à committer."
 }
 
-$pushOut = & git push -u origin HEAD 2>&1
-$pushExit = $LASTEXITCODE
-$pushOut | ForEach-Object { Write-Host $_ }
+# Support d'un GITHUB_TOKEN optionnel dans .env pour l'authentification sous SYSTEM
+$ghToken = Get-DotEnvValue "GITHUB_TOKEN"
+if (-not [string]::IsNullOrWhiteSpace($ghToken)) {
+    $basicB64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("x-access-token:$ghToken"))
+    $pushOut = & $GitBin -c "safe.directory=$RepoRootGit" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basicB64" push -u origin HEAD 2>&1
+    $pushExit = $LASTEXITCODE
+} else {
+    $pushOut = Invoke-Git @("push", "-u", "origin", "HEAD")
+    $pushExit = $LASTEXITCODE
+}
+
 if ($pushExit -ne 0) {
-    Write-Host "❌ Échec de git push -u origin HEAD." -ForegroundColor Red
+    # Filtre toute trace potentielle de header/token avant affichage
+    $pushOut | ForEach-Object {
+        $line = "$_"
+        if ($line -notmatch 'AUTHORIZATION:|x-access-token:|ghp_|github_pat_') {
+            Write-Output $line
+        }
+    }
+    Write-Output "❌ Échec de git push (si lancé depuis Watchdog/SYSTEM, ajoute un fine-grained PAT dans GITHUB_TOKEN de .env)."
     exit 1
 }
 
-$shortHash = (git rev-parse --short HEAD).Trim()
+$shortHash = (Invoke-Git @("rev-parse", "--short", "HEAD") | Select-Object -First 1).ToString().Trim()
 if ($hasChanges) {
-    Write-Host "✅ Push GitHub réussi ! Commit $shortHash envoyé vers origin." -ForegroundColor Green
+    Write-Output "✅ Push GitHub réussi ! Commit $shortHash envoyé vers origin."
 } else {
-    Write-Host "✅ Dépôt synchronisé avec origin (HEAD: $shortHash)." -ForegroundColor Green
+    Write-Output "✅ Dépôt synchronisé avec origin (HEAD: $shortHash)."
 }
 exit 0
