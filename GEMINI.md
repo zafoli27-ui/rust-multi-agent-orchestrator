@@ -1,6 +1,6 @@
 # GEMINI.md — Cadre du Workspace `C:\Agents`
 
-Ce document définit l'architecture, les contraintes matérielles, les règles de sécurité et les conventions de développement du workspace 100 % Rust `C:\Agents`.
+Ce document définit l'architecture, les contraintes matérielles, les règles de sécurité et les conventions de développement du workspace 100 % Rust `C:\Agents`, dédié à l'apprentissage de l'orchestration multi-agents, à l'intégration d'outils (SQLite, Typst, Telegram) et à l'automatisation assistée des candidatures avec validation humaine obligatoire.
 
 ---
 

@@ -1,6 +1,6 @@
 # System Architecture & Trust Boundaries (`docs/ARCHITECTURE.md`)
 
-This document describes the implemented architecture, data flows, and security trust boundaries of the `rust-multi-agent-orchestrator` Cargo workspace.
+This document describes the implemented architecture, data flows, and security trust boundaries of the `rust-multi-agent-orchestrator` Cargo workspace — a project focused on multi-agent orchestration, tool integration (SQLite, Typst, Telegram), and human-approved assisted job-application automation.
 
 ---
 

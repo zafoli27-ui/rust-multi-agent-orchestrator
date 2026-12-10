@@ -1,6 +1,6 @@
 # Rust Multi-Agent Orchestrator
 
-A 100% Rust Cargo workspace for running lightweight, auditable Telegram-controlled agents 24/7 on a Windows host while delegating LLM inference to a remote GPU server (with local fallback), backed by SQLite state, deterministic factual validation, and Typst PDF generation.
+A 100% Rust Cargo workspace dedicated to learning multi-agent orchestration, tool integration (**SQLite**, **Typst**, **Telegram**), and human-approved assisted job-application automation — running lightweight Telegram-controlled agents 24/7 on a Windows host while delegating LLM inference to a remote GPU server (with local fallback) and enforcing deterministic factual validation.
 
 ---
 
@@ -75,11 +75,11 @@ All four crates live in a single Cargo workspace (`Cargo.toml`, `resolver = "2"`
 
 ## Roadmap (Not Yet Implemented)
 
-The following items are planned future work and are **not** present in the current codebase:
+The following evolutions are planned for this orchestrator and are **not** yet implemented in the current codebase:
 
-- **P4 — Defensive SOC Agent Prototype:** Read-only alert triage, log correlation, and structured incident briefing via Telegram.
-- **P5 — Specialized Defensive Security Agents:** Phishing analysis, Threat Intelligence enrichment, and Identity Security (IAM/Active Directory) review helpers.
-- **`job_agent` Phase 3 & Phase 4:** Dedicated mailbox confirmation tracking (IMAP/SMTP in Rust) and human-approved outreach drafts.
+- **Remote Inference Server Integration (AMD Radeon RX 7900 XT, 20 GB VRAM):** End-to-end validation and tuning of larger quantized models served over the private network via `OLLAMA_URL` for `job_agent` and `chat_bot`.
+- **Additional Job Sources:** Expanding `job_agent` collectors with additional public Quebec/Canada job boards (without bypassing CAPTCHAs or anti-bot gates).
+- **Email Receipt Tracking (IMAP/SMTP in Rust):** Monitoring a dedicated mailbox for application confirmation receipts and preparing optional outreach drafts, always gated by explicit human approval on Telegram.
 
 ---
 
