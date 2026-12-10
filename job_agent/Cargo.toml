@@ -7,6 +7,7 @@ edition = "2024"
 chrono = "0.4"
 dotenvy = "0.15.7"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+ollama_client = { path = "../ollama_client" }
 regex = "1.11"
 reqwest = { version = "0.13.5", features = ["json", "multipart", "query"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

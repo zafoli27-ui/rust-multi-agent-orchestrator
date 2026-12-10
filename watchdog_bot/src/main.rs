@@ -13,7 +13,10 @@
 //! - `TELEGRAM_WATCH_TOKEN` (repli sur `TELEGRAM_BOT_TOKEN`) : jeton du bot Telegram Watchdog.
 //! - `TELEGRAM_CHAT_ID` : identifiant numérique (`i64`) du chat autorisé.
 //! - `TELEGRAM_USER_ID` *(optionnel, recommandé)* : identifiant numérique (`i64`) de l'utilisateur autorisé (`from.id`).
-//! - `OLLAMA_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : endpoint Ollama local ou distant (ex. tour RX 7900 XT).
+//! - `OLLAMA_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : nœud primaire Ollama (ex. tour RX 7900 XT).
+//! - `OLLAMA_MODEL` *(optionnel, défaut `qwen4-agent:stable`)* : modèle primaire.
+//! - `OLLAMA_FALLBACK_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : nœud de repli local (ROG).
+//! - `OLLAMA_FALLBACK_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle de repli.
 //!
 //! ## Règles de sécurité
 //! - Validation numérique stricte (`i64`) sur `chat.id` et `from.id` (messages et `callback_query`).
@@ -22,6 +25,7 @@
 //! - Confirmations en deux temps avant arrêt/redémarrage d'un agent, push GitHub ou extinction du Watchdog.
 
 use chrono::Local;
+use ollama_client::{NodeHealth, OllamaConfig};
 use serde_json::{Value, json};
 use std::env;
 use std::fs::OpenOptions;
@@ -103,21 +107,13 @@ fn parse_nvidia_smi_csv(raw: &str) -> Option<GpuMetrics> {
     })
 }
 
-/// Normalise `OLLAMA_URL` (ex. `http://192.168.1.50:11434/api/chat`) en URL de sonde racine (`http://192.168.1.50:11434/`).
-fn normalize_ollama_probe_url(raw: Option<&str>) -> String {
-    let candidate = raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("http://127.0.0.1:11434");
-
-    if let Some(scheme_idx) = candidate.find("://") {
-        let after_scheme = &candidate[scheme_idx + 3..];
-        let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-        if !host_port.is_empty() {
-            return format!("{}/", &candidate[..scheme_idx + 3 + host_port.len()]);
-        }
+/// Formate l'état d'un nœud Ollama (`/api/tags`) sans exposer d'adresse IP privée.
+fn format_ollama_node_status(health: &NodeHealth, model: &str) -> String {
+    match health {
+        NodeHealth::Online => format!("🟢 En ligne ({})", model),
+        NodeHealth::HttpStatus(code) => format!("🟡 Réponse HTTP {} ({})", code, model),
+        NodeHealth::Offline => format!("🔴 Hors ligne ({})", model),
     }
-    "http://127.0.0.1:11434/".to_string()
 }
 
 /// Résout le répertoire racine du workspace à partir de l'exécutable (portable même sous compte de service).
@@ -357,26 +353,14 @@ async fn get_performance_stats() -> String {
         .await
         .unwrap_or_else(|_| "GPU : indisponible".to_string());
 
-    let ollama_env = env::var("OLLAMA_URL").ok();
-    let ollama_probe_url = normalize_ollama_probe_url(ollama_env.as_deref());
-    let ollama_label = ollama_probe_url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_end_matches('/');
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let ollama_status = match client.get(&ollama_probe_url).send().await {
-        Ok(res) if res.status().is_success() => format!("🟢 En ligne ({})", ollama_label),
-        Ok(res) => format!(
-            "🟡 Réponse HTTP {} ({})",
-            res.status().as_u16(),
-            ollama_label
-        ),
-        Err(_) => format!("🔴 Hors ligne / Injoignable ({})", ollama_label),
-    };
+    let ollama_cfg = OllamaConfig::from_env();
+    let probe_timeout = Duration::from_secs(ollama_cfg.probe_timeout_secs);
+    let (primary_health, fallback_health) = tokio::join!(
+        ollama_client::probe_tags(&ollama_cfg.primary_url, probe_timeout),
+        ollama_client::probe_tags(&ollama_cfg.fallback_url, probe_timeout),
+    );
+    let primary_status = format_ollama_node_status(&primary_health, &ollama_cfg.primary_model);
+    let fallback_status = format_ollama_node_status(&fallback_health, &ollama_cfg.fallback_model);
 
     format!(
         "📊 Statistiques du Système (Watchdog)\n\n\
@@ -384,7 +368,8 @@ async fn get_performance_stats() -> String {
          🧠 RAM : {:.2} Go / {:.2} Go ({:.1}%)\n\
          💾 {}\n\
          🎮 {}\n\
-         🤖 Ollama : {}\n\n\
+         🤖 Ollama primaire (Tour RX 7900 XT) : {}\n\
+         💻 Ollama repli local (ROG) : {}\n\n\
          🕒 Mis à jour : {}",
         cpu_usage,
         used_ram,
@@ -392,7 +377,8 @@ async fn get_performance_stats() -> String {
         ram_percent,
         disk_info,
         gpu_info,
-        ollama_status,
+        primary_status,
+        fallback_status,
         now_hms()
     )
 }
@@ -1223,15 +1209,18 @@ mod tests {
     }
 
     #[test]
-    fn ollama_probe_url_normalization_supports_local_and_remote() {
-        assert_eq!(normalize_ollama_probe_url(None), "http://127.0.0.1:11434/");
+    fn ollama_dual_node_status_formatting_distinguishes_primary_and_fallback() {
         assert_eq!(
-            normalize_ollama_probe_url(Some("http://localhost:11434/api/chat")),
-            "http://localhost:11434/"
+            format_ollama_node_status(&NodeHealth::Online, "qwen4-agent:stable"),
+            "🟢 En ligne (qwen4-agent:stable)"
         );
         assert_eq!(
-            normalize_ollama_probe_url(Some("http://192.168.1.42:11434/api/chat")),
-            "http://192.168.1.42:11434/"
+            format_ollama_node_status(&NodeHealth::Offline, "huihui_ai/qwen3-abliterated:8b"),
+            "🔴 Hors ligne (huihui_ai/qwen3-abliterated:8b)"
+        );
+        assert_eq!(
+            format_ollama_node_status(&NodeHealth::HttpStatus(503), "qwen4-agent:stable"),
+            "🟡 Réponse HTTP 503 (qwen4-agent:stable)"
         );
     }
 }

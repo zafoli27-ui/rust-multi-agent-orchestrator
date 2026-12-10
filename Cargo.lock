@@ -125,6 +125,7 @@ name = "chat_bot"
 version = "0.1.0"
 dependencies = [
  "dotenvy",
+ "ollama_client",
  "reqwest",
  "serde_json",
  "skill_loader",
@@ -763,6 +764,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "flate2",
+ "ollama_client",
  "regex",
  "reqwest",
  "rusqlite",
@@ -902,6 +904,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "ollama_client"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1877,6 +1888,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dotenvy",
+ "ollama_client",
  "reqwest",
  "serde",
  "serde_json",

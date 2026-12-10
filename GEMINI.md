@@ -10,6 +10,7 @@ Le projet est organisé en un workspace Cargo unique (`C:\Agents\Cargo.toml`, `r
 
 | Membre | Binaire | Rôle principal |
 | :--- | :--- | :--- |
+| `ollama_client` | *(bibliothèque)* | Client natif Ollama (`/api/chat`, sonde `/api/tags` 3 s, paramètre `think`, verrou inter-processus pour `OLLAMA_NUM_PARALLEL=1`, bascule automatique primaire RX 7900 XT -> repli local ROG). |
 | `skill_loader` | *(bibliothèque)* | Chargeur Rust pure-`std` pour `skills/registry.toml` : séparation stricte `dev` vs `runtime`, filtrage par agent/tâche, budget `max_chars` et isolation des prompts. |
 | `chat_bot` | `chat_bot.exe` | Assistant IA personnel sur Telegram connecté à Ollama en local (`http://localhost:11434/api/chat`), avec filtrage des balises `<think>...</think>` de Qwen 3 et découpage UTF-8 sécurisé des réponses longues. |
 | `watchdog_bot` | `watchdog_bot.exe` | Superviseur Telegram interactif (Inline Keyboards, navigation via `editMessageText`, confirmation avant arrêt via `/shutdown_watchdog`). Assure le monitoring système (CPU via `sysinfo`, RAM, disque, GPU via `nvidia-smi`, statut HTTP d'Ollama) et le pilotage des processus `chat_bot.exe` et `job_agent.exe` (Démarrer, Arrêter, Redémarrer, Statut). |

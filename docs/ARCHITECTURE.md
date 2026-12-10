@@ -15,10 +15,10 @@ The system is intentionally split into two physical/network roles:
    - Reads local host telemetry (`sysinfo` for CPU/RAM/disk, `nvidia-smi` for RTX 2070 GPU metrics with Windows counter fallback or `indisponible`).
    - Optionally serves a local 8B Ollama model (`huihui_ai/qwen3-abliterated:8b`) as inference fallback.
 
-2. **Remote Inference Node (Private Network — Desktop Tower, AMD Radeon RX 7900 XT 20 GB VRAM):**
-   - Exposed exclusively on the private LAN/VPN via `OLLAMA_URL`.
-   - Handles heavier LLM inference requests from `chat_bot` and `job_agent` without executing any control-plane or Telegram polling code.
-   - Monitored passively by `watchdog_bot` through a lightweight HTTP probe derived from `OLLAMA_URL`.
+2. **Remote Inference Node (Private Network — Desktop Tower, AMD Radeon RX 7900 XT 20 GB VRAM, ROCm 7.1):**
+   - Exposed exclusively on the private LAN/VPN via `OLLAMA_URL` (example: `http://192.168.1.50:11434`), configured with `OLLAMA_NUM_PARALLEL=1` and `num_ctx = 16384` (`qwen4-agent:stable`).
+   - Accessed through the shared `ollama_client` crate, which probes `/api/tags` (3 s timeout), serializes requests between `job_agent` and `chat_bot` with an inter-process lock file, and automatically falls back to `OLLAMA_FALLBACK_URL` (`http://127.0.0.1:11434`, `huihui_ai/qwen3-abliterated:8b`, `num_ctx` capped at `8192`) if the tower is offline or busy.
+   - Monitored separately from the local ROG fallback node by `watchdog_bot` via dual `/api/tags` probes.
 
 ---
 
@@ -80,6 +80,10 @@ flowchart TB
 - **Delimiter isolation:** External offer fields (`title`, `company`, `location`, `salary`, `description`, `matched_skills`) are passed through `sanitize_untrusted_offer_text()` to neutralize any embedded `<OFFRE_EXTERNE_NON_FIABLE>` or `</OFFRE_EXTERNE_NON_FIABLE>` tags before wrapping them inside that delimiter block.
 - **Non-negotiable priority hierarchy:**
   `1. Security & Authorization > 2. User Instructions > 3. Factual Accuracy > 4. Style`
+- **Hybrid routing & serialization (`ollama_client`):**
+  - Uses native Ollama `POST /api/chat` (`stream: false`, `options.num_ctx = 16384`, `OLLAMA_TIMEOUT_SECS = 300`, `think: false` + `temperature: 0` for `offer_extraction`/scoring, `think: "medium"`/`"high"` for document drafting and complex `chat_bot` queries).
+  - Runs a 3 s `/api/tags` probe before every request and uses an atomic inter-process lock file (`create_new`, stale-lock recovery) so `job_agent` and `chat_bot` never send concurrent requests to the primary tower (`OLLAMA_NUM_PARALLEL=1`).
+  - Automatically falls back to the local ROG node (`OLLAMA_FALLBACK_URL`, default `http://127.0.0.1:11434`) without logging private LAN IP addresses.
 - **Runtime skill isolation (`skill_loader`):**
   - `skills/registry.toml` separates `scope = "dev"` (never injected into bots) from `scope = "runtime"`.
   - `watchdog_bot` loads no LLM skills.

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 chrono = "0.4"
+ollama_client = { path = "../ollama_client" }
 tokio = { version = "1.54.1", features = ["full"] }
 reqwest = { version = "0.13.5", features = ["json", "query", "blocking"] }
 serde = { version = "1.0", features = ["derive"] }

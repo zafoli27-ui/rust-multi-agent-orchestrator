@@ -3,6 +3,7 @@
 
 use crate::collector::RawJob;
 use crate::context::CandidateContext;
+use ollama_client::{ChatRequestOptions, OllamaConfig, ThinkLevel};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,9 +49,14 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     }
 }
 
-/// Appelle le LLM configuré (`JOB_LLM_PROVIDER` = `ollama` ou `gemini`) et retourne
-/// un objet JSON brut nettoyé (sans balises `<think>`).
-pub async fn call_llm_json(system_prompt: &str, user_prompt: &str) -> Result<String, String> {
+/// Appelle le LLM configuré (`JOB_LLM_PROVIDER` = `ollama` ou `gemini`) avec température
+/// et niveau `think` explicites, puis retourne un objet JSON brut nettoyé (sans `<think>`).
+pub async fn call_llm_json_with_options(
+    system_prompt: &str,
+    user_prompt: &str,
+    temperature: f64,
+    think: ThinkLevel,
+) -> Result<String, String> {
     let provider = env::var("JOB_LLM_PROVIDER")
         .unwrap_or_else(|_| "ollama".to_string())
         .to_lowercase();
@@ -58,12 +64,17 @@ pub async fn call_llm_json(system_prompt: &str, user_prompt: &str) -> Result<Str
     let raw = if provider == "gemini" {
         call_gemini_raw(system_prompt, user_prompt).await?
     } else {
-        call_ollama_raw(system_prompt, user_prompt).await?
+        call_ollama_raw(system_prompt, user_prompt, temperature, think).await?
     };
 
     extract_json_object(&raw)
         .map(|s| s.to_string())
         .ok_or_else(|| "JSON introuvable dans la réponse du LLM".to_string())
+}
+
+/// Raccourci structuré déterministe (`temperature = 0.0`, `think = false`) pour le scoring/extraction.
+pub async fn call_llm_json(system_prompt: &str, user_prompt: &str) -> Result<String, String> {
+    call_llm_json_with_options(system_prompt, user_prompt, 0.0, ThinkLevel::Off).await
 }
 
 /// Évalue une offre sur 100 avec garde-fous déterministes pré-LLM (géographie & hors-sujet),
@@ -166,50 +177,26 @@ fn build_scoring_prompt(ctx: &CandidateContext, job: &RawJob) -> (String, String
     (system_prompt.to_string(), user_prompt)
 }
 
-async fn call_ollama_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, String> {
-    let ollama_url =
-        env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
-    let model =
-        env::var("OLLAMA_MODEL").unwrap_or_else(|_| "huihui_ai/qwen3-abliterated:8b".to_string());
-    let num_ctx: u32 = env::var("OLLAMA_NUM_CTX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8192);
+async fn call_ollama_raw(
+    sys_prompt: &str,
+    user_prompt: &str,
+    temperature: f64,
+    think: ThinkLevel,
+) -> Result<String, String> {
+    let cfg = OllamaConfig::from_env();
+    let messages = vec![
+        json!({ "role": "system", "content": sys_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    let mut opts = if matches!(think, ThinkLevel::Off) && temperature <= 0.01 {
+        ChatRequestOptions::structured_extraction(cfg.num_ctx)
+    } else {
+        ChatRequestOptions::structured_reasoning(cfg.num_ctx, think)
+    };
+    opts.temperature = temperature;
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| sanitize_http_error(&e))?;
-
-    let resp = client
-        .post(&ollama_url)
-        .json(&json!({
-            "model": model,
-            "stream": false,
-            "format": "json",
-            "messages": [
-                { "role": "system", "content": sys_prompt },
-                { "role": "user", "content": user_prompt }
-            ],
-            "options": {
-                "num_ctx": num_ctx,
-                "temperature": 0.2,
-                "top_p": 0.9
-            }
-        }))
-        .send()
-        .await
-        .map_err(|e| sanitize_http_error(&e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-
-    let data: Value = resp.json().await.map_err(|e| sanitize_http_error(&e))?;
-    data["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Réponse Ollama vide".to_string())
+    let res = ollama_client::chat_with_fallback(&cfg, &messages, &opts).await?;
+    Ok(res.content)
 }
 
 async fn call_gemini_raw(sys_prompt: &str, user_prompt: &str) -> Result<String, String> {

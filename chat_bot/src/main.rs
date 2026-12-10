@@ -23,6 +23,7 @@
 //! - Interdiction stricte de logger ou d'exposer le contenu de `.env` (tokens, URLs avec token).
 //! - Exécution détachée sans fenêtre console (`CREATE_NO_WINDOW`) lorsqu'il est piloté par `watchdog_bot`.
 
+use ollama_client::{ChatRequestOptions, OllamaConfig, ThinkLevel};
 use serde_json::{Value, json};
 use std::env;
 use std::path::Path;
@@ -74,6 +75,30 @@ fn strip_thinking(raw: &str) -> String {
         "Réponse vide après filtrage. Reformule ta demande ou utilise /clear.".to_string()
     } else {
         cleaned.to_string()
+    }
+}
+
+/// Choisit le niveau natif `think` (`"medium"` ou `"high"`) selon la complexité de la requête.
+fn select_chat_think_level(text: &str) -> ThinkLevel {
+    let lower = text.to_lowercase();
+    let is_complex = text.chars().count() >= 180
+        || [
+            "architecture",
+            "analyse",
+            "compare",
+            "debug",
+            "optimis",
+            "explique en détail",
+            "pourquoi",
+            "sécurité",
+            "rust",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    if is_complex {
+        ThinkLevel::High
+    } else {
+        ThinkLevel::Medium
     }
 }
 
@@ -131,14 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("TELEGRAM_USER_ID doit être un entier i64 valide")
         });
 
-    let model =
-        env::var("OLLAMA_MODEL").unwrap_or_else(|_| "huihui_ai/qwen3-abliterated:8b".to_string());
-    let ollama_url =
-        env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434/api/chat".to_string());
-    let num_ctx: u32 = env::var("OLLAMA_NUM_CTX")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8192);
+    let ollama_cfg = OllamaConfig::from_env();
     let temperature: f64 = env::var("OLLAMA_TEMPERATURE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -146,9 +164,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let tg_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
-        .build()?;
-    let ollama_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
         .build()?;
     let tg_url = format!("https://api.telegram.org/bot{}", token);
 
@@ -176,11 +191,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "role": "system",
         "content": system_prompt
     })];
+    let mut last_route = "aucune requête traitée".to_string();
 
     println!(
-        "chat_bot actif sur Telegram (modèle : {}, num_ctx : {}, temp : {}, filtre user_id : {}, skills : {} [{} chars])",
-        model,
-        num_ctx,
+        "chat_bot actif sur Telegram (primaire : {} [num_ctx={}], repli : {} [num_ctx={}], timeout : {}s, temp : {}, filtre user_id : {}, skills : {} [{} chars])",
+        ollama_cfg.primary_model,
+        ollama_cfg.num_ctx,
+        ollama_cfg.fallback_model,
+        ollama_cfg.fallback_num_ctx,
+        ollama_cfg.timeout_secs,
         temperature,
         allowed_user_id.is_some(),
         active_skills_label,
@@ -255,8 +274,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match text {
                     "/start" | "/help" => {
                         let help_msg = format!(
-                            "\u{1F916} *Assistant IA (`{}`)*\n\nEnvoie n'importe quel message pour discuter.\n\n*Commandes :*\n\u{2022} `/info` \u{2014} Afficher le modèle et le contexte actif\n\u{2022} `/clear` \u{2014} Effacer la mémoire de la conversation\n\u{2022} `/help` \u{2014} Afficher cette aide",
-                            model
+                            "\u{1F916} *Assistant IA (`{}` / repli `{}`)*\n\nEnvoie n'importe quel message pour discuter.\n\n*Commandes :*\n\u{2022} `/info` \u{2014} Afficher les nœuds, modèles et contexte actif\n\u{2022} `/clear` \u{2014} Effacer la mémoire de la conversation\n\u{2022} `/help` \u{2014} Afficher cette aide",
+                            ollama_cfg.primary_model, ollama_cfg.fallback_model
                         );
                         if let Err(e) = tg_client
                             .post(format!("{}/sendMessage", tg_url))
@@ -274,9 +293,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "/info" => {
                         let info_msg = format!(
-                            "\u{2139}\u{FE0F} *Configuration active*\n\u{2022} Modèle : `{}`\n\u{2022} Contexte (`num_ctx`) : `{}`\n\u{2022} Température : `{}`\n\u{2022} Skills runtime : `{}` (`{}` car.)\n\u{2022} Messages en mémoire : `{}/{}`",
-                            model,
-                            num_ctx,
+                            "\u{2139}\u{FE0F} *Configuration active*\n\u{2022} Primaire : `{}` (`num_ctx={}`, timeout `{}`s)\n\u{2022} Repli local : `{}` (`num_ctx={}`)\n\u{2022} Dernière route : `{}`\n\u{2022} Température : `{}`\n\u{2022} Skills runtime : `{}` (`{}` car.)\n\u{2022} Messages en mémoire : `{}/{}`",
+                            ollama_cfg.primary_model,
+                            ollama_cfg.num_ctx,
+                            ollama_cfg.timeout_secs,
+                            ollama_cfg.fallback_model,
+                            ollama_cfg.fallback_num_ctx,
+                            last_route,
                             temperature,
                             active_skills_label,
                             runtime_skills.total_chars,
@@ -327,48 +350,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 history.push(json!({ "role": "user", "content": text }));
                 trim_history(&mut history);
 
-                let ollama_res = ollama_client
-                    .post(&ollama_url)
-                    .json(&json!({
-                        "model": model,
-                        "messages": history,
-                        "stream": false,
-                        "options": {
-                            "num_ctx": num_ctx,
-                            "temperature": temperature,
-                            "top_p": 0.95,
-                            "top_k": 20,
-                            "repeat_penalty": 1.05
-                        }
-                    }))
-                    .send()
-                    .await;
+                let think_level = select_chat_think_level(text);
+                let req_opts = ChatRequestOptions::conversational(
+                    ollama_cfg.num_ctx,
+                    temperature,
+                    think_level,
+                );
 
-                let (reply, ok) = match ollama_res {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                        Ok(data) => {
-                            let raw = data["message"]["content"]
-                                .as_str()
-                                .unwrap_or("Erreur : réponse vide d'Ollama.");
-                            (strip_thinking(raw), true)
+                let (reply, ok) =
+                    match ollama_client::chat_with_fallback(&ollama_cfg, &history, &req_opts).await
+                    {
+                        Ok(res) => {
+                            last_route = format!("{} ({})", res.node_role.label(), res.model);
+                            (strip_thinking(&res.content), true)
                         }
-                        Err(e) => (
-                            format!(
-                                "Erreur lecture JSON Ollama ({}).",
-                                sanitize_reqwest_error(&e)
-                            ),
-                            false,
-                        ),
-                    },
-                    Ok(resp) => (
-                        format!("Erreur HTTP Ollama (HTTP {}).", resp.status().as_u16()),
-                        false,
-                    ),
-                    Err(e) => (
-                        format!("Ollama injoignable ({}).", sanitize_reqwest_error(&e)),
-                        false,
-                    ),
-                };
+                        Err(e) => (format!("Ollama indisponible ({}).", e), false),
+                    };
 
                 if ok {
                     history.push(json!({ "role": "assistant", "content": reply }));
@@ -436,6 +433,15 @@ mod tests {
             123456789,
             Some(987654321)
         ));
+    }
+
+    #[test]
+    fn chat_think_level_escalates_for_complex_queries() {
+        assert_eq!(select_chat_think_level("Salut !"), ThinkLevel::Medium);
+        assert_eq!(
+            select_chat_think_level("Analyse cette architecture Rust en détail"),
+            ThinkLevel::High
+        );
     }
 
     #[test]

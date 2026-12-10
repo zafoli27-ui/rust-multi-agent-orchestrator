@@ -835,7 +835,14 @@ pub async fn analyser_offre(offre: &JobRecord, profil: &str) -> Result<OfferAnal
         sanitize_untrusted_offer_text(&offre.matched_skills)
     );
 
-    match llm::call_llm_json(&sys_prompt, &user_prompt).await {
+    match llm::call_llm_json_with_options(
+        &sys_prompt,
+        &user_prompt,
+        0.0,
+        ollama_client::ThinkLevel::Off,
+    )
+    .await
+    {
         Ok(json_str) => {
             if let Ok(mut parsed) = serde_json::from_str::<OfferAnalysis>(&json_str) {
                 parsed.langue = if parsed.langue.to_lowercase().starts_with("en") {
@@ -966,7 +973,14 @@ pub async fn generer_cv_pdf(
         }
     );
 
-    let patch_opt = match llm::call_llm_json(&sys_prompt, &user_prompt).await {
+    let patch_opt = match llm::call_llm_json_with_options(
+        &sys_prompt,
+        &user_prompt,
+        0.2,
+        ollama_client::ThinkLevel::Medium,
+    )
+    .await
+    {
         Ok(json_str) => match serde_json::from_str::<CvTailoringPatch>(&json_str) {
             Ok(p) => Some(p),
             Err(e) => {
@@ -1159,7 +1173,14 @@ pub async fn generer_lettre_pdf(
         }
     );
 
-    let payload: LettreLlmPayload = match llm::call_llm_json(&sys_prompt, &user_prompt).await {
+    let payload: LettreLlmPayload = match llm::call_llm_json_with_options(
+        &sys_prompt,
+        &user_prompt,
+        0.2,
+        ollama_client::ThinkLevel::Medium,
+    )
+    .await
+    {
         Ok(json_str) => parse_lettre_payload(&json_str).unwrap_or_else(|| LettreLlmPayload {
             destinataire: String::new(),
             lieu_entreprise: String::new(),

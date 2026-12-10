@@ -6,6 +6,11 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Client Hybride Ollama (RX 7900 XT Primaire + Repli Local ROG)
+- **Nouvelle crate workspace `ollama_client`** : client natif `POST /api/chat` (`stream: false`, `OLLAMA_NUM_CTX=16384`, `OLLAMA_TIMEOUT_SECS=300`, niveau `think` par tâche : `false` + `temperature=0` pour `offer_extraction`/scoring, `"medium"`/`"high"` pour `cv_generation`, `cover_letter` et `chat_bot`).
+- **Sonde `/api/tags` (3 s), verrou inter-processus & bascule automatique** : sonde rapide avant chaque requête, verrou atomique par fichier (`create_new` avec récupération de verrou orphelin) entre `job_agent` et `chat_bot` pour respecter `OLLAMA_NUM_PARALLEL=1` sur la tour RX 7900 XT, et bascule automatique vers `OLLAMA_FALLBACK_URL` (`http://127.0.0.1:11434`, `huihui_ai/qwen3-abliterated:8b`, `num_ctx` plafonné à `8192`) avec journalisation sans exposition d'IP.
+- **Supervision double nœud (`watchdog_bot`) & configuration (`.env.example`)** : affichage distinct de la disponibilité du nœud primaire (Tour RX 7900 XT) et du repli local (ROG) dans `watchdog_bot` ; documentation des nouvelles variables dans `.env.example` (adresses génériques uniquement), `README.md`, `docs/ARCHITECTURE.md` et `GEMINI.md` ; 6 nouveaux tests unitaires (26/26 passés sur le workspace).
+
 ### Correctifs Sécurité Dépendances & CI
 - **Résolution des avis RustSec dans `Cargo.lock` & `job_agent/Cargo.toml`** :
   - `rusqlite` `0.32.1 -> 0.43.0` (`libsqlite3-sys` `0.30.1 -> 0.40.0`) : corrige `RUSTSEC-2026-0459` (`CVE-2026-119375`, gravité moyenne 6.8).
