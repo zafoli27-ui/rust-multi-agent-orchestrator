@@ -22,6 +22,7 @@
 
 mod collector;
 mod context;
+mod cv_validator;
 mod db;
 mod llm;
 mod pdf_gen;
@@ -137,7 +138,7 @@ fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
     let text = format!(
         "💼 job_agent — Menu principal\n\n\
          📊 Mémoire SQLite : {} offre(s) (✅ {} validée(s) >= {}/100 | ❌ {} écartée(s))\n\
-         📁 En préparation : {} | 💾 Sauvegardées : {}\n\n\
+         🔒 Brouillons prêts : {} | 💾 Sauvegardées : {}\n\n\
          Commandes : /start, /offres, /scan, /generate <id>, /keywords, /stats\n\
          🕒 Mis à jour : {}",
         stats.total,
@@ -347,7 +348,7 @@ fn build_stats_view(db: &JobDb) -> (String, Value) {
              • Total offres : {}\n\
              • Nouvelles : {}\n\
              • Sauvegardées : {}\n\
-             • En préparation : {}\n\
+             • Brouillons (verrouillés) : {}\n\
              • Ignorées : {}\n\
              • Score moyen : {:.1}/100\n\n\
              🕒 Mis à jour : {}",
@@ -584,7 +585,19 @@ async fn run_pdf_pipeline_and_notify(
 
     match (cv_res, lettre_res) {
         (Ok(cv_sel), Ok(lettre_path)) => {
-            let _ = db.update_status(&job.id, "en_preparation");
+            let _ = db.mark_draft(&job.id);
+            let gate = db::check_external_submission_gate(db::STATUS_DRAFT, false);
+            debug_assert_eq!(
+                gate,
+                db::ExternalSubmissionGate::BlockedMissingTelegramConfirmation
+            );
+            let gate_note = match gate {
+                db::ExternalSubmissionGate::BlockedMissingTelegramConfirmation => {
+                    "aucun envoi externe sans confirmation explicite sur Telegram"
+                }
+                db::ExternalSubmissionGate::BlockedNotDraft => "statut non brouillon",
+                db::ExternalSubmissionGate::Allowed => "confirmé",
+            };
             let cv_status_note = if cv_sel.reused {
                 format!(
                     "♻️ CV existant réutilisé ({}) — correspondance {} %",
@@ -628,7 +641,9 @@ async fn run_pdf_pipeline_and_notify(
                 tg_url,
                 chat_id,
                 &format!(
-                    "✅ Dossier prêt (statut : en_preparation) !\n{}\nMots-clés ATS : {}\nLien officiel : {}",
+                    "🔒 Dossier prêt et verrouillé au statut `{}` ({}).\n{}\nMots-clés ATS : {}\nLien officiel : {}",
+                    db::STATUS_DRAFT,
+                    gate_note,
                     cv_status_note,
                     analyse.mots_cles_ats.join(", "),
                     job.url
@@ -763,9 +778,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .position(|a| a == "--generate")
         .and_then(|idx| args.get(idx + 1).cloned());
+    let backup_db_arg = args
+        .iter()
+        .position(|a| a == "--backup-db")
+        .and_then(|idx| args.get(idx + 1).cloned());
+    let restore_db_arg = args
+        .iter()
+        .position(|a| a == "--restore-db")
+        .and_then(|idx| args.get(idx + 1).cloned());
 
     let ctx = context::load_context().map_err(|e| format!("Erreur contexte : {}", e))?;
+    if let Some(src_backup) = restore_db_arg {
+        let restored = JobDb::restore_from_backup(Path::new(&src_backup), &ctx.base_dir)?;
+        let stats = restored.get_stats()?;
+        println!(
+            "Base SQLite restaurée depuis {} ({} offre(s)).",
+            src_backup, stats.total
+        );
+        return Ok(());
+    }
     let db = JobDb::open(&ctx.base_dir)?;
+    if let Some(dest_backup) = backup_db_arg {
+        let bytes = db.backup_to_path(Path::new(&dest_backup))?;
+        println!(
+            "Sauvegarde SQLite écrite : {} ({} octets).",
+            dest_backup, bytes
+        );
+        return Ok(());
+    }
 
     if test_jobillico {
         let client = Client::builder()
@@ -854,7 +894,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lettre_path =
             pdf_gen::generer_lettre_pdf(&ctx.base_dir, &job, &analyse, &ctx.profil).await?;
         println!("Lettre générée : {}", lettre_path.display());
-        let _ = db.update_status(&job.id, "en_preparation");
+        let _ = db.mark_draft(&job.id);
+        println!(
+            "Statut verrouillé : {} (aucun envoi externe automatique).",
+            db::STATUS_DRAFT
+        );
         return Ok(());
     }
 

@@ -1,9 +1,10 @@
 ﻿# Script de sauvegarde GitHub avec garde-fou OpSec bloquant et vérification Cargo
 # Compatible exécution utilisateur ET compte SYSTEM (WatchdogBotAutostart).
-# Usage : powershell -ExecutionPolicy Bypass -File C:\Agents\scripts\push_github.ps1 [-Message "..."]
+# Usage : powershell -ExecutionPolicy Bypass -File C:\Agents\scripts\push_github.ps1 [-Message "..."] [-CheckOnly]
 
 param(
-    [string]$Message = "chore: mise a jour workspace agents"
+    [string]$Message = "chore: mise a jour workspace agents",
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = "Continue"
@@ -164,6 +165,11 @@ if ($cargoExit -ne 0) {
     exit 1
 }
 Write-Output "✅ Compilation workspace validée."
+
+if ($CheckOnly) {
+    Write-Output "`n✅ Mode -CheckOnly : contrôle OpSec et compilation validés sans commit ni push."
+    exit 0
+}
 
 Write-Output "`n=== 3. Commit & Push vers origin ==="
 $addOut = Invoke-Git @("add", "-A")

@@ -9,6 +9,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Statut verrouillé par défaut pour toute candidature préparée (aucun envoi externe sans confirmation Telegram).
+pub const STATUS_DRAFT: &str = "brouillon";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalSubmissionGate {
+    Allowed,
+    BlockedNotDraft,
+    BlockedMissingTelegramConfirmation,
+}
+
+/// Verrouille toute soumission externe : exige une candidature au statut `brouillon` (`draft`)
+/// ET une confirmation explicite reçue sur Telegram (human-in-the-loop).
+pub fn check_external_submission_gate(
+    status: &str,
+    explicit_telegram_confirmation: bool,
+) -> ExternalSubmissionGate {
+    if status != STATUS_DRAFT {
+        return ExternalSubmissionGate::BlockedNotDraft;
+    }
+    if !explicit_telegram_confirmation {
+        return ExternalSubmissionGate::BlockedMissingTelegramConfirmation;
+    }
+    ExternalSubmissionGate::Allowed
+}
+
 #[derive(Debug, Clone)]
 pub struct JobRecord {
     pub row_id: i64,
@@ -515,7 +540,7 @@ impl JobDb {
             |r| r.get(0),
         )?;
         let en_preparation: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status = 'en_preparation'",
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('brouillon', 'en_preparation')",
             [],
             |r| r.get(0),
         )?;
@@ -538,5 +563,179 @@ impl JobDb {
             ignorees,
             avg_score,
         })
+    }
+
+    /// Verrouille une candidature préparée au statut `brouillon` (`draft`).
+    pub fn mark_draft(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        self.update_status(id, STATUS_DRAFT)
+    }
+
+    /// Crée une sauvegarde cohérente de `jobs.db` vers `dest_path` (hors dépôt recommandé).
+    pub fn backup_to_path(&self, dest_path: &Path) -> Result<u64, String> {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Impossible de créer le dossier backup : {}", e))?;
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
+        fs::copy(&self.db_path, dest_path).map_err(|e| {
+            format!(
+                "Échec sauvegarde SQLite vers {} : {}",
+                dest_path.display(),
+                e
+            )
+        })
+    }
+
+    /// Restaure une sauvegarde `backup_path` vers `<target_dir>/memoire/jobs.db` et ouvre la base.
+    pub fn restore_from_backup(backup_path: &Path, target_dir: &Path) -> Result<Self, String> {
+        if !backup_path.is_file() {
+            return Err(format!(
+                "Fichier de sauvegarde introuvable : {}",
+                backup_path.display()
+            ));
+        }
+        let memoire_dir = target_dir.join("memoire");
+        fs::create_dir_all(&memoire_dir)
+            .map_err(|e| format!("Impossible de créer memoire/ : {}", e))?;
+        let dest = memoire_dir.join("jobs.db");
+        fs::copy(backup_path, &dest).map_err(|e| format!("Échec restauration SQLite : {}", e))?;
+        Self::open(target_dir).map_err(|e| format!("Impossible d'ouvrir la base restaurée : {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("horloge valide")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("job_agent_db_test_{}_{}", tag, nanos));
+        fs::create_dir_all(&dir).expect("création temp dir");
+        dir
+    }
+
+    fn sample_job(id: &str, company: &str, title: &str, location: &str, score: i32) -> JobRecord {
+        JobRecord {
+            row_id: 0,
+            id: id.to_string(),
+            source: "TestFeed".to_string(),
+            title: title.to_string(),
+            company: company.to_string(),
+            location: location.to_string(),
+            salary: "75 000 $".to_string(),
+            published_at: "2026-12-09".to_string(),
+            url: "https://example.invalid/job/1".to_string(),
+            description: "Poste analyste cybersécurité SOC Active Directory à Longueuil, QC."
+                .to_string(),
+            score,
+            score_reason: "Bon alignement sécurité TI".to_string(),
+            matched_skills: "Active Directory, SOC".to_string(),
+            missing_skills: String::new(),
+            status: "nouvelle".to_string(),
+            notified: false,
+        }
+    }
+
+    #[test]
+    fn sqlite_deduplication_collapses_normalized_duplicates() {
+        let dir = temp_workspace("dedup");
+        let db = JobDb::open(&dir).expect("ouverture db temp");
+
+        // Même offre avec variantes de casse / parenthèses `(TI)` / préfixe `Emplacement`
+        let id1 = compute_job_id("NordSecure", "Analyste sécurité (TI)", "Longueuil, QC");
+        let id2 = compute_job_id(
+            "nordsecure",
+            "Analyste sécurité",
+            "Emplacement Longueuil, QC",
+        );
+        assert_eq!(id1, id2);
+
+        // Insertion directe avec 2 clés distinctes artificielles pour tester deduplicate_existing()
+        let j1 = sample_job(
+            "raw_dup_1",
+            "NordSecure",
+            "Analyste sécurité (TI)",
+            "Longueuil, QC",
+            86,
+        );
+        let j2 = sample_job(
+            "raw_dup_2",
+            "NORDSECURE",
+            "Analyste sécurité",
+            "Emplacement Longueuil, QC",
+            72,
+        );
+        db.insert(&j1).expect("insert 1");
+        db.insert(&j2).expect("insert 2");
+
+        let removed = db.deduplicate_existing().expect("dedup");
+        assert_eq!(removed, 1);
+
+        let stats = db.get_stats().expect("stats");
+        assert_eq!(stats.total, 1);
+        let surviving = db.get_by_id(&id1).expect("query").expect("offre conservée");
+        assert_eq!(surviving.score, 86);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_backup_and_restore_preserves_records_and_draft_lock() {
+        let src_dir = temp_workspace("backup_src");
+        let dst_dir = temp_workspace("backup_dst");
+        let backup_file = env::temp_dir().join(format!(
+            "jobs_backup_{}.db",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let db = JobDb::open(&src_dir).expect("ouverture src db");
+        let job_id = compute_job_id("NordSecure", "Analyste SOC", "Montréal, QC");
+        let job = sample_job(&job_id, "NordSecure", "Analyste SOC", "Montréal, QC", 88);
+        db.insert(&job).expect("insert");
+        assert!(db.mark_draft(&job_id).expect("mark_draft"));
+
+        // Vérification du verrouillage brouillon (aucun envoi externe sans confirmation Telegram)
+        let saved = db.get_by_id(&job_id).expect("get").expect("existe");
+        assert_eq!(saved.status, STATUS_DRAFT);
+        assert_eq!(
+            check_external_submission_gate(&saved.status, false),
+            ExternalSubmissionGate::BlockedMissingTelegramConfirmation
+        );
+        assert_eq!(
+            check_external_submission_gate(&saved.status, true),
+            ExternalSubmissionGate::Allowed
+        );
+        assert_eq!(
+            check_external_submission_gate("nouvelle", true),
+            ExternalSubmissionGate::BlockedNotDraft
+        );
+
+        // Sauvegarde vers fichier temporaire puis restauration dans un nouveau dossier
+        let copied_bytes = db.backup_to_path(&backup_file).expect("backup");
+        assert!(copied_bytes > 0);
+        drop(db);
+
+        let restored = JobDb::restore_from_backup(&backup_file, &dst_dir).expect("restore");
+        let restored_job = restored
+            .get_by_id(&job_id)
+            .expect("query restored")
+            .expect("offre restaurée");
+        assert_eq!(restored_job.title, "Analyste SOC");
+        assert_eq!(restored_job.status, STATUS_DRAFT);
+        assert_eq!(restored_job.score, 88);
+
+        drop(restored);
+        let _ = fs::remove_file(&backup_file);
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
     }
 }

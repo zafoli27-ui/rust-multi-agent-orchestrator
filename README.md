@@ -1,106 +1,156 @@
 # Rust Multi-Agent Orchestrator
 
-Workspace **100 % Rust** léger, modulaire et orienté **OpSec** orchestrant des agents autonomes pilotés via **Telegram**, avec inférence **LLM locale ou hybride**, persistance **SQLite** et génération documentaire **Typst**.
+A 100% Rust Cargo workspace for running lightweight, auditable Telegram-controlled agents 24/7 on a Windows host while delegating LLM inference to a remote GPU server (with local fallback), backed by SQLite state, deterministic factual validation, and Typst PDF generation.
 
 ---
 
-## Architecture du Workspace
+## Problem Solved
 
-Le dépôt est structuré autour d'un unique workspace Cargo (`Cargo.toml`, `resolver = "2"`) produisant trois binaires natifs optimisés dans `target/release/` :
+Personal automation agents running on a single laptop face three practical constraints:
 
+1. **Hardware limits:** Running an always-on control plane alongside a large local LLM quickly exhausts 8 GB VRAM / 16 GB RAM.
+2. **LLM unreliability:** Small local models (8B) can hallucinate certifications, alter dates, or follow prompt injections embedded in untrusted web feeds.
+3. **Operational risk:** Bots with shell or external-submission access can leak tokens, overwrite files, or act externally without operator review.
+
+This workspace addresses those constraints by separating a **low-footprint Rust control node** from a **remote GPU inference node**, enforcing **deterministic Rust validation gates** around every untrusted input and LLM output, and locking all prepared applications in **`brouillon` (draft)** status until explicit Telegram confirmation.
+
+---
+
+## Two-Node Hybrid Architecture
+
+```mermaid
+flowchart LR
+    subgraph Operator["Operator"]
+        TG["Telegram Client<br/>(strict i64 chat_id + user_id)"]
+    end
+
+    subgraph ControlNode["Control Node (24/7) — ASUS ROG Laptop (Windows 11)"]
+        WB["watchdog_bot<br/>Supervision · Metrics · Process Control"]
+        JA["job_agent<br/>Job Scan · SQLite · cv_validator · Typst"]
+        CB["chat_bot<br/>Local/Remote LLM Chat"]
+        SL["skill_loader<br/>Pure-std runtime skills (dev excluded)"]
+        DB[("SQLite jobs.db<br/>+ cv_registry")]
+        LOC["Local Ollama Fallback<br/>NVIDIA RTX 2070 (8 GB VRAM)<br/>8B Q4_K_M"]
+    end
+
+    subgraph InferenceNode["Remote Inference Node — Private Network"]
+        REM["Ollama / LLM Server<br/>AMD Radeon RX 7900 XT (20 GB VRAM)"]
+    end
+
+    TG <--> WB
+    TG <--> JA
+    TG <--> CB
+    WB -. "CREATE_NO_WINDOW" .-> JA
+    WB -. "CREATE_NO_WINDOW" .-> CB
+    WB -. "nvidia-smi / OLLAMA_URL probe" .-> LOC
+    WB -. "OLLAMA_URL probe" .-> REM
+    SL --> JA
+    SL --> CB
+    JA <--> DB
+    JA -->|"OLLAMA_URL / GEMINI"| REM
+    JA -. "Fallback" .-> LOC
+    CB -->|"OLLAMA_URL"| REM
+    CB -. "Fallback" .-> LOC
 ```
-                        ┌─────────────────────────┐
-                        │     Telegram Bot API    │
-                        │ (filtré TELEGRAM_CHAT_ID)│
-                        └────────────┬────────────┘
-                                     │
-          ┌──────────────────────────┼──────────────────────────┐
-          ▼                          ▼                          ▼
-┌───────────────────┐     ┌─────────────────────┐     ┌───────────────────┐
-│   watchdog_bot    │     │      job_agent      │     │     chat_bot      │
-│ Superviseur 24/7  │────▶│ Veille & Candidat.  │     │ Assistant IA libre│
-│ • CPU/RAM/GPU/Disk│     │ • Collecte QC/CA    │     │ • Fenêtre mémoire │
-│ • Statut Ollama   │     │ • SQLite + Dédup    │     │ • Filtre <think>  │
-│ • Start/Stop/PID  │     │ • Scoring IA /100   │     │ • Découpage UTF-8 │
-│ • Push GitHub     │     │ • CV & Lettres PDF  │     │                   │
-└───────────────────┘     └──────────┬──────────┘     └─────────┬─────────┘
-                                     │                          │
-                                     ▼                          ▼
-                          ┌───────────────────────────────────────────┐
-                          │   Cerveau LLM configurable via `.env`     │
-                          │ • Ollama local (GPU / CPU)                │
-                          │ • Serveur Ollama / llama-server distant   │
-                          │ • API externe (ex. Gemini API)            │
-                          └───────────────────────────────────────────┘
-```
 
-### Membres du workspace
+- **Control Node (ASUS ROG laptop, Windows 11, Intel CPU, 16 GB RAM, NVIDIA RTX 2070 8 GB VRAM):** Executes `watchdog_bot`, `job_agent`, and `chat_bot` as native Rust binaries, reads local GPU metrics via `nvidia-smi` (with Windows GPU counter fallback or `indisponible`), compiles PDFs with Typst, and can run a local 8B Ollama model as fallback.
+- **Remote Inference Node (Desktop tower, AMD Radeon RX 7900 XT 20 GB VRAM):** Serves larger models over the private network via `OLLAMA_URL`. No control agents run on the inference tower.
 
-| Crate | Binaire | Rôle |
+For detailed trust boundaries, data flows, and threat controls, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Delivered & Tested Capabilities
+
+All four crates live in a single Cargo workspace (`Cargo.toml`, `resolver = "2"`, single root `Cargo.lock`):
+
+| Crate | Type | Implemented & Tested Scope |
 | :--- | :--- | :--- |
-| **`watchdog_bot`** | `watchdog_bot.exe` | Superviseur Telegram interactif (Inline Keyboards, mise à jour sur place via `editMessageText`, monitoring CPU/RAM/Disque/GPU `nvidia-smi` + Ollama, pilotage détaché `CREATE_NO_WINDOW` de `chat_bot` et `job_agent`, résilience réseau au boot Windows `SYSTEM`, sauvegarde GitHub avec contrôle OpSec). |
-| **`job_agent`** | `job_agent.exe` | Agent de veille d'offres et d'aide à la candidature : lecture du contexte privé (`profil.md`, `criteres.md`, `instructions.md`, `cv_master.json`), filtrage géographique/métier déterministe pré-LLM, mémoire SQLite (`jobs.db` + `cv_registry`), scoring `/100`, pagination mobile 5 offres/page, réutilisation déterministe de CV existants et génération PDF ATS-friendly via **Typst**. |
-| **`chat_bot`** | `chat_bot.exe` | Assistant conversationnel libre connecté à Ollama (local ou distant), avec gestion de fenêtre glissante d'historique (`/info`, `/clear`), suppression des balises `<think>...</think>` et découpage UTF-8 sécurisé. |
+| **`watchdog_bot`** | Binary (`watchdog_bot.exe`) | Interactive Telegram supervisor (`editMessageText` in-place menus, no history deletion). Strict `i64` `chat_id` + optional `user_id` auth on messages and callbacks. Two-step Telegram confirmation before agent stop/restart, watchdog shutdown, or GitHub push. Real system telemetry (`sysinfo` CPU/RAM/disk, parsed `nvidia-smi` with Windows counter fallback / `indisponible`, dynamic `OLLAMA_URL` HTTP probe). Detached process launch (`CREATE_NO_WINDOW`), initial network retry loop for Windows boot resilience, and 60 s timeout on `scripts/push_github.ps1`. |
+| **`job_agent`** | Binary (`job_agent.exe`) | Multi-source QC/CA public job collection (Job Bank QC, Jobillico QC, Remotive filtered, optional Adzuna) with deterministic geo and off-topic pre-filters before any LLM call. Local SQLite persistence (`jobs.db`) with normalized `(company, title, location)` deduplication, backup/restore helpers, and `cv_registry` deterministic CV reuse (`>= 75%` ATS overlap or matching job family). Prompt-injection delimiter sanitization (`<OFFRE_EXTERNE_NON_FIABLE>`). Master-data separation (`cv_master.json`), deterministic `cv_validator` factual checks (skills, employers, titles, dates, unsourced certifications), post-compilation Typst PDF structural checks (`%PDF-`, `%%EOF`, page overflow limit, FlateDecode + `ToUnicode` ATS text extraction, expected headings), and `brouillon` (draft) lock blocking any external send without explicit Telegram confirmation. |
+| **`chat_bot`** | Binary (`chat_bot.exe`) | Telegram conversational client connected to `OLLAMA_URL` (remote RX 7900 XT or local fallback) with 20-message sliding history (`/info`, `/clear`, `/help`), Qwen `<think>...</think>` stripping, UTF-8 safe chunking, sanitized `reqwest` error logging, and budgeted runtime skills via `skill_loader`. |
+| **`skill_loader`** | Library (pure `std`) | Zero-external-dependency loader for `skills/registry.toml`. Enforces strict `dev` vs `runtime` separation (`dev` skills are never injected into bots), individual `enabled` toggles, agent/task filtering, strict `max_chars` context budgets, path-traversal rejection, and sanitization of hostile override directives. Provenance and verified MIT licenses/commits are tracked in [skills/PROVENANCE.md](skills/PROVENANCE.md). |
 
 ---
 
-## Stack Technique
+## Roadmap (Not Yet Implemented)
 
-- **Langage & Runtime** : Rust (Edition 2024), `tokio` (async), `reqwest` (`rustls`), `serde` / `serde_json`, `regex`, `chrono`
-- **Persistance locale** : SQLite embarqué via `rusqlite` (`bundled`, zéro DLL externe)
-- **Monitoring système** : `sysinfo` + `nvidia-smi` + sonde HTTP Ollama
-- **Génération PDF** : **Typst** avec gabarits ATS-friendly (`job_agent/templates/cv.typ` et `lettre.typ`), fusion déterministe `cv_master.json` + patch IA, et garde-fous anti-hallucination / taille minimale (`>= 25 Ko`)
-- **Inférence IA hybride** : configurable dans `.env` (Ollama local, serveur distant sur réseau local/Tailscale ou API Gemini)
+The following items are planned future work and are **not** present in the current codebase:
 
----
-
-## Principes de Sécurité & OpSec
-
-1. **Verrouillage strict sur `TELEGRAM_CHAT_ID`** : chaque bot vérifie systématiquement que l'identifiant du chat entrant (messages et `callback_query`) correspond exactement à `TELEGRAM_CHAT_ID`. Tout autre expéditeur est ignoré silencieusement.
-2. **Cloisonnement strict des secrets et données personnelles** :
-   - Aucun secret, CV, profil candidat, base SQLite ni PDF généré n'est versionné (exclus par `.gitignore` et vérifiés automatiquement par `scripts/push_github.ps1` avant chaque `git push`).
-   - Seuls des modèles anonymes (`*.example.*`) sont publiés dans le dépôt.
-3. **Anti-prompt-injection & anti-hallucination** :
-   - Tout contenu extrait d'une offre externe est isolé entre balises `<OFFRE_EXTERNE_NON_FIABLE>...</OFFRE_EXTERNE_NON_FIABLE>` et traité comme donnée non fiable.
-   - Les données factuelles du CV proviennent exclusivement de `cv_master.json` (jamais regénérées de zéro par le LLM).
-4. **Validation humaine (Human-in-the-Loop)** : aucune action externe engageante sans validation explicite sur Telegram ; aucun contournement de CAPTCHA ou de barrière d'authentification.
-5. **Exécution Windows sécurisée** : tous les sous-processus lancés depuis Rust utilisent `CREATE_NO_WINDOW` (`0x08000000`) ; aucune commande système destructrice.
+- **P4 — Defensive SOC Agent Prototype:** Read-only alert triage, log correlation, and structured incident briefing via Telegram.
+- **P5 — Specialized Defensive Security Agents:** Phishing analysis, Threat Intelligence enrichment, and Identity Security (IAM/Active Directory) review helpers.
+- **`job_agent` Phase 3 & Phase 4:** Dedicated mailbox confirmation tracking (IMAP/SMTP in Rust) and human-approved outreach drafts.
 
 ---
 
-## Démarrage Rapide (Réutilisation Portable)
+## Reproducible Quick Start
 
-1. **Cloner le dépôt** :
-   ```powershell
-   git clone https://github.com/zafoli27-ui/rust-multi-agent-orchestrator.git
-   cd rust-multi-agent-orchestrator
-   ```
-2. **Configurer vos variables locales** :
-   - Copier `.env.example` en `.env` et renseigner vos tokens Telegram (`@BotFather`), votre `TELEGRAM_CHAT_ID` et votre backend LLM (`OLLAMA_URL` / `OLLAMA_MODEL` ou `GEMINI_API_KEY`).
-3. **Configurer le contexte `job_agent`** :
-   - Dans `job_agent/contexte/`, copier les modèles `*.example.*` vers :
-     - `profil.md`
-     - `criteres.md`
-     - `instructions.md`
-     - `cv_master.json`
-   - Installer [Typst](https://github.com/typst/typst) si vous utilisez la génération PDF.
-4. **Compiler en mode release** :
-   ```powershell
-   cargo build --release
-   ```
-5. **Démarrage automatique Windows (optionnel, PowerShell Administrateur)** :
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\fix_watchdog_autostart.ps1
-   ```
-6. **Sauvegarde GitHub sécurisée (avec contrôle OpSec + `cargo check`)** :
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\push_github.ps1 -Message "feat: ma modification"
-   ```
+### Prerequisites
+- Windows 11 (or Windows 10) with [Rust toolchain](https://rustup.rs/) (Edition 2024)
+- [Typst](https://github.com/typst/typst) CLI in `PATH` (or set `TYPST_BIN` in `.env`) for `job_agent` PDF compilation
+- Local [Ollama](https://ollama.com/) instance or remote Ollama server reachable on your private network (or Gemini API key for `job_agent`)
+
+### 1. Clone and configure environment
+```powershell
+git clone https://github.com/zafoli27-ui/rust-multi-agent-orchestrator.git
+cd rust-multi-agent-orchestrator
+Copy-Item .env.example .env
+```
+
+Edit `.env` (git-ignored, never committed) and set:
+- `TELEGRAM_CHAT_ID` (numeric `i64`) and `TELEGRAM_USER_ID` (numeric `i64`, strongly recommended)
+- `TELEGRAM_WATCH_TOKEN`, `TELEGRAM_JOB_TOKEN`, `TELEGRAM_CHAT_TOKEN`
+- `OLLAMA_URL` (remote RX 7900 XT endpoint or `http://localhost:11434/api/chat`) and `OLLAMA_MODEL`
+
+### 2. Configure private `job_agent` context from portable templates
+```powershell
+Copy-Item job_agent\contexte\profil.example.md job_agent\contexte\profil.md
+Copy-Item job_agent\contexte\criteres.example.md job_agent\contexte\criteres.md
+Copy-Item job_agent\contexte\instructions.example.md job_agent\contexte\instructions.md
+Copy-Item job_agent\contexte\cv_master.example.json job_agent\contexte\cv_master.json
+```
+
+Replace the placeholders in those git-ignored files with your own verified background and target criteria.
+
+### 3. Build, verify, and test
+```powershell
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
+```
+
+### 4. Local OpSec check (without committing or pushing)
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\push_github.ps1 -CheckOnly
+```
+
+### 5. Optional Windows startup & least-privilege hardening
+- Standard startup registration (Administrator PowerShell): `.\scripts\fix_watchdog_autostart.ps1`
+- Optional migration off `SYSTEM` to a dedicated low-privilege account (review before running): `.\scripts\harden_watchdog_task.ps1`
 
 ---
 
-## Feuille de route `job_agent`
-- **Phase 1** *(terminée)* : contexte privé, mots-clés dynamiques, mémoire SQLite, collecte multi-sources Québec/Canada, scoring `/100` et interface Telegram paginée.
-- **Phase 2** *(terminée)* : analyse ATS, séparation `cv_master.json`, registre `cv_registry` avec réutilisation déterministe et génération CV/lettres PDF via Typst.
-- **Phase 3** *(à venir)* : suivi par courriel dédié (IMAP/SMTP en Rust) et assistance de candidature.
-- **Phase 4** *(à venir)* : candidatures spontanées ciblées avec validation Telegram.
+## Empirical Baseline & Verification
+
+An empirical comparative evaluation of the `skills/` layer (without vs. with skills on 3 fictional test cases) was executed on `2026-12-09` (recorded at commit `82bdb66` in [docs/EVALUATION_SKILLS.md](docs/EVALUATION_SKILLS.md)):
+
+- **Model & quantization:** `huihui_ai/qwen3-abliterated:8b` (`Q4_K_M`, 8.2B parameters) via local Ollama on RTX 2070 (8 GB VRAM)
+- **Inference settings:** `num_ctx = 8192`, `temperature = 0.2`, `seed = 42`
+- **Key findings:**
+  - Offer extraction (`offer_extraction`): `fact-checking` eliminated unsourced offer keywords (`Splunk`, `CISSP`) and unstated skill-level extrapolation while preserving valid JSON and ignoring neutralized prompt-injection payloads.
+  - Changelog drafting (`changelog_writing`): output became 12.5% shorter (`512 -> 448` chars) and corrected a terminology error (`two-factor` -> `two-step confirmation`) with zero invented metrics.
+  - Cover letter drafting (`cover_letter`): exposed a real 8B-model failure mode under longer system prompts (drift to third person and extrapolating `"aims to obtain CISSP or Security+"`). This finding directly motivated the deterministic `cv_validator` module in `job_agent` so factual integrity never depends solely on LLM prompts.
+
+---
+
+## Known Limitations
+
+No software control provides absolute security. Current limitations of this workspace include:
+
+1. **Windows host privilege level:** The default `WatchdogBotAutostart` scheduled task runs under `SYSTEM` until the operator explicitly reviews and executes `scripts/harden_watchdog_task.ps1` with a dedicated low-privilege service account.
+2. **External job board fragility:** Public HTML collectors (Job Bank QC, Jobillico QC) depend on upstream page markup and can break silently when target sites change structure; no CAPTCHA or anti-bot mechanism is bypassed.
+3. **Small-model reliability:** Running an 8B quantized model locally works for fallback and structured triage, but still exhibits occasional style or factual drift on free-form prose; deterministic Rust validators (`cv_validator`, `cv_master.json`, `validate_pdf_file`) are required as hard gates.
+4. **PDF text inspection scope:** The built-in pure-Rust PDF inspector supports uncompressed PDFs and FlateDecode + `ToUnicode` CMap streams produced by Typst; encrypted PDFs or exotic font encodings outside Typst templates are not targeted.
+5. **Supply-chain auditing:** `cargo-audit` is not yet installed locally or wired into `.github/workflows/ci.yml`; adding RustSec advisory checks in CI is recommended.
+6. **External submission:** `job_agent` intentionally stops at `brouillon` (draft) status and sends generated PDFs to Telegram for human review; automated portal submission is not implemented.

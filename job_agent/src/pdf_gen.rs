@@ -2,6 +2,7 @@
 //! garde-fous stricts (>= 25 Ko, sections non vides), réutilisation déterministe via `cv_registry`
 //! (SQLite) et génération PDF via Typst (`CREATE_NO_WINDOW`).
 
+use crate::cv_validator;
 use crate::db::{JobDb, JobRecord};
 use crate::llm;
 use chrono::Local;
@@ -985,7 +986,24 @@ pub async fn generer_cv_pdf(
         }
     };
 
-    let cv_final = merge_cv_patch(&cv_master, &analyse.langue, patch_opt, &forbidden_certs);
+    let mut cv_final = merge_cv_patch(&cv_master, &analyse.langue, patch_opt, &forbidden_certs);
+
+    // Garde-fou factuel déterministe contre `cv_master.json` (rejette toute certification/compétence/expérience inventée)
+    let cv_check = cv_validator::validate_cv_against_master(&cv_final, &cv_master);
+    if !cv_check.is_valid() {
+        eprintln!(
+            "[cv_validator] Patch CV rejeté ({}) -> repli déterministe sur cv_master.json",
+            cv_check.summary()
+        );
+        cv_final = merge_cv_patch(&cv_master, &analyse.langue, None, &forbidden_certs);
+        let recheck = cv_validator::validate_cv_against_master(&cv_final, &cv_master);
+        if !recheck.is_valid() {
+            return Err(format!(
+                "Garde-fou factuel CV déclenché : {}",
+                recheck.summary()
+            ));
+        }
+    }
 
     // Garde-fou pré-compilation : aucune section maîtresse ne peut être vide
     if cv_final.experiences.is_empty()
@@ -1025,10 +1043,41 @@ pub async fn generer_cv_pdf(
     let _ = fs::remove_file(&temp_json_path);
     compile_res?;
 
-    // Garde-fou post-compilation : vérifie l'en-tête %PDF- et taille >= 25 Ko
-    if let Err(err) = validate_pdf_file(&output_pdf_path, MIN_CV_PDF_BYTES) {
-        let _ = fs::remove_file(&output_pdf_path);
-        return Err(format!("Garde-fou CV déclenché : {}", err));
+    // Garde-fou post-compilation complet : %PDF-, %%EOF, <= 2 pages (anti-débordement), texte ATS et rubriques
+    let expected_cv_headings: &[&str] = if analyse.langue == "en" {
+        &[
+            "PROFESSIONAL SUMMARY",
+            "TECHNICAL SKILLS",
+            "PROFESSIONAL EXPERIENCE",
+            "EDUCATION",
+        ]
+    } else {
+        &[
+            "RÉSUMÉ PROFESSIONNEL",
+            "COMPÉTENCES TECHNIQUES",
+            "EXPÉRIENCE PROFESSIONNELLE",
+            "FORMATION",
+        ]
+    };
+    match cv_validator::inspect_pdf_file(
+        &output_pdf_path,
+        MIN_CV_PDF_BYTES,
+        2,
+        120,
+        expected_cv_headings,
+    ) {
+        Ok(insp) => {
+            println!(
+                "[cv_validator] CV PDF validé ({} octets, {} page(s), {} car. ATS extractibles).",
+                insp.size_bytes,
+                insp.page_count,
+                insp.extracted_text.chars().count()
+            );
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&output_pdf_path);
+            return Err(format!("Garde-fou CV déclenché : {}", err));
+        }
     }
 
     // Enregistre le nouveau CV dans `cv_registry` avec les mots-clés ATS + compétences clés
@@ -1198,7 +1247,7 @@ pub async fn generer_lettre_pdf(
         payload.lieu_entreprise.trim().to_string()
     };
 
-    let lettre_data = LettreData {
+    let mut lettre_data = LettreData {
         langue: analyse.langue.clone(),
         identite: cv_master.identite.clone(),
         date: today_str,
@@ -1210,6 +1259,26 @@ pub async fn generer_lettre_pdf(
         paragraphes,
         formule_politesse,
     };
+
+    // Garde-fou factuel déterministe contre `cv_master.json` (rejette toute certification, année ou employeur inventé)
+    let letter_check =
+        cv_validator::validate_letter_against_master(&lettre_data, &cv_master, &offre.company);
+    if !letter_check.is_valid() {
+        eprintln!(
+            "[cv_validator] Brouillon de lettre rejeté ({}) -> repli déterministe vérifié",
+            letter_check.summary()
+        );
+        lettre_data.objet = sanitize_objet("", &analyse.langue, &offre.title);
+        lettre_data.paragraphes = build_fallback_letter_paragraphs(&cv_master, offre, analyse);
+        let recheck =
+            cv_validator::validate_letter_against_master(&lettre_data, &cv_master, &offre.company);
+        if !recheck.is_valid() {
+            return Err(format!(
+                "Garde-fou factuel Lettre déclenché : {}",
+                recheck.summary()
+            ));
+        }
+    }
 
     let id_tag = if offre.row_id > 0 {
         offre.row_id.to_string()
@@ -1236,10 +1305,32 @@ pub async fn generer_lettre_pdf(
     let _ = fs::remove_file(&temp_json_path);
     compile_res?;
 
-    // Garde-fou post-compilation lettre : vérifie en-tête %PDF- et taille minimale cohérente
-    if let Err(err) = validate_pdf_file(&output_pdf_path, MIN_LETTRE_PDF_BYTES) {
-        let _ = fs::remove_file(&output_pdf_path);
-        return Err(format!("Garde-fou Lettre déclenché : {}", err));
+    // Garde-fou post-compilation lettre : %PDF-, %%EOF, 1 page max (anti-débordement), texte ATS et rubrique Objet/Subject
+    let subject_heading = if analyse.langue == "en" {
+        "Subject"
+    } else {
+        "Objet"
+    };
+    let expected_letter_headings = [subject_heading, cv_master.identite.nom.as_str()];
+    match cv_validator::inspect_pdf_file(
+        &output_pdf_path,
+        MIN_LETTRE_PDF_BYTES,
+        1,
+        80,
+        &expected_letter_headings,
+    ) {
+        Ok(insp) => {
+            println!(
+                "[cv_validator] Lettre PDF validée ({} octets, {} page(s), {} car. ATS extractibles).",
+                insp.size_bytes,
+                insp.page_count,
+                insp.extracted_text.chars().count()
+            );
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&output_pdf_path);
+            return Err(format!("Garde-fou Lettre déclenché : {}", err));
+        }
     }
 
     Ok(output_pdf_path)
