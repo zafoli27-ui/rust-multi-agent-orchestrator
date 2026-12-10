@@ -1,9 +1,10 @@
 ﻿# Script de sauvegarde GitHub avec garde-fou OpSec bloquant et vérification Cargo
 # Compatible exécution utilisateur ET compte SYSTEM (WatchdogBotAutostart).
-# Usage : powershell -ExecutionPolicy Bypass -File C:\Agents\scripts\push_github.ps1 [-Message "..."]
+# Usage : powershell -ExecutionPolicy Bypass -File C:\Agents\scripts\push_github.ps1 [-Message "..."] [-CheckOnly]
 
 param(
-    [string]$Message = "chore: mise a jour workspace agents"
+    [string]$Message = "chore: mise a jour workspace agents",
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = "Continue"
@@ -165,6 +166,11 @@ if ($cargoExit -ne 0) {
 }
 Write-Output "✅ Compilation workspace validée."
 
+if ($CheckOnly) {
+    Write-Output "`n✅ Mode -CheckOnly : contrôle OpSec et compilation validés sans commit ni push."
+    exit 0
+}
+
 Write-Output "`n=== 3. Commit & Push vers origin ==="
 $addOut = Invoke-Git @("add", "-A")
 if ($LASTEXITCODE -ne 0) {
@@ -200,11 +206,21 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Support d'un GITHUB_TOKEN optionnel dans .env pour l'authentification sous SYSTEM
+# Le jeton est transmis uniquement via variables d'environnement Git temporaires (jamais dans argv)
 $ghToken = Get-DotEnvValue "GITHUB_TOKEN"
 if (-not [string]::IsNullOrWhiteSpace($ghToken)) {
     $basicB64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("x-access-token:$ghToken"))
-    $pushOut = & $GitBin -c "safe.directory=$RepoRootGit" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basicB64" push -u origin HEAD 2>&1
-    $pushExit = $LASTEXITCODE
+    try {
+        $env:GIT_CONFIG_COUNT = "1"
+        $env:GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader"
+        $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $basicB64"
+        $pushOut = Invoke-Git @("push", "-u", "origin", "HEAD")
+        $pushExit = $LASTEXITCODE
+    } finally {
+        Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+        $basicB64 = $null
+        $ghToken = $null
+    }
 } else {
     $pushOut = Invoke-Git @("push", "-u", "origin", "HEAD")
     $pushExit = $LASTEXITCODE

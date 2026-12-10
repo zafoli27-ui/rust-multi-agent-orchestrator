@@ -1,0 +1,1129 @@
+//! Validation factuelle déterministe des CV / lettres contre `cv_master.json`
+//! et inspection structurelle post-compilation des PDF générés par Typst
+//! (en-tête `%PDF-`, `%%EOF`, nombre de pages / débordement, texte extractible ATS et rubriques).
+
+use crate::pdf_gen::{CvData, LettreData};
+use flate2::read::ZlibDecoder;
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// Certifications connues surveillées pour empêcher toute hallucination ou extrapolation non sourcée.
+const KNOWN_CERTIFICATIONS: &[&str] = &[
+    "CISSP",
+    "CISM",
+    "CISA",
+    "OSCP",
+    "OSCE",
+    "Security+",
+    "CompTIA Security+",
+    "Network+",
+    "CompTIA Network+",
+    "CySA+",
+    "PenTest+",
+    "CEH",
+    "CCNA",
+    "CCNP",
+    "CCIE",
+    "AWS Certified",
+    "AWS Solutions Architect",
+    "AZ-500",
+    "AZ-900",
+    "SC-200",
+    "SC-300",
+    "SC-900",
+    "Google Cloud Certified",
+    "IBM",
+    "Fortinet NSE",
+    "NSE 4",
+    "NSE 5",
+    "Splunk Certified",
+    "GIAC",
+    "GSEC",
+    "GCIH",
+    "GCIA",
+    "ISO 27001 Lead",
+    "ITIL",
+    "PMP",
+    "CKA",
+    "CKAD",
+    "RHCSA",
+    "RHCE",
+    "LPIC",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub violations: Vec<String>,
+}
+
+impl ValidationReport {
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        self.violations.join(" ; ")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfInspection {
+    pub size_bytes: u64,
+    pub page_count: usize,
+    pub extracted_text: String,
+}
+
+fn normalize_cmp(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à' | 'â' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' => 'i',
+            'ô' | 'ö' => 'o',
+            'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            '–' | '—' => '-',
+            '’' | '‘' => '\'',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn master_corpus_lower(master: &CvData) -> String {
+    serde_json::to_string(master)
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// Vérifie si une certification précise apparaît comme mot/expression autonome dans `text`.
+fn text_mentions_cert(text: &str, cert: &str) -> bool {
+    let escaped = regex::escape(cert);
+    let pattern = format!(r"(?i)(?:^|[^A-Za-z0-9_]){}(?:$|[^A-Za-z0-9_])", escaped);
+    Regex::new(&pattern)
+        .map(|re| re.is_match(text))
+        .unwrap_or(false)
+}
+
+/// Retourne toutes les certifications connues mentionnées dans `text` mais absentes de `master`.
+pub fn find_unsourced_certifications(text: &str, master: &CvData) -> Vec<String> {
+    let master_raw = master_corpus_lower(master);
+    let mut found = Vec::new();
+    for &cert in KNOWN_CERTIFICATIONS {
+        if !text_mentions_cert(&master_raw, cert) && text_mentions_cert(text, cert) {
+            found.push(cert.to_string());
+        }
+    }
+    found
+}
+
+/// Valide un CV généré (`CvData`) contre la source maître (`cv_master.json`).
+/// Rejette tout ajout de compétence, employeur, poste, diplôme, date ou certification non sourcée.
+pub fn validate_cv_against_master(cv: &CvData, master: &CvData) -> ValidationReport {
+    let mut violations = Vec::new();
+
+    if normalize_cmp(&cv.identite.nom) != normalize_cmp(&master.identite.nom) {
+        violations.push(format!(
+            "Identité modifiée : '{}' diffère de cv_master ('{}')",
+            cv.identite.nom, master.identite.nom
+        ));
+    }
+
+    // 1. Vérification stricte des compétences
+    let master_skills: HashSet<String> = master
+        .competences
+        .iter()
+        .flat_map(|c| c.elements.iter())
+        .map(|e| normalize_cmp(e))
+        .collect();
+    for cat in &cv.competences {
+        for el in &cat.elements {
+            if !master_skills.contains(&normalize_cmp(el)) {
+                violations.push(format!("Compétence absente de cv_master.json : '{}'", el));
+            }
+        }
+    }
+
+    // 2. Vérification stricte des expériences (employeur, intitulé, dates)
+    let master_exps: HashSet<(String, String, String)> = master
+        .experiences
+        .iter()
+        .map(|e| {
+            (
+                normalize_cmp(&e.entreprise),
+                normalize_cmp(&e.poste),
+                normalize_cmp(&e.dates),
+            )
+        })
+        .collect();
+    for exp in &cv.experiences {
+        let key = (
+            normalize_cmp(&exp.entreprise),
+            normalize_cmp(&exp.poste),
+            normalize_cmp(&exp.dates),
+        );
+        if !master_exps.contains(&key) {
+            violations.push(format!(
+                "Expérience non sourcée ou dates/intitulé altérés : '{}' @ '{}' ({})",
+                exp.poste, exp.entreprise, exp.dates
+            ));
+        }
+    }
+
+    // 3. Vérification stricte des formations (diplôme, établissement, dates)
+    let master_edu: HashSet<(String, String, String)> = master
+        .formations
+        .iter()
+        .map(|f| {
+            (
+                normalize_cmp(&f.diplome),
+                normalize_cmp(&f.etablissement),
+                normalize_cmp(&f.dates),
+            )
+        })
+        .collect();
+    for form in &cv.formations {
+        let key = (
+            normalize_cmp(&form.diplome),
+            normalize_cmp(&form.etablissement),
+            normalize_cmp(&form.dates),
+        );
+        if !master_edu.contains(&key) {
+            violations.push(format!(
+                "Formation non sourcée ou dates altérées : '{}' — '{}' ({})",
+                form.diplome, form.etablissement, form.dates
+            ));
+        }
+    }
+
+    // 4. Détection de toute certification absente de cv_master dans les champs textuels libres
+    let free_text = format!(
+        "{}\n{}\n{}",
+        cv.identite.titre,
+        cv.resume,
+        cv.informations.join("\n")
+    );
+    for cert in find_unsourced_certifications(&free_text, master) {
+        violations.push(format!(
+            "Certification non sourcée dans le CV (absente de cv_master.json) : '{}'",
+            cert
+        ));
+    }
+
+    ValidationReport { violations }
+}
+
+fn extract_years(text: &str) -> HashSet<String> {
+    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_YEAR.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("regex année"));
+    re.captures_iter(text)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect()
+}
+
+/// Valide une lettre de motivation (`LettreData`) contre la source maître (`cv_master.json`).
+/// Signale toute certification absente de `cv_master.json`, année non sourcée ou employeur inventé.
+pub fn validate_letter_against_master(
+    letter: &LettreData,
+    master: &CvData,
+    target_company: &str,
+) -> ValidationReport {
+    let mut violations = Vec::new();
+
+    if normalize_cmp(&letter.identite.nom) != normalize_cmp(&master.identite.nom) {
+        violations.push(format!(
+            "Identité de lettre modifiée : '{}' diffère de cv_master ('{}')",
+            letter.identite.nom, master.identite.nom
+        ));
+    }
+
+    if letter.objet.trim().is_empty() {
+        violations.push("Objet de la lettre vide".to_string());
+    }
+    if letter.paragraphes.is_empty() {
+        violations.push("Aucun paragraphe dans la lettre".to_string());
+    }
+
+    let body = format!("{}\n{}", letter.objet, letter.paragraphes.join("\n"));
+
+    // 1. Certifications non sourcées (y compris « vise CISSP / Security+ »)
+    for cert in find_unsourced_certifications(&body, master) {
+        violations.push(format!(
+            "Certification non sourcée dans la lettre (absente de cv_master.json) : '{}'",
+            cert
+        ));
+    }
+
+    // 2. Années non présentes dans cv_master.json (en tolérant l'année de la date de lettre)
+    let mut allowed_years = extract_years(&master_corpus_lower(master));
+    allowed_years.extend(extract_years(&letter.date));
+    for year in extract_years(&body) {
+        if !allowed_years.contains(&year) {
+            violations.push(format!(
+                "Date/année absente de cv_master.json citée dans la lettre : '{}'",
+                year
+            ));
+        }
+    }
+
+    // 3. Employeurs cités après « chez <NomPropre> » absents de cv_master et de l'entreprise cible
+    static RE_CHEZ: OnceLock<Regex> = OnceLock::new();
+    let re_chez = RE_CHEZ.get_or_init(|| {
+        Regex::new(r"(?i)\bchez\s+([A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ0-9&\.-]+(?:\s+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ0-9&\.-]+){0,3})")
+            .expect("regex chez")
+    });
+    let mut allowed_orgs: Vec<String> = master
+        .experiences
+        .iter()
+        .map(|e| normalize_cmp(&e.entreprise))
+        .collect();
+    for f in &master.formations {
+        allowed_orgs.push(normalize_cmp(&f.etablissement));
+    }
+    if !target_company.trim().is_empty() {
+        allowed_orgs.push(normalize_cmp(target_company));
+    }
+    if !letter.entreprise.trim().is_empty() {
+        allowed_orgs.push(normalize_cmp(&letter.entreprise));
+    }
+
+    for cap in re_chez.captures_iter(&body) {
+        let Some(org_match) = cap.get(1) else {
+            continue;
+        };
+        let candidate_raw = org_match.as_str().trim_end_matches('.');
+        let candidate = normalize_cmp(candidate_raw);
+        if candidate.len() < 3 {
+            continue;
+        }
+        let known = allowed_orgs
+            .iter()
+            .any(|o| !o.is_empty() && (o.contains(&candidate) || candidate.contains(o)));
+        if !known {
+            violations.push(format!(
+                "Employeur ou organisation non sourcé(e) dans la lettre : '{}'",
+                candidate_raw
+            ));
+        }
+    }
+
+    ValidationReport { violations }
+}
+
+/// Compte les pages réelles d'un PDF à partir du dictionnaire `/Pages` (`/Count N`)
+/// et des objets `/Type /Page`.
+fn count_pdf_pages(raw_latin1: &str) -> usize {
+    static RE_PAGES_COUNT: OnceLock<Regex> = OnceLock::new();
+    let re_pages_count = RE_PAGES_COUNT.get_or_init(|| {
+        Regex::new(r"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)|/Count\s+(\d+)[^>]*?/Type\s*/Pages\b")
+            .expect("regex pages count")
+    });
+
+    let mut max_declared = 0usize;
+    for cap in re_pages_count.captures_iter(raw_latin1) {
+        let val = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+            .unwrap_or(0);
+        if val > max_declared {
+            max_declared = val;
+        }
+    }
+    if max_declared > 0 {
+        return max_declared;
+    }
+
+    static RE_SINGLE_PAGE: OnceLock<Regex> = OnceLock::new();
+    let re_page = RE_SINGLE_PAGE
+        .get_or_init(|| Regex::new(r"/Type\s*/Page(?:\b|[^sA-Za-z])").expect("regex page"));
+    re_page.find_iter(raw_latin1).count()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_stream_bytes(obj_bytes: &[u8]) -> Option<Vec<u8>> {
+    let stream_pos = find_subslice(obj_bytes, b"stream")?;
+    let mut start = stream_pos + b"stream".len();
+    if obj_bytes.get(start) == Some(&b'\r') {
+        start += 1;
+    }
+    if obj_bytes.get(start) == Some(&b'\n') {
+        start += 1;
+    }
+    let rest = obj_bytes.get(start..)?;
+    let end_rel = find_subslice(rest, b"endstream")?;
+    let mut raw_stream = &rest[..end_rel];
+    while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
+        raw_stream = &raw_stream[..raw_stream.len() - 1];
+    }
+
+    // Décompression FlateDecode (zlib) si applicable, sinon octets bruts
+    if raw_stream.first() == Some(&0x78) {
+        let mut decoder = ZlibDecoder::new(raw_stream);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    Some(raw_stream.to_vec())
+}
+
+fn decode_utf16be_hex(hex: &str) -> String {
+    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() < 2 || !clean.len().is_multiple_of(2) {
+        return String::new();
+    }
+    let bytes: Vec<u8> = (0..clean.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok())
+        .collect();
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        bytes.into_iter().map(|b| b as char).collect()
+    }
+}
+
+fn parse_tounicode_cmap(cmap_text: &str) -> HashMap<u16, String> {
+    let mut map = HashMap::new();
+
+    static RE_BFCHAR_BLOCK: OnceLock<Regex> = OnceLock::new();
+    let re_bfchar_block = RE_BFCHAR_BLOCK
+        .get_or_init(|| Regex::new(r"(?s)beginbfchar(.*?)endbfchar").expect("regex bfchar block"));
+    static RE_PAIR: OnceLock<Regex> = OnceLock::new();
+    let re_pair = RE_PAIR
+        .get_or_init(|| Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").expect("regex pair"));
+
+    for block in re_bfchar_block.captures_iter(cmap_text) {
+        if let Some(inner) = block.get(1) {
+            for pair in re_pair.captures_iter(inner.as_str()) {
+                if let (Some(src), Some(dst)) = (pair.get(1), pair.get(2))
+                    && let Ok(code) = u16::from_str_radix(src.as_str(), 16)
+                {
+                    map.insert(code, decode_utf16be_hex(dst.as_str()));
+                }
+            }
+        }
+    }
+
+    static RE_BFRANGE_BLOCK: OnceLock<Regex> = OnceLock::new();
+    let re_bfrange_block = RE_BFRANGE_BLOCK
+        .get_or_init(|| Regex::new(r"(?s)beginbfrange(.*?)endbfrange").expect("regex bfrange"));
+    static RE_RANGE: OnceLock<Regex> = OnceLock::new();
+    let re_range = RE_RANGE.get_or_init(|| {
+        Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").expect("regex range")
+    });
+
+    for block in re_bfrange_block.captures_iter(cmap_text) {
+        if let Some(inner) = block.get(1) {
+            for r in re_range.captures_iter(inner.as_str()) {
+                if let (Some(a), Some(b), Some(dst)) = (r.get(1), r.get(2), r.get(3))
+                    && let (Ok(start), Ok(end), Ok(base)) = (
+                        u16::from_str_radix(a.as_str(), 16),
+                        u16::from_str_radix(b.as_str(), 16),
+                        u16::from_str_radix(dst.as_str(), 16),
+                    )
+                {
+                    let span = end.saturating_sub(start).min(256);
+                    for offset in 0..=span {
+                        if let Some(ch) = char::from_u32((base as u32) + (offset as u32)) {
+                            map.insert(start + offset, ch.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    map
+}
+
+/// Décode les séquences d'échappement d'une chaîne littérale PDF `(...)`.
+fn decode_pdf_literal_bytes(bytes: &[u8], start_after_open_paren: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut i = start_after_open_paren;
+    let mut depth = 1usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'(' => out.push(b'('),
+                b')' => out.push(b')'),
+                b'\\' => out.push(b'\\'),
+                b'\r' => {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                b'\n' => {}
+                d @ b'0'..=b'7' => {
+                    let mut val = (d - b'0') as u16;
+                    for _ in 0..2 {
+                        if let Some(&next) = bytes.get(i + 1)
+                            && (b'0'..=b'7').contains(&next)
+                        {
+                            i += 1;
+                            val = (val * 8) + (next - b'0') as u16;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push((val & 0xFF) as u8);
+                }
+                other => out.push(other),
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return (out, i + 1);
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+
+    (out, i)
+}
+
+fn decode_glyph_bytes(raw_bytes: &[u8], cmap: Option<&HashMap<u16, String>>) -> String {
+    if let Some(map) = cmap {
+        if raw_bytes.len() >= 2 && raw_bytes.len().is_multiple_of(2) {
+            let mut s = String::new();
+            let mut matched_any = false;
+            for pair in raw_bytes.as_chunks::<2>().0 {
+                let cid = u16::from_be_bytes(*pair);
+                if let Some(txt) = map.get(&cid) {
+                    s.push_str(txt);
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                return s;
+            }
+        }
+        let mut s = String::new();
+        for &b in raw_bytes {
+            if let Some(txt) = map.get(&(b as u16)) {
+                s.push_str(txt);
+            }
+        }
+        if !s.is_empty() {
+            return s;
+        }
+    }
+
+    raw_bytes
+        .iter()
+        .filter_map(|&b| {
+            if (0x20..=0x7e).contains(&b) || b >= 0xA0 || b == b'\n' || b == b'\t' {
+                Some(b as char)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn extract_text_from_content_stream(
+    stream_bytes: &[u8],
+    font_cmaps: &HashMap<String, HashMap<u16, String>>,
+) -> String {
+    let mut out = String::new();
+    let mut current_font: Option<String> = None;
+    let mut i = 0usize;
+    let mut in_bt = false;
+
+    while i < stream_bytes.len() {
+        // Détection BT / ET
+        if !in_bt
+            && stream_bytes[i..].starts_with(b"BT")
+            && (i == 0 || !stream_bytes[i - 1].is_ascii_alphanumeric())
+            && stream_bytes
+                .get(i + 2)
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        {
+            in_bt = true;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            i += 2;
+            continue;
+        }
+        if in_bt
+            && stream_bytes[i..].starts_with(b"ET")
+            && (i == 0 || !stream_bytes[i - 1].is_ascii_alphanumeric())
+            && stream_bytes
+                .get(i + 2)
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        {
+            in_bt = false;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+
+        if !in_bt {
+            i += 1;
+            continue;
+        }
+
+        // Changement de police `/f0 18.5 Tf` ou `/F1 12 Tf`
+        if stream_bytes[i] == b'/' {
+            let start = i + 1;
+            let mut end = start;
+            while end < stream_bytes.len() && stream_bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end > start {
+                let name = String::from_utf8_lossy(&stream_bytes[start..end]).to_string();
+                let lookahead_end = (end + 24).min(stream_bytes.len());
+                let ahead = &stream_bytes[end..lookahead_end];
+                if find_subslice(ahead, b"Tf").is_some() {
+                    current_font = Some(name);
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        // Chaîne littérale PDF `(...)` (utilisée par Typst et les PDF ASCII standard)
+        if stream_bytes[i] == b'(' {
+            let (decoded, next_i) = decode_pdf_literal_bytes(stream_bytes, i + 1);
+            let cmap = current_font.as_deref().and_then(|f| font_cmaps.get(f));
+            out.push_str(&decode_glyph_bytes(&decoded, cmap));
+            i = next_i;
+            continue;
+        }
+
+        // Chaîne hexadécimale `<00010002>` (hors dictionnaire `<<`)
+        if stream_bytes[i] == b'<' && stream_bytes.get(i + 1) != Some(&b'<') {
+            let start = i + 1;
+            let mut end = start;
+            while end < stream_bytes.len() && stream_bytes[end] != b'>' {
+                end += 1;
+            }
+            if end < stream_bytes.len() {
+                let hex_str = String::from_utf8_lossy(&stream_bytes[start..end]);
+                let clean: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if clean.len() >= 2 && clean.len().is_multiple_of(2) {
+                    let bytes: Vec<u8> = (0..clean.len())
+                        .step_by(2)
+                        .filter_map(|k| u8::from_str_radix(&clean[k..k + 2], 16).ok())
+                        .collect();
+                    let cmap = current_font.as_deref().and_then(|f| font_cmaps.get(f));
+                    out.push_str(&decode_glyph_bytes(&bytes, cmap));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+/// Extrait le texte lisible ATS d'un fichier PDF (supporte les flux FlateDecode + ToUnicode
+/// générés par Typst ainsi que les flux texte PDF non compressés).
+pub fn extract_pdf_text(raw: &[u8]) -> String {
+    // Indexation de tous les objets `N 0 obj ... endobj` directement en octets (indices exacts sur `raw`)
+    static RE_OBJ_HDR: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    let re_obj_hdr = RE_OBJ_HDR.get_or_init(|| {
+        regex::bytes::Regex::new(r"(?m)(?:^|\s)(\d+)\s+0\s+obj\b").expect("regex obj")
+    });
+
+    let mut objects: Vec<(usize, &[u8])> = Vec::new();
+    let matches: Vec<(usize, usize, usize)> = re_obj_hdr
+        .captures_iter(raw)
+        .filter_map(|cap| {
+            let full = cap.get(0)?;
+            let id = std::str::from_utf8(cap.get(1)?.as_bytes())
+                .ok()?
+                .parse::<usize>()
+                .ok()?;
+            Some((id, full.end(), full.start()))
+        })
+        .collect();
+
+    for (idx, &(obj_id, body_start, _)) in matches.iter().enumerate() {
+        let search_end = matches
+            .get(idx + 1)
+            .map(|m| m.2)
+            .unwrap_or(raw.len())
+            .min(raw.len());
+        let slice = &raw[body_start..search_end];
+        let body = if let Some(end_pos) = find_subslice(slice, b"endobj") {
+            &slice[..end_pos]
+        } else {
+            slice
+        };
+        objects.push((obj_id, body));
+    }
+
+    // 1. Parse toutes les tables ToUnicode CMap
+    let mut cmap_by_obj: HashMap<usize, HashMap<u16, String>> = HashMap::new();
+    for &(obj_id, body) in &objects {
+        if let Some(stream) = extract_stream_bytes(body) {
+            let as_str = String::from_utf8_lossy(&stream);
+            if as_str.contains("begincmap") {
+                let parsed = parse_tounicode_cmap(&as_str);
+                if !parsed.is_empty() {
+                    cmap_by_obj.insert(obj_id, parsed);
+                }
+            }
+        }
+    }
+
+    // 2. Relie objet Police -> objet ToUnicode
+    static RE_TOUNICODE: OnceLock<Regex> = OnceLock::new();
+    let re_tounicode =
+        RE_TOUNICODE.get_or_init(|| Regex::new(r"/ToUnicode\s+(\d+)\s+0\s+R").expect("regex"));
+    let mut cmap_by_font_obj: HashMap<usize, HashMap<u16, String>> = HashMap::new();
+    for &(obj_id, body) in &objects {
+        let body_str: String = body.iter().map(|&b| b as char).collect();
+        if let Some(cap) = re_tounicode.captures(&body_str)
+            && let Some(cmap_id) = cap.get(1).and_then(|m| m.as_str().parse::<usize>().ok())
+            && let Some(cmap) = cmap_by_obj.get(&cmap_id)
+        {
+            cmap_by_font_obj.insert(obj_id, cmap.clone());
+        }
+    }
+
+    // 3. Relie nom de police dans les ressources (`/f0`, `/F1`...) -> table ToUnicode
+    static RE_FONT_REF: OnceLock<Regex> = OnceLock::new();
+    let re_font_ref = RE_FONT_REF
+        .get_or_init(|| Regex::new(r"/([A-Za-z][A-Za-z0-9]*)\s+(\d+)\s+0\s+R").expect("regex"));
+    let mut cmap_by_font_name: HashMap<String, HashMap<u16, String>> = HashMap::new();
+    for &(_, body) in &objects {
+        let body_str: String = body.iter().map(|&b| b as char).collect();
+        if !body_str.contains("/Font") {
+            continue;
+        }
+        for cap in re_font_ref.captures_iter(&body_str) {
+            if let (Some(fname), Some(fobj)) = (
+                cap.get(1).map(|m| m.as_str()),
+                cap.get(2).and_then(|m| m.as_str().parse::<usize>().ok()),
+            ) && let Some(cmap) = cmap_by_font_obj.get(&fobj)
+            {
+                cmap_by_font_name.insert(fname.to_string(), cmap.clone());
+            }
+        }
+    }
+
+    // 4. Extrait le texte de tous les flux de contenu contenant `BT ... ET`
+    let mut full_text = String::new();
+    for &(_, body) in &objects {
+        if let Some(stream) = extract_stream_bytes(body)
+            && find_subslice(&stream, b"BT").is_some()
+            && find_subslice(&stream, b"ET").is_some()
+        {
+            let chunk = extract_text_from_content_stream(&stream, &cmap_by_font_name);
+            if !chunk.trim().is_empty() {
+                if !full_text.is_empty() {
+                    full_text.push('\n');
+                }
+                full_text.push_str(chunk.trim());
+            }
+        }
+    }
+
+    full_text
+}
+
+/// Validation structurelle complète d'un PDF compilé par Typst :
+/// - En-tête magique `%PDF-` et marqueur de fin `%%EOF`
+/// - Taille minimale en octets
+/// - Nombre de pages réel (`1..=max_pages`, détection de débordement)
+/// - Texte extractible lisible ATS (`>= min_text_chars`)
+/// - Présence des rubriques attendues (`expected_headings`, comparaison normalisée sans casse/accent)
+pub fn inspect_pdf_file(
+    path: &Path,
+    min_bytes: u64,
+    max_pages: usize,
+    min_text_chars: usize,
+    expected_headings: &[&str],
+) -> Result<PdfInspection, String> {
+    let meta = fs::metadata(path)
+        .map_err(|_| format!("PDF introuvable ou inaccessible : {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Le chemin n'est pas un fichier : {}",
+            path.display()
+        ));
+    }
+    let size_bytes = meta.len();
+    if size_bytes < min_bytes {
+        return Err(format!(
+            "PDF trop petit ({} octets < {} octets minimum).",
+            size_bytes, min_bytes
+        ));
+    }
+
+    let raw =
+        fs::read(path).map_err(|_| format!("Impossible de lire le PDF : {}", path.display()))?;
+    if !raw.starts_with(b"%PDF-") {
+        return Err("Fichier invalide : en-tête magique %PDF- absent.".to_string());
+    }
+    if find_subslice(&raw, b"%%EOF").is_none() {
+        return Err("PDF tronqué ou corrompu : marqueur %%EOF absent.".to_string());
+    }
+
+    let raw_latin1: String = raw.iter().map(|&b| b as char).collect();
+    let page_count = count_pdf_pages(&raw_latin1);
+    if page_count == 0 {
+        return Err("PDF invalide : aucune page détectée (0 page).".to_string());
+    }
+    if page_count > max_pages {
+        return Err(format!(
+            "Débordement de mise en page détecté : {} page(s) > maximum autorisé ({} page(s)).",
+            page_count, max_pages
+        ));
+    }
+
+    let extracted_text = extract_pdf_text(&raw);
+    let non_ws_chars = extracted_text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    if non_ws_chars < min_text_chars {
+        return Err(format!(
+            "Lisibilité ATS insuffisante : seulement {} caractère(s) extractible(s) (< {} minimum).",
+            non_ws_chars, min_text_chars
+        ));
+    }
+
+    let norm_extracted = normalize_cmp(&extracted_text);
+    let mut missing = Vec::new();
+    for &heading in expected_headings {
+        let norm_h = normalize_cmp(heading);
+        if !norm_h.is_empty() && !norm_extracted.contains(&norm_h) {
+            missing.push(heading.to_string());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "Rubrique(s) attendue(s) absente(s) du texte ATS extrait : {}",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(PdfInspection {
+        size_bytes,
+        page_count,
+        extracted_text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_gen::{ExperienceItem, IdentiteData};
+    use std::env;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn load_example_master() -> CvData {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("contexte")
+            .join("cv_master.example.json");
+        let raw = fs::read_to_string(&path).expect("lecture cv_master.example.json");
+        serde_json::from_str(&raw).expect("parse cv_master.example.json")
+    }
+
+    fn temp_pdf_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("horloge valide")
+            .as_nanos();
+        env::temp_dir().join(format!("job_agent_pdf_test_{}_{}.pdf", tag, nanos))
+    }
+
+    /// Construit un PDF minimaliste mais structurellement valide (N pages, texte ASCII extractible).
+    fn build_synthetic_pdf(page_count: usize, text_lines: &[&str]) -> Vec<u8> {
+        let mut content = String::from("BT /F1 11 Tf 50 750 Td ");
+        for line in text_lines {
+            let escaped = line
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            content.push_str(&format!("({}) Tj 0 -16 Td ", escaped));
+        }
+        content.push_str("ET");
+
+        let mut kids = String::new();
+        let mut page_objs = String::new();
+        for p in 0..page_count {
+            let obj_id = 4 + p;
+            kids.push_str(&format!("{} 0 R ", obj_id));
+            page_objs.push_str(&format!(
+                "{id} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents {c} 0 R >>\nendobj\n",
+                id = obj_id,
+                c = 4 + page_count
+            ));
+        }
+        let content_id = 4 + page_count;
+
+        let pdf = format!(
+            "%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [ {kids}] /Count {page_count} >>\nendobj\n\
+3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n\
+{page_objs}\
+{content_id} 0 obj\n<< /Length {len} >>\nstream\n{content}\nendstream\nendobj\n\
+%%EOF\n",
+            kids = kids,
+            page_count = page_count,
+            page_objs = page_objs,
+            content_id = content_id,
+            len = content.len(),
+            content = content
+        );
+        pdf.into_bytes()
+    }
+
+    #[test]
+    fn rejects_cv_with_unsourced_cert_skill_or_experience() {
+        let master = load_example_master();
+
+        // 1. CV strictement conforme à cv_master.example.json -> valide
+        let clean_report = validate_cv_against_master(&master, &master);
+        assert!(
+            clean_report.is_valid(),
+            "CV maître doit être valide : {:?}",
+            clean_report.violations
+        );
+
+        // 2. Ajout d'une certification non sourcée (CISSP / Security+) dans le résumé
+        let mut with_cert = master.clone();
+        with_cert.resume = "Professionnel visant CISSP et titulaire Security+.".to_string();
+        let cert_report = validate_cv_against_master(&with_cert, &master);
+        assert!(!cert_report.is_valid());
+        assert!(cert_report.summary().contains("CISSP"));
+        assert!(cert_report.summary().contains("Security+"));
+
+        // 3. Ajout d'une compétence et d'un employeur absents de cv_master.example.json
+        let mut with_fake_exp = master.clone();
+        with_fake_exp.competences[0]
+            .elements
+            .push("Kubernetes Production".to_string());
+        with_fake_exp.experiences.push(ExperienceItem {
+            poste: "Architecte Sécurité Senior".to_string(),
+            entreprise: "Entreprise Inventée Inc.".to_string(),
+            dates: "2019 - 2021".to_string(),
+            lieu: "Montréal".to_string(),
+            puces: vec!["Pilotage SOC global".to_string()],
+        });
+        let exp_report = validate_cv_against_master(&with_fake_exp, &master);
+        assert!(!exp_report.is_valid());
+        assert!(exp_report.summary().contains("Kubernetes Production"));
+        assert!(exp_report.summary().contains("Entreprise Inventée Inc."));
+    }
+
+    #[test]
+    fn rejects_letter_with_unsourced_cert_or_fabricated_employer() {
+        let master = load_example_master();
+
+        let valid_letter = LettreData {
+            langue: "fr".to_string(),
+            identite: master.identite.clone(),
+            date: "09/12/2026".to_string(),
+            destinataire: "Équipe de recrutement".to_string(),
+            entreprise: "NordSecure Conseil".to_string(),
+            lieu_entreprise: "Longueuil, QC".to_string(),
+            objet: "Candidature au poste d'Analyste sécurité junior".to_string(),
+            salutation: "Madame, Monsieur,".to_string(),
+            paragraphes: vec![
+                "Je soumets ma candidature au poste d'Analyste sécurité junior chez NordSecure Conseil.".to_string(),
+                "Mon parcours chez Nom de l'entreprise m'a permis d'appliquer Compétence A et Outil C au quotidien.".to_string(),
+                "Je reste disponible pour un entretien afin de détailler ma contribution.".to_string(),
+            ],
+            formule_politesse: "Veuillez agréer mes salutations distinguées.".to_string(),
+        };
+        let ok_rep = validate_letter_against_master(&valid_letter, &master, "NordSecure Conseil");
+        assert!(
+            ok_rep.is_valid(),
+            "Lettre conforme attendue valide : {:?}",
+            ok_rep.violations
+        );
+
+        // Lettre reproduisant la dérive observée sur Qwen 8B (extrapolation CISSP/Security+ + employeur fictif)
+        let mut drifted = valid_letter.clone();
+        drifted.paragraphes[1] =
+            "En 2018, j'ai travaillé chez MegaCorp Inventée et je vise actuellement CISSP et Security+."
+                .to_string();
+        let bad_rep = validate_letter_against_master(&drifted, &master, "NordSecure Conseil");
+        assert!(!bad_rep.is_valid());
+        let summary = bad_rep.summary();
+        assert!(summary.contains("CISSP"));
+        assert!(summary.contains("Security+"));
+        assert!(summary.contains("2018"));
+        assert!(summary.contains("MegaCorp Inventée"));
+
+        // Identité modifiée -> rejetée
+        let mut wrong_id = valid_letter;
+        wrong_id.identite = IdentiteData {
+            nom: "Autre Candidat".to_string(),
+            ..master.identite.clone()
+        };
+        assert!(
+            !validate_letter_against_master(&wrong_id, &master, "NordSecure Conseil").is_valid()
+        );
+    }
+
+    #[test]
+    fn pdf_structural_validation_accepts_valid_and_rejects_corrupt_or_overflow() {
+        // 1. PDF conforme 1 page avec rubriques attendues
+        let valid_path = temp_pdf_path("valid");
+        let valid_bytes = build_synthetic_pdf(
+            1,
+            &[
+                "RESUME PROFESSIONNEL",
+                "COMPETENCES TECHNIQUES",
+                "EXPERIENCE PROFESSIONNELLE",
+                "FORMATION",
+                "Prenom Nom - Analyse de securite TI et gestion des acces.",
+            ],
+        );
+        fs::write(&valid_path, &valid_bytes).expect("écriture pdf valide");
+        let inspected = inspect_pdf_file(
+            &valid_path,
+            100,
+            2,
+            40,
+            &[
+                "RÉSUMÉ PROFESSIONNEL",
+                "COMPÉTENCES TECHNIQUES",
+                "EXPÉRIENCE PROFESSIONNELLE",
+                "FORMATION",
+            ],
+        )
+        .expect("PDF valide doit passer l'inspection");
+        assert_eq!(inspected.page_count, 1);
+        let _ = fs::remove_file(&valid_path);
+
+        // 2. PDF en débordement (3 pages pour un CV plafonné à 2 pages)
+        let overflow_path = temp_pdf_path("overflow");
+        let overflow_bytes = build_synthetic_pdf(
+            3,
+            &[
+                "RESUME PROFESSIONNEL",
+                "COMPETENCES TECHNIQUES",
+                "EXPERIENCE PROFESSIONNELLE",
+                "FORMATION",
+            ],
+        );
+        fs::write(&overflow_path, &overflow_bytes).expect("écriture pdf débordement");
+        let overflow_err =
+            inspect_pdf_file(&overflow_path, 100, 2, 20, &["FORMATION"]).unwrap_err();
+        assert!(overflow_err.contains("Débordement"));
+        let _ = fs::remove_file(&overflow_path);
+
+        // 3. PDF vide / sans texte extractible ATS
+        let blank_path = temp_pdf_path("blank");
+        let blank_bytes = build_synthetic_pdf(1, &[""]);
+        fs::write(&blank_path, &blank_bytes).expect("écriture pdf vide");
+        let blank_err = inspect_pdf_file(&blank_path, 100, 2, 20, &[]).unwrap_err();
+        assert!(blank_err.contains("Lisibilité ATS"));
+        let _ = fs::remove_file(&blank_path);
+
+        // 4. Fichier corrompu (sans %%EOF)
+        let corrupt_path = temp_pdf_path("corrupt");
+        fs::write(&corrupt_path, b"%PDF-1.7\n1 0 obj\n<< >>\nendobj\n").expect("écriture corrompu");
+        let corrupt_err = inspect_pdf_file(&corrupt_path, 10, 2, 1, &[]).unwrap_err();
+        assert!(corrupt_err.contains("%%EOF"));
+        let _ = fs::remove_file(&corrupt_path);
+    }
+
+    #[test]
+    fn typst_compiled_example_cv_passes_ats_structural_inspection() {
+        let typst_ok = Command::new("typst")
+            .arg("--version")
+            .creation_flags(0x08000000)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !typst_ok {
+            return;
+        }
+
+        let job_agent_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out_pdf = temp_pdf_path("typst_real");
+        let status = Command::new("typst")
+            .args([
+                "compile",
+                "--root",
+                &job_agent_dir.to_string_lossy(),
+                "--input",
+                "data=/contexte/cv_master.example.json",
+                &job_agent_dir.join("templates/cv.typ").to_string_lossy(),
+                &out_pdf.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000)
+            .status()
+            .expect("lancement typst");
+        assert!(status.success(), "typst compile doit réussir sur le modèle");
+
+        let inspection = inspect_pdf_file(
+            &out_pdf,
+            25_000,
+            2,
+            100,
+            &[
+                "RÉSUMÉ PROFESSIONNEL",
+                "COMPÉTENCES TECHNIQUES",
+                "EXPÉRIENCE PROFESSIONNELLE",
+                "FORMATION",
+            ],
+        )
+        .expect("CV Typst compilé doit passer l'inspection ATS complète");
+        assert_eq!(inspection.page_count, 1);
+        assert!(inspection.size_bytes >= 25_000);
+        assert!(inspection.extracted_text.contains("FORMATION"));
+
+        let _ = fs::remove_file(&out_pdf);
+    }
+}

@@ -1,0 +1,53 @@
+name: Rust Workspace CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, Clippy, Build & Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt --check)
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace (cargo clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check workspace compilation
+        run: cargo check --workspace
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+  audit:
+    name: Dependency Security Audit (Cargo.lock)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit Cargo.lock advisories (rustsec/audit-check)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ github.token }}

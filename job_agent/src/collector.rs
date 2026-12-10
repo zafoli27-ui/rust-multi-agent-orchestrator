@@ -10,6 +10,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -26,7 +27,11 @@ pub struct RawJob {
 }
 
 fn clean_html(input: &str) -> String {
-    let re_tags = Regex::new(r"<[^>]+>").expect("regex valide");
+    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
+    static RE_WS: OnceLock<Regex> = OnceLock::new();
+    let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>").expect("regex valide"));
+    let re_ws = RE_WS.get_or_init(|| Regex::new(r"\s+").expect("regex valide"));
+
     let without_tags = re_tags.replace_all(input, " ");
     let decoded = without_tags
         .replace("&amp;", "&")
@@ -36,7 +41,6 @@ fn clean_html(input: &str) -> String {
         .replace("&#39;", "'")
         .replace("&rsquo;", "'")
         .replace("&nbsp;", " ");
-    let re_ws = Regex::new(r"\s+").expect("regex valide");
     re_ws.replace_all(&decoded, " ").trim().to_string()
 }
 
@@ -139,13 +143,48 @@ pub fn is_location_allowed(lieu: &str, titre: &str, description: &str) -> bool {
         || desc_l.contains("full remote");
 
     let outside_cities_provinces = [
-        "(on)", "(sk)", "(ab)", "(bc)", "(mb)", "(nb)", "(ns)", "(nl)", "(pe)",
-        "ontario", "saskatchewan", "alberta", "british columbia", "colombie-britannique",
-        "manitoba", "toronto", "markham", "north york", "mississauga", "brampton",
-        "ottawa", "waterloo", "regina", "saskatoon", "calgary", "edmonton",
-        "vancouver", "victoria", "winnipeg", "halifax", "berthierville",
-        "gatineau", "sherbrooke", "trois-rivières", "saguenay", "lévis", "levis",
-        "rimouski", "drummondville", "granby", "victoriaville", "shawinigan",
+        "(on)",
+        "(sk)",
+        "(ab)",
+        "(bc)",
+        "(mb)",
+        "(nb)",
+        "(ns)",
+        "(nl)",
+        "(pe)",
+        "ontario",
+        "saskatchewan",
+        "alberta",
+        "british columbia",
+        "colombie-britannique",
+        "manitoba",
+        "toronto",
+        "markham",
+        "north york",
+        "mississauga",
+        "brampton",
+        "ottawa",
+        "waterloo",
+        "regina",
+        "saskatoon",
+        "calgary",
+        "edmonton",
+        "vancouver",
+        "victoria",
+        "winnipeg",
+        "halifax",
+        "berthierville",
+        "gatineau",
+        "sherbrooke",
+        "trois-rivières",
+        "saguenay",
+        "lévis",
+        "levis",
+        "rimouski",
+        "drummondville",
+        "granby",
+        "victoriaville",
+        "shawinigan",
     ];
     if outside_cities_provinces.iter().any(|m| loc.contains(m)) {
         return false;
@@ -302,7 +341,10 @@ pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
                 }
             }
             Err(e) => {
-                eprintln!("[collect] Guichet-Emplois QC ('{}') indisponible : {}", query, e);
+                eprintln!(
+                    "[collect] Guichet-Emplois QC ('{}') indisponible : {}",
+                    query, e
+                );
             }
         }
     }
@@ -329,25 +371,26 @@ pub async fn collect_jobs(ctx: &CandidateContext) -> Vec<RawJob> {
     }
 
     // 3. Adzuna Canada API (optionnel si ADZUNA_APP_ID & ADZUNA_APP_KEY présents dans .env)
-    if let (Ok(app_id), Ok(app_key)) = (env::var("ADZUNA_APP_ID"), env::var("ADZUNA_APP_KEY")) {
-        if !app_id.trim().is_empty() && !app_key.trim().is_empty() {
-            for query in ctx.search_queries.iter().take(4) {
-                match fetch_adzuna_canada(&client, &app_id, &app_key, query).await {
-                    Ok(jobs) => {
-                        println!(
-                            "[collect] Adzuna CA ('{}') : {} offre(s) retenue(s)",
-                            query,
-                            jobs.len()
-                        );
-                        for job in jobs {
-                            if seen_ids.insert(job.id.clone()) {
-                                all_jobs.push(job);
-                            }
+    if let (Ok(app_id), Ok(app_key)) = (env::var("ADZUNA_APP_ID"), env::var("ADZUNA_APP_KEY"))
+        && !app_id.trim().is_empty()
+        && !app_key.trim().is_empty()
+    {
+        for query in ctx.search_queries.iter().take(4) {
+            match fetch_adzuna_canada(&client, &app_id, &app_key, query).await {
+                Ok(jobs) => {
+                    println!(
+                        "[collect] Adzuna CA ('{}') : {} offre(s) retenue(s)",
+                        query,
+                        jobs.len()
+                    );
+                    for job in jobs {
+                        if seen_ids.insert(job.id.clone()) {
+                            all_jobs.push(job);
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[collect] Adzuna CA ('{}') erreur : {}", query, e);
-                    }
+                }
+                Err(e) => {
+                    eprintln!("[collect] Adzuna CA ('{}') erreur : {}", query, e);
                 }
             }
         }
@@ -393,18 +436,32 @@ async fn fetch_guichet_emplois_qc(client: &Client, query: &str) -> Result<Vec<Ra
     }
 
     let html = resp.text().await.map_err(|e| e.to_string())?;
-    let re_article = Regex::new(r#"(?s)<article[^>]*id="article-(\d+)"[^>]*>(.*?)</article>"#)
-        .expect("regex valide");
-    let re_title = Regex::new(r#"(?s)<span class="noctitle"[^>]*>(.*?)</span>"#)
-        .expect("regex valide");
-    let re_business = Regex::new(r#"(?s)<li class="business"[^>]*>(.*?)</li>"#)
-        .expect("regex valide");
-    let re_location = Regex::new(r#"(?s)<li class="location"[^>]*>(.*?)</li>"#)
-        .expect("regex valide");
-    let re_salary = Regex::new(r#"(?s)<li class="salary"[^>]*>(.*?)</li>"#)
-        .expect("regex valide");
-    let re_date = Regex::new(r#"(?s)<li class="date"[^>]*>(.*?)</li>"#)
-        .expect("regex valide");
+    static RE_ARTICLE: OnceLock<Regex> = OnceLock::new();
+    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
+    static RE_BUSINESS: OnceLock<Regex> = OnceLock::new();
+    static RE_LOCATION: OnceLock<Regex> = OnceLock::new();
+    static RE_SALARY: OnceLock<Regex> = OnceLock::new();
+    static RE_DATE: OnceLock<Regex> = OnceLock::new();
+
+    let re_article = RE_ARTICLE.get_or_init(|| {
+        Regex::new(r#"(?s)<article[^>]*id="article-(\d+)"[^>]*>(.*?)</article>"#)
+            .expect("regex valide")
+    });
+    let re_title = RE_TITLE.get_or_init(|| {
+        Regex::new(r#"(?s)<span class="noctitle"[^>]*>(.*?)</span>"#).expect("regex valide")
+    });
+    let re_business = RE_BUSINESS.get_or_init(|| {
+        Regex::new(r#"(?s)<li class="business"[^>]*>(.*?)</li>"#).expect("regex valide")
+    });
+    let re_location = RE_LOCATION.get_or_init(|| {
+        Regex::new(r#"(?s)<li class="location"[^>]*>(.*?)</li>"#).expect("regex valide")
+    });
+    let re_salary = RE_SALARY.get_or_init(|| {
+        Regex::new(r#"(?s)<li class="salary"[^>]*>(.*?)</li>"#).expect("regex valide")
+    });
+    let re_date = RE_DATE.get_or_init(|| {
+        Regex::new(r#"(?s)<li class="date"[^>]*>(.*?)</li>"#).expect("regex valide")
+    });
 
     let mut jobs = Vec::new();
     for cap in re_article.captures_iter(&html).take(25) {
@@ -575,25 +632,46 @@ pub async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJ
     }
 
     let html = resp.text().await.map_err(|e| e.to_string())?;
-    let re_card = Regex::new(
-        r#"(?s)<header class="[^"]*v2-se-card__head">(.*?)</header>(.*?)<li class="list__item v2-se-card__meta__item v2-se-card__meta__item--fav">"#,
-    )
-    .expect("regex valide");
-    let re_title_anchor =
+    static RE_CARD: OnceLock<Regex> = OnceLock::new();
+    static RE_TITLE_ANCHOR: OnceLock<Regex> = OnceLock::new();
+    static RE_HREF: OnceLock<Regex> = OnceLock::new();
+    static RE_PARTNER: OnceLock<Regex> = OnceLock::new();
+    static RE_COMPANY: OnceLock<Regex> = OnceLock::new();
+    static RE_DESC: OnceLock<Regex> = OnceLock::new();
+    static RE_SALARY: OnceLock<Regex> = OnceLock::new();
+    static RE_POS: OnceLock<Regex> = OnceLock::new();
+    static RE_TIME: OnceLock<Regex> = OnceLock::new();
+
+    let re_card = RE_CARD.get_or_init(|| {
+        Regex::new(
+            r#"(?s)<header class="[^"]*v2-se-card__head">(.*?)</header>(.*?)<li class="list__item v2-se-card__meta__item v2-se-card__meta__item--fav">"#,
+        )
+        .expect("regex valide")
+    });
+    let re_title_anchor = RE_TITLE_ANCHOR.get_or_init(|| {
         Regex::new(r#"(?s)<h2 class="v2-se-card__title[^"]*">\s*<a([^>]*)>(.*?)</a>"#)
-            .expect("regex valide");
-    let re_href = Regex::new(r#"href="([^"]*)""#).expect("regex valide");
-    let re_partner =
-        Regex::new(r#"data-partner-redirect-link="([^"]*)""#).expect("regex valide");
-    let re_company = Regex::new(r#"(?s)<h3 class="v2-se-card__company"[^>]*>(.*?)</h3>"#)
-        .expect("regex valide");
-    let re_desc = Regex::new(r#"(?s)<p class="v2-se-card__desc[^"]*">(.*?)</p>"#)
-        .expect("regex valide");
-    let re_salary = Regex::new(r#"(?s)icon--information--money"></span>\s*<p[^>]*>(.*?)</p>"#)
-        .expect("regex valide");
-    let re_pos = Regex::new(r#"(?s)icon--information--position"></span>\s*<p[^>]*>(.*?)</p>"#)
-        .expect("regex valide");
-    let re_time = Regex::new(r#"<time[^>]*datetime="([^"]+)""#).expect("regex valide");
+            .expect("regex valide")
+    });
+    let re_href = RE_HREF.get_or_init(|| Regex::new(r#"href="([^"]*)""#).expect("regex valide"));
+    let re_partner = RE_PARTNER.get_or_init(|| {
+        Regex::new(r#"data-partner-redirect-link="([^"]*)""#).expect("regex valide")
+    });
+    let re_company = RE_COMPANY.get_or_init(|| {
+        Regex::new(r#"(?s)<h3 class="v2-se-card__company"[^>]*>(.*?)</h3>"#).expect("regex valide")
+    });
+    let re_desc = RE_DESC.get_or_init(|| {
+        Regex::new(r#"(?s)<p class="v2-se-card__desc[^"]*">(.*?)</p>"#).expect("regex valide")
+    });
+    let re_salary = RE_SALARY.get_or_init(|| {
+        Regex::new(r#"(?s)icon--information--money"></span>\s*<p[^>]*>(.*?)</p>"#)
+            .expect("regex valide")
+    });
+    let re_pos = RE_POS.get_or_init(|| {
+        Regex::new(r#"(?s)icon--information--position"></span>\s*<p[^>]*>(.*?)</p>"#)
+            .expect("regex valide")
+    });
+    let re_time = RE_TIME
+        .get_or_init(|| Regex::new(r#"<time[^>]*datetime="([^"]+)""#).expect("regex valide"));
 
     let mut jobs = Vec::new();
     for cap in re_card.captures_iter(&html).take(25) {
@@ -654,7 +732,10 @@ pub async fn fetch_jobillico_qc(client: &Client, query: &str) -> Result<Vec<RawJ
             .unwrap_or_else(|| "Inconnue".to_string());
 
         let description = if desc_snippet.is_empty() {
-            format!("Poste : {} | Entreprise : {} | Lieu : {}", title, company, location)
+            format!(
+                "Poste : {} | Entreprise : {} | Lieu : {}",
+                title, company, location
+            )
         } else {
             desc_snippet
         };
@@ -723,12 +804,13 @@ async fn fetch_adzuna_canada(
                 .unwrap_or("Canada")
                 .trim()
                 .to_string();
-            let url = item["redirect_url"].as_str().unwrap_or("").trim().to_string();
-            let description = clean_html(item["description"].as_str().unwrap_or(""));
-            let published_at = item["created"]
+            let url = item["redirect_url"]
                 .as_str()
-                .unwrap_or("Inconnue")
+                .unwrap_or("")
+                .trim()
                 .to_string();
+            let description = clean_html(item["description"].as_str().unwrap_or(""));
+            let published_at = item["created"].as_str().unwrap_or("Inconnue").to_string();
 
             let salary = match (item["salary_min"].as_f64(), item["salary_max"].as_f64()) {
                 (Some(min), Some(max)) => format!("{:.0} - {:.0} CAD", min, max),
