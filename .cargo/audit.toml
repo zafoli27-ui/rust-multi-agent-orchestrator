@@ -1,0 +1,10 @@
+# Configuration cargo-audit (workspace C:\Agents)
+# Règle stricte : ne jamais ignorer une vulnérabilité de sécurité exploitable.
+
+[advisories]
+ignore = [
+    # chrono 0.4.45 — avis `unmaintained` sans CVE ni version corrigée disponible en amont.
+    # Usage limité au formatage d'horodatages locaux/UTC dans `watchdog_bot` et `job_agent`
+    # (aucun parsing de dates externes non fiables). Migration future envisagée vers `jiff` ou `time`.
+    "RUSTSEC-2026-0543",
+]

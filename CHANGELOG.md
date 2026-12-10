@@ -6,6 +6,13 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Correctifs Sécurité Dépendances & CI
+- **Résolution des avis RustSec dans `Cargo.lock` & `job_agent/Cargo.toml`** :
+  - `rusqlite` `0.32.1 -> 0.43.0` (`libsqlite3-sys` `0.30.1 -> 0.40.0`) : corrige `RUSTSEC-2026-0459` (`CVE-2026-119375`, gravité moyenne 6.8).
+  - `serde_json` `1.0.156 -> 1.0.157` : corrige `RUSTSEC-2026-0649` et `RUSTSEC-2026-0650`.
+  - `serde` / `serde_core` / `serde_derive` `1.0.229 -> 1.0.230` : remplace les versions `yanked`.
+- **Configuration d'audit (`.cargo/audit.toml`, `.github/workflows/ci.yml`)** : ajout de `.cargo/audit.toml` et de `ignore: RUSTSEC-2026-0543` (`chrono 0.4.45` `unmaintained`, sans CVE ni correctif amont, utilisé uniquement pour le formatage d'horodatages) ; ajout de `checks: write` uniquement sur le job `audit` afin que `rustsec/audit-check@v2` puisse publier ses annotations GitHub Checks sans erreur `Resource not accessible by integration`.
+
 ### Validation Factuelle, PDF ATS & Documentation Portfolio (Lots P2 & P3 — branche `feat/hardening-skills-portfolio`)
 - **Contrôle factuel déterministe (`job_agent/src/cv_validator.rs`)** : comparaison systématique des CV et lettres générés contre `cv_master.json` (compétences, employeurs, intitulés, diplômes, dates, certifications non sourcées comme `CISSP`/`Security+`, années ou employeurs inventés) avec rejet automatique et repli vérifié avant compilation Typst.
 - **Validation structurelle post-compilation Typst** : inspection pure-Rust (`flate2` backend `miniz_oxide`, zéro dépendance C) vérifiant `%PDF-`, `%%EOF`, le nombre réel de pages avec détection de débordement (`<= 2` pages CV, `<= 1` page lettre), l'extraction du texte ATS (flux `FlateDecode` + tables `ToUnicode` CMap) et la présence des rubriques attendues.

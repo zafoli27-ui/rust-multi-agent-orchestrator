@@ -43,6 +43,9 @@ jobs:
   audit:
     name: Dependency Security Audit (Cargo.lock)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,3 +54,6 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ github.token }}
+          # Seul l'avis `unmaintained` sur chrono (sans CVE ni correctif amont) est ignoré ;
+          # voir .cargo/audit.toml pour la justification technique complète.
+          ignore: RUSTSEC-2026-0543
