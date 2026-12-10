@@ -32,10 +32,88 @@ use context::CandidateContext;
 use db::{JobDb, JobRecord};
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const OFFER_GEN_DEBOUNCE_SECS: u64 = 10;
+
+/// Verrou anti-double-clic par `offer_id` : empêche deux générations PDF simultanées
+/// (`Mutex<HashSet<i64>>`) ainsi qu'un doublon immédiat issu d'un clic répété dans la file Telegram.
+struct OfferGenerationRegistry {
+    in_flight: Mutex<HashSet<i64>>,
+    last_completed: Mutex<HashMap<i64, Instant>>,
+}
+
+impl OfferGenerationRegistry {
+    fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(HashSet::new()),
+            last_completed: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(
+        &'static self,
+        offer_id: i64,
+        debounce: Duration,
+    ) -> Option<OfferGenerationGuard> {
+        let mut active = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(&offer_id) {
+            return None;
+        }
+        if !debounce.is_zero() {
+            let recent = self
+                .last_completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ts) = recent.get(&offer_id)
+                && ts.elapsed() < debounce
+            {
+                return None;
+            }
+        }
+        active.insert(offer_id);
+        Some(OfferGenerationGuard {
+            registry: self,
+            offer_id,
+            record_completion: !debounce.is_zero(),
+        })
+    }
+}
+
+struct OfferGenerationGuard {
+    registry: &'static OfferGenerationRegistry,
+    offer_id: i64,
+    record_completion: bool,
+}
+
+impl Drop for OfferGenerationGuard {
+    fn drop(&mut self) {
+        if self.record_completion {
+            let mut recent = self
+                .registry
+                .last_completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            recent.insert(self.offer_id, Instant::now());
+        }
+        let mut active = self
+            .registry
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.offer_id);
+    }
+}
+
+fn offer_gen_registry() -> &'static OfferGenerationRegistry {
+    static REGISTRY: OnceLock<OfferGenerationRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(OfferGenerationRegistry::new)
+}
 
 struct ScanSummary {
     collected: usize,
@@ -553,6 +631,23 @@ async fn run_pdf_pipeline_and_notify(
     tg_url: &str,
     chat_id: &str,
 ) {
+    let Some(_gen_guard) =
+        offer_gen_registry().try_acquire(job.row_id, Duration::from_secs(OFFER_GEN_DEBOUNCE_SECS))
+    else {
+        send_tg_message(
+            tg_client,
+            tg_url,
+            chat_id,
+            &format!(
+                "⏳ Génération PDF déjà en cours ou tout juste effectuée pour [#{}] {} (double-clic ignoré).",
+                job.row_id, job.title
+            ),
+            None,
+        )
+        .await;
+        return;
+    };
+
     send_tg_message(
         tg_client,
         tg_url,
@@ -1622,5 +1717,33 @@ mod tests {
         assert!(is_authorized_callback(&cb, 555, Some(777)));
         assert!(!is_authorized_callback(&cb, 555, Some(999)));
         assert!(!is_authorized_callback(&cb, 111, Some(777)));
+    }
+
+    #[test]
+    fn offer_generation_lock_prevents_concurrent_and_rapid_double_clicks() {
+        let reg: &'static OfferGenerationRegistry =
+            Box::leak(Box::new(OfferGenerationRegistry::new()));
+
+        // 1. Verrou en cours : interdit une seconde acquisition concurrente pour le même offer_id
+        let guard1 = reg
+            .try_acquire(53, Duration::ZERO)
+            .expect("première acquisition doit réussir");
+        assert!(reg.try_acquire(53, Duration::ZERO).is_none());
+        // Un autre offer_id reste autorisé en parallèle
+        let guard_other = reg
+            .try_acquire(54, Duration::ZERO)
+            .expect("autre offre autorisée");
+        drop(guard_other);
+        drop(guard1);
+
+        // 2. Après libération (sans debounce), réacquisition possible ; avec debounce, double-clic filtré
+        let guard2 = reg
+            .try_acquire(53, Duration::from_secs(10))
+            .expect("réacquisition avec debounce");
+        drop(guard2);
+        assert!(
+            reg.try_acquire(53, Duration::from_secs(10)).is_none(),
+            "double-clic dans la fenêtre de debounce doit être ignoré"
+        );
     }
 }

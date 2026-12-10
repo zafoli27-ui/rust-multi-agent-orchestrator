@@ -6,6 +6,10 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Correctifs `job_agent` (Validation PDF ATS multi-pages & anti-double-clic)
+- **Décodage PDF Typst multi-pages et rubriques accentuées (`job_agent/src/cv_validator.rs`, `pdf_gen.rs`)** : résolution des tables de polices `/Resources` -> `/Contents` **page par page** (corrige l'écrasement de `/f3` entre la page 1 et la page 2 sur les CV 2 pages qui rendait `RÉSUMÉ PROFESSIONNEL`, `COMPÉTENCES TECHNIQUES` et `EXPÉRIENCE PROFESSIONNELLE` illisibles alors que `FORMATION` en page 2 passait), support complet de `beginbfrange` en tableau `[<...>]`, normalisation des diacritiques combinants (`U+0300..U+036F`) et du `tracking`, acceptation des variantes légitimes FR/EN (`expected_cv_heading_groups`), et ajout d'un test de non-régression compilant réellement un CV Typst français de 2 pages.
+- **Verrou anti-double-clic par offre (`job_agent/src/main.rs`)** : garde RAII `Mutex<HashSet<i64>>` + fenêtre anti-rebond de 10 s empêchant le lancement simultané ou en double d'une génération PDF pour le même `offer_id`.
+
 ### Client Hybride Ollama (RX 7900 XT Primaire + Repli Local ROG)
 - **Nouvelle crate workspace `ollama_client`** : client natif `POST /api/chat` (`stream: false`, `OLLAMA_NUM_CTX=16384`, `OLLAMA_TIMEOUT_SECS=300`, niveau `think` par tâche : `false` + `temperature=0` pour `offer_extraction`/scoring, `"medium"`/`"high"` pour `cv_generation`, `cover_letter` et `chat_bot`).
 - **Sonde `/api/tags` (3 s), verrou inter-processus & bascule automatique** : sonde rapide avant chaque requête, verrou atomique par fichier (`create_new` avec récupération de verrou orphelin) entre `job_agent` et `chat_bot` pour respecter `OLLAMA_NUM_PARALLEL=1` sur la tour RX 7900 XT, et bascule automatique vers `OLLAMA_FALLBACK_URL` (`http://127.0.0.1:11434`, `huihui_ai/qwen3-abliterated:8b`, `num_ctx` plafonné à `8192`) avec journalisation sans exposition d'IP.

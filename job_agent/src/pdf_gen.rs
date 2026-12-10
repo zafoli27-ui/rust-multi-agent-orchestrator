@@ -1057,28 +1057,14 @@ pub async fn generer_cv_pdf(
     let _ = fs::remove_file(&temp_json_path);
     compile_res?;
 
-    // Garde-fou post-compilation complet : %PDF-, %%EOF, <= 2 pages (anti-débordement), texte ATS et rubriques
-    let expected_cv_headings: &[&str] = if analyse.langue == "en" {
-        &[
-            "PROFESSIONAL SUMMARY",
-            "TECHNICAL SKILLS",
-            "PROFESSIONAL EXPERIENCE",
-            "EDUCATION",
-        ]
-    } else {
-        &[
-            "RÉSUMÉ PROFESSIONNEL",
-            "COMPÉTENCES TECHNIQUES",
-            "EXPÉRIENCE PROFESSIONNELLE",
-            "FORMATION",
-        ]
-    };
-    match cv_validator::inspect_pdf_file(
+    // Garde-fou post-compilation complet : %PDF-, %%EOF, <= 2 pages (anti-débordement), texte ATS et rubriques (variantes FR/EN)
+    let expected_cv_groups = cv_validator::expected_cv_heading_groups(&analyse.langue);
+    match cv_validator::inspect_pdf_file_with_groups(
         &output_pdf_path,
         MIN_CV_PDF_BYTES,
         2,
         120,
-        expected_cv_headings,
+        &expected_cv_groups,
     ) {
         Ok(insp) => {
             println!(

@@ -81,13 +81,16 @@ fn normalize_cmp(raw: &str) -> String {
     raw.trim()
         .to_lowercase()
         .chars()
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
         .map(|c| match c {
-            'à' | 'â' | 'ä' => 'a',
+            'à' | 'â' | 'ä' | 'á' | 'ã' | 'å' => 'a',
             'é' | 'è' | 'ê' | 'ë' => 'e',
-            'î' | 'ï' => 'i',
-            'ô' | 'ö' => 'o',
-            'ù' | 'û' | 'ü' => 'u',
+            'î' | 'ï' | 'í' | 'ì' => 'i',
+            'ô' | 'ö' | 'ó' | 'ò' | 'õ' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' => 'u',
             'ç' => 'c',
+            'ñ' => 'n',
+            'ý' | 'ÿ' => 'y',
             '–' | '—' => '-',
             '’' | '‘' => '\'',
             _ => c,
@@ -96,6 +99,65 @@ fn normalize_cmp(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Variantes légitimes (FR/EN) pour une même rubrique ATS attendue dans un CV.
+#[derive(Debug, Clone, Copy)]
+pub struct HeadingGroup<'a> {
+    pub label: &'a str,
+    pub aliases: &'a [&'a str],
+}
+
+/// Rubriques ATS attendues pour un CV selon sa langue (`fr` ou `en`), avec variantes légitimes.
+pub fn expected_cv_heading_groups(langue: &str) -> Vec<HeadingGroup<'static>> {
+    if langue.eq_ignore_ascii_case("en") {
+        vec![
+            HeadingGroup {
+                label: "PROFESSIONAL SUMMARY",
+                aliases: &["PROFESSIONAL SUMMARY", "SUMMARY", "PROFILE"],
+            },
+            HeadingGroup {
+                label: "TECHNICAL SKILLS",
+                aliases: &["TECHNICAL SKILLS", "SKILLS", "CORE COMPETENCIES"],
+            },
+            HeadingGroup {
+                label: "PROFESSIONAL EXPERIENCE",
+                aliases: &["PROFESSIONAL EXPERIENCE", "EXPERIENCE", "WORK EXPERIENCE"],
+            },
+            HeadingGroup {
+                label: "EDUCATION",
+                aliases: &["EDUCATION", "ACADEMIC BACKGROUND"],
+            },
+        ]
+    } else {
+        vec![
+            HeadingGroup {
+                label: "RÉSUMÉ PROFESSIONNEL",
+                aliases: &[
+                    "RÉSUMÉ PROFESSIONNEL",
+                    "PROFIL",
+                    "PROFIL PROFESSIONNEL",
+                    "RÉSUMÉ",
+                ],
+            },
+            HeadingGroup {
+                label: "COMPÉTENCES TECHNIQUES",
+                aliases: &["COMPÉTENCES TECHNIQUES", "COMPÉTENCES"],
+            },
+            HeadingGroup {
+                label: "EXPÉRIENCE PROFESSIONNELLE",
+                aliases: &[
+                    "EXPÉRIENCE PROFESSIONNELLE",
+                    "EXPÉRIENCES PROFESSIONNELLES",
+                    "EXPÉRIENCE",
+                ],
+            },
+            HeadingGroup {
+                label: "FORMATION",
+                aliases: &["FORMATION", "FORMATIONS", "ÉDUCATION"],
+            },
+        ]
+    }
 }
 
 fn master_corpus_lower(master: &CvData) -> String {
@@ -429,25 +491,61 @@ fn parse_tounicode_cmap(cmap_text: &str) -> HashMap<u16, String> {
     static RE_BFRANGE_BLOCK: OnceLock<Regex> = OnceLock::new();
     let re_bfrange_block = RE_BFRANGE_BLOCK
         .get_or_init(|| Regex::new(r"(?s)beginbfrange(.*?)endbfrange").expect("regex bfrange"));
-    static RE_RANGE: OnceLock<Regex> = OnceLock::new();
-    let re_range = RE_RANGE.get_or_init(|| {
+    static RE_RANGE_SCALAR: OnceLock<Regex> = OnceLock::new();
+    let re_range_scalar = RE_RANGE_SCALAR.get_or_init(|| {
         Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").expect("regex range")
     });
+    static RE_RANGE_ARRAY: OnceLock<Regex> = OnceLock::new();
+    let re_range_array = RE_RANGE_ARRAY.get_or_init(|| {
+        Regex::new(r"(?s)<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[(.*?)\]").expect("regex arr range")
+    });
+    static RE_HEX_TOKEN: OnceLock<Regex> = OnceLock::new();
+    let re_hex_token =
+        RE_HEX_TOKEN.get_or_init(|| Regex::new(r"<([0-9A-Fa-f]+)>").expect("regex hex token"));
 
     for block in re_bfrange_block.captures_iter(cmap_text) {
         if let Some(inner) = block.get(1) {
-            for r in re_range.captures_iter(inner.as_str()) {
+            let block_str = inner.as_str();
+            for r in re_range_scalar.captures_iter(block_str) {
                 if let (Some(a), Some(b), Some(dst)) = (r.get(1), r.get(2), r.get(3))
-                    && let (Ok(start), Ok(end), Ok(base)) = (
+                    && let (Ok(start), Ok(end)) = (
                         u16::from_str_radix(a.as_str(), 16),
                         u16::from_str_radix(b.as_str(), 16),
-                        u16::from_str_radix(dst.as_str(), 16),
                     )
                 {
+                    let dst_hex = dst.as_str();
                     let span = end.saturating_sub(start).min(256);
-                    for offset in 0..=span {
-                        if let Some(ch) = char::from_u32((base as u32) + (offset as u32)) {
-                            map.insert(start + offset, ch.to_string());
+                    if let Ok(base) = u32::from_str_radix(dst_hex, 16)
+                        && dst_hex.len() <= 4
+                    {
+                        for offset in 0..=span {
+                            if let Some(ch) = char::from_u32(base + (offset as u32)) {
+                                map.insert(start + offset, ch.to_string());
+                            }
+                        }
+                    } else {
+                        // Séquence UTF-16BE multi-unités (incrémente la dernière unité)
+                        let decoded = decode_utf16be_hex(dst_hex);
+                        if !decoded.is_empty() {
+                            map.insert(start, decoded);
+                        }
+                    }
+                }
+            }
+            for r in re_range_array.captures_iter(block_str) {
+                if let (Some(a), Some(b), Some(arr)) = (r.get(1), r.get(2), r.get(3))
+                    && let (Ok(start), Ok(end)) = (
+                        u16::from_str_radix(a.as_str(), 16),
+                        u16::from_str_radix(b.as_str(), 16),
+                    )
+                {
+                    for (idx, tok) in re_hex_token.captures_iter(arr.as_str()).enumerate() {
+                        let code = start.saturating_add(idx as u16);
+                        if code > end {
+                            break;
+                        }
+                        if let Some(dst) = tok.get(1) {
+                            map.insert(code, decode_utf16be_hex(dst.as_str()));
                         }
                     }
                 }
@@ -732,35 +830,128 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
         }
     }
 
-    // 3. Relie nom de police dans les ressources (`/f0`, `/F1`...) -> table ToUnicode
+    // 3. Parse les dictionnaires `/Font` par objet (indispensable pour les PDF Typst multi-pages,
+    //    où chaque page possède son propre dictionnaire `/Resources N 0 R` réattribuant `/f0`, `/f3`, etc.)
     static RE_FONT_REF: OnceLock<Regex> = OnceLock::new();
     let re_font_ref = RE_FONT_REF
         .get_or_init(|| Regex::new(r"/([A-Za-z][A-Za-z0-9]*)\s+(\d+)\s+0\s+R").expect("regex"));
-    let mut cmap_by_font_name: HashMap<String, HashMap<u16, String>> = HashMap::new();
-    for &(_, body) in &objects {
-        let body_str: String = body.iter().map(|&b| b as char).collect();
+    let parse_font_map = |body_str: &str| -> HashMap<String, HashMap<u16, String>> {
+        let mut m = HashMap::new();
         if !body_str.contains("/Font") {
-            continue;
+            return m;
         }
-        for cap in re_font_ref.captures_iter(&body_str) {
+        for cap in re_font_ref.captures_iter(body_str) {
             if let (Some(fname), Some(fobj)) = (
-                cap.get(1).map(|m| m.as_str()),
-                cap.get(2).and_then(|m| m.as_str().parse::<usize>().ok()),
+                cap.get(1).map(|x| x.as_str()),
+                cap.get(2).and_then(|x| x.as_str().parse::<usize>().ok()),
             ) && let Some(cmap) = cmap_by_font_obj.get(&fobj)
             {
-                cmap_by_font_name.insert(fname.to_string(), cmap.clone());
+                m.insert(fname.to_string(), cmap.clone());
+            }
+        }
+        m
+    };
+
+    let obj_by_id: HashMap<usize, &[u8]> = objects.iter().copied().collect();
+    let mut font_map_by_res_obj: HashMap<usize, HashMap<String, HashMap<u16, String>>> =
+        HashMap::new();
+    let mut global_fallback_fonts: HashMap<String, HashMap<u16, String>> = HashMap::new();
+    for &(obj_id, body) in &objects {
+        let body_str: String = body.iter().map(|&b| b as char).collect();
+        let f_map = parse_font_map(&body_str);
+        if !f_map.is_empty() {
+            for (k, v) in &f_map {
+                global_fallback_fonts
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+            font_map_by_res_obj.insert(obj_id, f_map);
+        }
+    }
+
+    // 4. Associe chaque objet `/Type /Page` à ses propres `/Resources` et flux `/Contents`
+    static RE_IS_PAGE: OnceLock<Regex> = OnceLock::new();
+    let re_is_page = RE_IS_PAGE
+        .get_or_init(|| Regex::new(r"/Type\s*/Page(?:\b|[^sA-Za-z])").expect("regex is_page"));
+    static RE_RES_REF: OnceLock<Regex> = OnceLock::new();
+    let re_res_ref = RE_RES_REF
+        .get_or_init(|| Regex::new(r"/Resources\s+(\d+)\s+0\s+R").expect("regex res ref"));
+    static RE_CONTENTS_SINGLE: OnceLock<Regex> = OnceLock::new();
+    let re_contents_single = RE_CONTENTS_SINGLE
+        .get_or_init(|| Regex::new(r"/Contents\s+(\d+)\s+0\s+R").expect("regex contents single"));
+    static RE_CONTENTS_ARRAY: OnceLock<Regex> = OnceLock::new();
+    let re_contents_array = RE_CONTENTS_ARRAY
+        .get_or_init(|| Regex::new(r"(?s)/Contents\s*\[(.*?)\]").expect("regex contents array"));
+    static RE_OBJ_REF: OnceLock<Regex> = OnceLock::new();
+    let re_obj_ref =
+        RE_OBJ_REF.get_or_init(|| Regex::new(r"(\d+)\s+0\s+R").expect("regex obj ref"));
+
+    let mut full_text = String::new();
+    let mut processed_content_objs: HashSet<usize> = HashSet::new();
+
+    for &(obj_id, body) in &objects {
+        let body_str: String = body.iter().map(|&b| b as char).collect();
+        if !re_is_page.is_match(&body_str) {
+            continue;
+        }
+
+        // Résout la table de polices spécifique à cette page (référence `/Resources N 0 R` ou inline)
+        let page_fonts: &HashMap<String, HashMap<u16, String>> = if let Some(res_id) = re_res_ref
+            .captures(&body_str)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+            && let Some(fm) = font_map_by_res_obj.get(&res_id)
+        {
+            fm
+        } else if let Some(fm) = font_map_by_res_obj.get(&obj_id) {
+            fm
+        } else {
+            &global_fallback_fonts
+        };
+
+        let mut content_ids = Vec::new();
+        if let Some(cid) = re_contents_single
+            .captures(&body_str)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+        {
+            content_ids.push(cid);
+        } else if let Some(arr) = re_contents_array.captures(&body_str).and_then(|c| c.get(1)) {
+            for r in re_obj_ref.captures_iter(arr.as_str()) {
+                if let Some(cid) = r.get(1).and_then(|m| m.as_str().parse::<usize>().ok()) {
+                    content_ids.push(cid);
+                }
+            }
+        }
+
+        for cid in content_ids {
+            processed_content_objs.insert(cid);
+            if let Some(&c_body) = obj_by_id.get(&cid)
+                && let Some(stream) = extract_stream_bytes(c_body)
+                && find_subslice(&stream, b"BT").is_some()
+                && find_subslice(&stream, b"ET").is_some()
+            {
+                let chunk = extract_text_from_content_stream(&stream, page_fonts);
+                if !chunk.trim().is_empty() {
+                    if !full_text.is_empty() {
+                        full_text.push('\n');
+                    }
+                    full_text.push_str(chunk.trim());
+                }
             }
         }
     }
 
-    // 4. Extrait le texte de tous les flux de contenu contenant `BT ... ET`
-    let mut full_text = String::new();
-    for &(_, body) in &objects {
+    // 5. Repli pour tout flux de contenu `BT ... ET` non référencé par un objet `/Page`
+    for &(obj_id, body) in &objects {
+        if processed_content_objs.contains(&obj_id) {
+            continue;
+        }
         if let Some(stream) = extract_stream_bytes(body)
             && find_subslice(&stream, b"BT").is_some()
             && find_subslice(&stream, b"ET").is_some()
         {
-            let chunk = extract_text_from_content_stream(&stream, &cmap_by_font_name);
+            let chunk = extract_text_from_content_stream(&stream, &global_fallback_fonts);
             if !chunk.trim().is_empty() {
                 if !full_text.is_empty() {
                     full_text.push('\n');
@@ -773,18 +964,14 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     full_text
 }
 
-/// Validation structurelle complète d'un PDF compilé par Typst :
-/// - En-tête magique `%PDF-` et marqueur de fin `%%EOF`
-/// - Taille minimale en octets
-/// - Nombre de pages réel (`1..=max_pages`, détection de débordement)
-/// - Texte extractible lisible ATS (`>= min_text_chars`)
-/// - Présence des rubriques attendues (`expected_headings`, comparaison normalisée sans casse/accent)
-pub fn inspect_pdf_file(
+/// Validation structurelle complète d'un PDF compilé par Typst avec groupes de rubriques
+/// acceptant les variantes légitimes (casse, accents et espaces normalisés).
+pub fn inspect_pdf_file_with_groups(
     path: &Path,
     min_bytes: u64,
     max_pages: usize,
     min_text_chars: usize,
-    expected_headings: &[&str],
+    expected_groups: &[HeadingGroup<'_>],
 ) -> Result<PdfInspection, String> {
     let meta = fs::metadata(path)
         .map_err(|_| format!("PDF introuvable ou inaccessible : {}", path.display()))?;
@@ -836,11 +1023,26 @@ pub fn inspect_pdf_file(
     }
 
     let norm_extracted = normalize_cmp(&extracted_text);
+    let compact_extracted: String = norm_extracted
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let mut missing = Vec::new();
-    for &heading in expected_headings {
-        let norm_h = normalize_cmp(heading);
-        if !norm_h.is_empty() && !norm_extracted.contains(&norm_h) {
-            missing.push(heading.to_string());
+    for group in expected_groups {
+        let matched = group.aliases.iter().any(|alias| {
+            let norm_h = normalize_cmp(alias);
+            if norm_h.is_empty() {
+                return true;
+            }
+            if norm_extracted.contains(&norm_h) {
+                return true;
+            }
+            // Tolère d'éventuels espaces insérés par le tracking typographique entre lettres
+            let compact_h: String = norm_h.chars().filter(|c| !c.is_whitespace()).collect();
+            !compact_h.is_empty() && compact_extracted.contains(&compact_h)
+        });
+        if !matched {
+            missing.push(group.label.to_string());
         }
     }
     if !missing.is_empty() {
@@ -855,6 +1057,29 @@ pub fn inspect_pdf_file(
         page_count,
         extracted_text,
     })
+}
+
+/// Validation structurelle complète d'un PDF compilé par Typst :
+/// - En-tête magique `%PDF-` et marqueur de fin `%%EOF`
+/// - Taille minimale en octets
+/// - Nombre de pages réel (`1..=max_pages`, détection de débordement)
+/// - Texte extractible lisible ATS (`>= min_text_chars`)
+/// - Présence des rubriques attendues (`expected_headings`, comparaison normalisée sans casse/accent)
+pub fn inspect_pdf_file(
+    path: &Path,
+    min_bytes: u64,
+    max_pages: usize,
+    min_text_chars: usize,
+    expected_headings: &[&str],
+) -> Result<PdfInspection, String> {
+    let groups: Vec<HeadingGroup<'_>> = expected_headings
+        .iter()
+        .map(|h| HeadingGroup {
+            label: h,
+            aliases: std::slice::from_ref(h),
+        })
+        .collect();
+    inspect_pdf_file_with_groups(path, min_bytes, max_pages, min_text_chars, &groups)
 }
 
 #[cfg(test)]
@@ -1125,5 +1350,101 @@ mod tests {
         assert!(inspection.extracted_text.contains("FORMATION"));
 
         let _ = fs::remove_file(&out_pdf);
+    }
+
+    #[test]
+    fn typst_compiled_two_page_french_cv_decodes_all_accented_headings() {
+        let typst_ok = Command::new("typst")
+            .arg("--version")
+            .creation_flags(0x08000000)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !typst_ok {
+            return;
+        }
+
+        // Reproduit exactement un CV français de 2 pages où Typst crée un dictionnaire
+        // `/Resources` par page (renumérotant `/f0`, `/f3` entre la page 1 et la page 2)
+        let mut master = load_example_master();
+        master.langue = "fr".to_string();
+        let exp_template = master.experiences[0].clone();
+        master.experiences = (0..14)
+            .map(|idx| ExperienceItem {
+                poste: format!("{} #{}", exp_template.poste, idx + 1),
+                ..exp_template.clone()
+            })
+            .collect();
+        let form_template = master.formations[0].clone();
+        master.formations = vec![form_template.clone(), form_template.clone(), form_template];
+        let proj_template = master.projets[0].clone();
+        master.projets = vec![
+            proj_template.clone(),
+            proj_template.clone(),
+            proj_template.clone(),
+            proj_template,
+        ];
+
+        let job_agent_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output_dir = job_agent_dir.join("output");
+        fs::create_dir_all(&output_dir).expect("création output");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("horloge valide")
+            .as_nanos();
+        let temp_json_name = format!("_test_two_page_{}.json", nanos);
+        let temp_json_path = output_dir.join(&temp_json_name);
+        let out_pdf = temp_pdf_path("typst_two_page_fr");
+
+        let serialized = serde_json::to_string_pretty(&master).expect("sérialisation");
+        fs::write(&temp_json_path, serialized).expect("écriture json 2 pages");
+
+        let status = Command::new("typst")
+            .args([
+                "compile",
+                "--root",
+                &job_agent_dir.to_string_lossy(),
+                "--input",
+                &format!("data=/output/{}", temp_json_name),
+                &job_agent_dir.join("templates/cv.typ").to_string_lossy(),
+                &out_pdf.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000)
+            .status()
+            .expect("lancement typst");
+        let _ = fs::remove_file(&temp_json_path);
+        assert!(status.success(), "typst compile 2 pages doit réussir");
+
+        let groups = expected_cv_heading_groups("fr");
+        let inspection = inspect_pdf_file_with_groups(&out_pdf, 25_000, 2, 120, &groups)
+            .expect("CV Typst 2 pages avec rubriques accentuées doit être validé intégralement");
+        assert_eq!(inspection.page_count, 2);
+
+        let norm = normalize_cmp(&inspection.extracted_text);
+        assert!(norm.contains("resume professionnel"));
+        assert!(norm.contains("competences techniques"));
+        assert!(norm.contains("experience professionnelle"));
+        assert!(norm.contains("formation"));
+
+        let _ = fs::remove_file(&out_pdf);
+    }
+
+    #[test]
+    fn tounicode_bfrange_array_and_decomposed_accents_decode_cleanly() {
+        let cmap = "\
+begincmap
+1 beginbfrange
+<0001> <0004> [<0052> <00450301> <0053> <0055>]
+endbfrange
+1 beginbfchar
+<0005> <004D>
+<0006> <00C9>
+endbfchar
+endcmap";
+        let map = parse_tounicode_cmap(cmap);
+        let raw = [
+            0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00, 0x06,
+        ];
+        let decoded = decode_glyph_bytes(&raw, Some(&map));
+        assert_eq!(normalize_cmp(&decoded), "resume");
     }
 }
