@@ -12,9 +12,12 @@
 //! - `TELEGRAM_CHAT_TOKEN` : jeton du bot Telegram dédié au chat.
 //! - `TELEGRAM_CHAT_ID` : identifiant numérique (`i64`) du chat autorisé.
 //! - `TELEGRAM_USER_ID` *(optionnel, recommandé)* : identifiant numérique (`i64`) de l'utilisateur autorisé (`from.id`).
-//! - `OLLAMA_MODEL` *(optionnel)* : modèle Ollama à utiliser (défaut : `huihui_ai/qwen3-abliterated:8b`).
-//! - `OLLAMA_URL` *(optionnel)* : endpoint `/api/chat` Ollama (défaut : `http://localhost:11434/api/chat`).
-//! - `OLLAMA_NUM_CTX` *(optionnel)* : taille du contexte en tokens (défaut : `8192`).
+//! - `OLLAMA_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : nœud primaire Ollama (ex. tour RX 7900 XT).
+//! - `OLLAMA_MODEL` *(optionnel, défaut `qwen4-agent:stable`)* : modèle primaire Ollama.
+//! - `OLLAMA_FALLBACK_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : nœud de repli local (ROG).
+//! - `OLLAMA_FALLBACK_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle de repli local.
+//! - `OLLAMA_NUM_CTX` *(optionnel, défaut `16384`)* : taille du contexte primaire en tokens.
+//! - `OLLAMA_TIMEOUT_SECS` *(optionnel, défaut `300`)* : délai maximal par requête `/api/chat`.
 //! - `OLLAMA_TEMPERATURE` *(optionnel)* : température de génération (défaut : `0.6`).
 //! - `ASSISTANT_SYSTEM_PROMPT` *(optionnel)* : prompt système personnalisé.
 //!
@@ -133,12 +136,19 @@ fn split_utf8(text: &str, max_chars: usize) -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
-    if env::var("TELEGRAM_CHAT_TOKEN").is_err() && Path::new("C:/Agents/.env").exists() {
-        dotenvy::from_path("C:/Agents/.env").ok();
+    let mut loaded_env = false;
+    for candidate in [
+        Path::new(".env"),
+        Path::new("C:/Agents/.env"),
+        Path::new("../.env"),
+    ] {
+        if candidate.exists() && dotenvy::from_path_override(candidate).is_ok() {
+            loaded_env = true;
+            break;
+        }
     }
-    if env::var("TELEGRAM_CHAT_TOKEN").is_err() && Path::new("../.env").exists() {
-        dotenvy::from_filename("../.env").ok();
+    if !loaded_env {
+        dotenvy::dotenv().ok();
     }
 
     let token = env::var("TELEGRAM_CHAT_TOKEN").expect("TELEGRAM_CHAT_TOKEN manquant dans .env");

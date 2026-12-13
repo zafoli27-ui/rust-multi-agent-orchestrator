@@ -512,9 +512,10 @@ fn parse_tounicode_cmap(cmap_text: &str) -> HashMap<u16, String> {
                         u16::from_str_radix(a.as_str(), 16),
                         u16::from_str_radix(b.as_str(), 16),
                     )
+                    && end >= start
                 {
                     let dst_hex = dst.as_str();
-                    let span = end.saturating_sub(start).min(256);
+                    let span = (end - start).min(4096);
                     if let Ok(base) = u32::from_str_radix(dst_hex, 16)
                         && dst_hex.len() <= 4
                     {
@@ -523,8 +524,23 @@ fn parse_tounicode_cmap(cmap_text: &str) -> HashMap<u16, String> {
                                 map.insert(start + offset, ch.to_string());
                             }
                         }
+                    } else if dst_hex.len() >= 4 && dst_hex.len().is_multiple_of(4) {
+                        // Séquence UTF-16BE multi-unités (incrémente la dernière unité u16, PDF 1.7 §9.10.3)
+                        let base_units: Vec<u16> = (0..dst_hex.len())
+                            .step_by(4)
+                            .filter_map(|k| u16::from_str_radix(&dst_hex[k..k + 4], 16).ok())
+                            .collect();
+                        if let Some((&last_unit, prefix)) = base_units.split_last() {
+                            for offset in 0..=span {
+                                let mut units = prefix.to_vec();
+                                units.push(last_unit.wrapping_add(offset));
+                                let decoded = String::from_utf16_lossy(&units);
+                                if !decoded.is_empty() {
+                                    map.insert(start + offset, decoded);
+                                }
+                            }
+                        }
                     } else {
-                        // Séquence UTF-16BE multi-unités (incrémente la dernière unité)
                         let decoded = decode_utf16be_hex(dst_hex);
                         if !decoded.is_empty() {
                             map.insert(start, decoded);
@@ -664,6 +680,49 @@ fn decode_glyph_bytes(raw_bytes: &[u8], cmap: Option<&HashMap<u16, String>>) -> 
         .collect()
 }
 
+/// Vérifie qu'un nom `/FontName` dans un flux de contenu est immédiatement suivi
+/// d'une taille numérique et de l'opérateur `Tf` (ex. ` 10.5 Tf`), afin d'éviter
+/// que d'autres opérateurs PDF (`/GS0 gs`, `/Span << /MCID 0 >> BDC`) n'écrasent la police active.
+fn is_immediate_tf_operator(ahead: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < ahead.len() && ahead[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if k == 0 || k >= ahead.len() {
+        return false;
+    }
+    if matches!(ahead[k], b'+' | b'-') {
+        k += 1;
+    }
+    let num_start = k;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while k < ahead.len() {
+        match ahead[k] {
+            b'0'..=b'9' => {
+                saw_digit = true;
+                k += 1;
+            }
+            b'.' if !saw_dot => {
+                saw_dot = true;
+                k += 1;
+            }
+            _ => break,
+        }
+    }
+    if !saw_digit || k == num_start {
+        return false;
+    }
+    let ws_start = k;
+    while k < ahead.len() && ahead[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if k == ws_start || k + 2 > ahead.len() {
+        return false;
+    }
+    &ahead[k..k + 2] == b"Tf" && ahead.get(k + 2).is_none_or(|b| !b.is_ascii_alphanumeric())
+}
+
 fn extract_text_from_content_stream(
     stream_bytes: &[u8],
     font_cmaps: &HashMap<String, HashMap<u16, String>>,
@@ -707,18 +766,21 @@ fn extract_text_from_content_stream(
             continue;
         }
 
-        // Changement de police `/f0 18.5 Tf` ou `/F1 12 Tf`
+        // Changement de police strict `/f0 18.5 Tf` ou `/F_1 12 Tf`
         if stream_bytes[i] == b'/' {
             let start = i + 1;
             let mut end = start;
-            while end < stream_bytes.len() && stream_bytes[end].is_ascii_alphanumeric() {
+            while end < stream_bytes.len()
+                && (stream_bytes[end].is_ascii_alphanumeric()
+                    || matches!(stream_bytes[end], b'_' | b'-'))
+            {
                 end += 1;
             }
             if end > start {
                 let name = String::from_utf8_lossy(&stream_bytes[start..end]).to_string();
-                let lookahead_end = (end + 24).min(stream_bytes.len());
+                let lookahead_end = (end + 32).min(stream_bytes.len());
                 let ahead = &stream_bytes[end..lookahead_end];
-                if find_subslice(ahead, b"Tf").is_some() {
+                if is_immediate_tf_operator(ahead) {
                     current_font = Some(name);
                 }
             }
@@ -831,28 +893,47 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     }
 
     // 3. Parse les dictionnaires `/Font` par objet (indispensable pour les PDF Typst multi-pages,
-    //    où chaque page possède son propre dictionnaire `/Resources N 0 R` réattribuant `/f0`, `/f3`, etc.)
+    //    où chaque page possède son propre dictionnaire `/Resources N 0 R` réattribuant `/f0`, `/f3`, etc.,
+    //    avec prise en charge des dictionnaires `/Font << ... >>` en ligne ET indirects `/Font M 0 R`)
     static RE_FONT_REF: OnceLock<Regex> = OnceLock::new();
-    let re_font_ref = RE_FONT_REF
-        .get_or_init(|| Regex::new(r"/([A-Za-z][A-Za-z0-9]*)\s+(\d+)\s+0\s+R").expect("regex"));
-    let parse_font_map = |body_str: &str| -> HashMap<String, HashMap<u16, String>> {
-        let mut m = HashMap::new();
-        if !body_str.contains("/Font") {
-            return m;
-        }
-        for cap in re_font_ref.captures_iter(body_str) {
+    let re_font_ref = RE_FONT_REF.get_or_init(|| {
+        Regex::new(r"/([A-Za-z][A-Za-z0-9_-]*)\s+(\d+)\s+0\s+R").expect("regex font ref")
+    });
+    static RE_INDIRECT_FONT_DICT: OnceLock<Regex> = OnceLock::new();
+    let re_indirect_font_dict = RE_INDIRECT_FONT_DICT
+        .get_or_init(|| Regex::new(r"/Font\s+(\d+)\s+0\s+R").expect("regex indirect font dict"));
+
+    let obj_by_id: HashMap<usize, &[u8]> = objects.iter().copied().collect();
+
+    let parse_font_entries = |dict_str: &str, out: &mut HashMap<String, HashMap<u16, String>>| {
+        for cap in re_font_ref.captures_iter(dict_str) {
             if let (Some(fname), Some(fobj)) = (
                 cap.get(1).map(|x| x.as_str()),
                 cap.get(2).and_then(|x| x.as_str().parse::<usize>().ok()),
             ) && let Some(cmap) = cmap_by_font_obj.get(&fobj)
             {
-                m.insert(fname.to_string(), cmap.clone());
+                out.insert(fname.to_string(), cmap.clone());
+            }
+        }
+    };
+
+    let parse_font_map = |body_str: &str| -> HashMap<String, HashMap<u16, String>> {
+        let mut m = HashMap::new();
+        if !body_str.contains("/Font") {
+            return m;
+        }
+        parse_font_entries(body_str, &mut m);
+        for cap in re_indirect_font_dict.captures_iter(body_str) {
+            if let Some(font_dict_id) = cap.get(1).and_then(|x| x.as_str().parse::<usize>().ok())
+                && let Some(&font_dict_bytes) = obj_by_id.get(&font_dict_id)
+            {
+                let font_dict_str: String = font_dict_bytes.iter().map(|&b| b as char).collect();
+                parse_font_entries(&font_dict_str, &mut m);
             }
         }
         m
     };
 
-    let obj_by_id: HashMap<usize, &[u8]> = objects.iter().copied().collect();
     let mut font_map_by_res_obj: HashMap<usize, HashMap<String, HashMap<u16, String>>> =
         HashMap::new();
     let mut global_fallback_fonts: HashMap<String, HashMap<u16, String>> = HashMap::new();
@@ -1446,5 +1527,124 @@ endcmap";
         ];
         let decoded = decode_glyph_bytes(&raw, Some(&map));
         assert_eq!(normalize_cmp(&decoded), "resume");
+    }
+
+    #[test]
+    fn tounicode_bfrange_scalar_increments_multi_unit_utf16be() {
+        let cmap = "\
+begincmap
+1 beginbfrange
+<0010> <0012> <00450300>
+endbfrange
+endcmap";
+        let map = parse_tounicode_cmap(cmap);
+        let raw = [0x00, 0x10, 0x00, 0x11, 0x00, 0x12];
+        let decoded = decode_glyph_bytes(&raw, Some(&map));
+        // U+0045 + U+0300 (È), U+0045 + U+0301 (É), U+0045 + U+0302 (Ê)
+        assert_eq!(normalize_cmp(&decoded), "eee");
+    }
+
+    #[test]
+    fn indirect_font_dict_and_non_font_operators_preserve_accented_headings() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let headings = [
+            "RÉSUMÉ PROFESSIONNEL",
+            "COMPÉTENCES TECHNIQUES",
+            "EXPÉRIENCE PROFESSIONNELLE",
+            "FORMATION",
+        ];
+
+        // Construit une table ToUnicode UTF-16BE et des glyphes CID 2 octets pour les 4 rubriques
+        let mut char_to_cid: HashMap<char, u16> = HashMap::new();
+        let mut next_cid: u16 = 1;
+        let mut bfchar_lines = String::new();
+        let mut encoded_lines = Vec::new();
+
+        for h in headings {
+            let mut hex_seq = String::new();
+            for ch in h.chars() {
+                let cid = *char_to_cid.entry(ch).or_insert_with(|| {
+                    let assigned = next_cid;
+                    next_cid += 1;
+                    let mut utf16 = [0u16; 2];
+                    let units = ch.encode_utf16(&mut utf16);
+                    let dst_hex: String = units.iter().map(|u| format!("{:04X}", u)).collect();
+                    bfchar_lines.push_str(&format!("<{:04X}> <{}>\n", assigned, dst_hex));
+                    assigned
+                });
+                hex_seq.push_str(&format!("{:04X}", cid));
+            }
+            encoded_lines.push(hex_seq);
+        }
+
+        let cmap_plain = format!(
+            "begincmap\n{} beginbfchar\n{}endbfchar\nendcmap\n",
+            char_to_cid.len(),
+            bfchar_lines
+        );
+        let mut cmap_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        cmap_enc
+            .write_all(cmap_plain.as_bytes())
+            .expect("zlib cmap");
+        let cmap_zlib = cmap_enc.finish().expect("finish cmap");
+
+        // Flux de contenu incluant /GS0 gs et /Span << /MCID 0 >> BDC proches d'un /f0 10 Tf
+        let content_plain = format!(
+            "BT /f0 10 Tf /GS0 gs <{}> Tj /Span << /MCID 0 >> BDC <{}> Tj EMC /f0 10 Tf <{}> Tj <{}> Tj ET",
+            encoded_lines[0], encoded_lines[1], encoded_lines[2], encoded_lines[3]
+        );
+        let mut content_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        content_enc
+            .write_all(content_plain.as_bytes())
+            .expect("zlib content");
+        let content_zlib = content_enc.finish().expect("finish content");
+
+        // Assemble un PDF avec dictionnaire `/Font 7 0 R` indirect dans `/Resources 6 0 R`
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(
+            b"%PDF-1.7\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources 6 0 R /Contents 8 0 R >>\nendobj\n\
+4 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 5 0 R >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                cmap_zlib.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&cmap_zlib);
+        pdf.extend_from_slice(
+            b"\nendstream\nendobj\n\
+6 0 obj\n<< /Font 7 0 R >>\nendobj\n\
+7 0 obj\n<< /f0 4 0 R >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "8 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                content_zlib.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&content_zlib);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let pdf_path = temp_pdf_path("indirect_font_accented");
+        fs::write(&pdf_path, &pdf).expect("écriture pdf indirect");
+        let groups = expected_cv_heading_groups("fr");
+        let insp = inspect_pdf_file_with_groups(&pdf_path, 100, 2, 40, &groups)
+            .expect("les 4 rubriques accentuées via /Font indirect doivent être reconnues");
+        assert_eq!(insp.page_count, 1);
+        let norm = normalize_cmp(&insp.extracted_text);
+        assert!(norm.contains("resume professionnel"));
+        assert!(norm.contains("competences techniques"));
+        assert!(norm.contains("experience professionnelle"));
+        assert!(norm.contains("formation"));
+        let _ = fs::remove_file(&pdf_path);
     }
 }

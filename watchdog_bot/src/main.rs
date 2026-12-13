@@ -152,7 +152,7 @@ fn load_env_reliably(workspace_dir: &Path) {
 
     for path in candidates {
         if path.exists() {
-            let _ = dotenvy::from_path(&path);
+            let _ = dotenvy::from_path_override(&path);
             if env::var("TELEGRAM_WATCH_TOKEN").is_ok() || env::var("TELEGRAM_BOT_TOKEN").is_ok() {
                 break;
             }
@@ -238,6 +238,7 @@ fn stop_process(exe_name: &str) -> Result<String, String> {
 }
 
 fn start_process(workspace_dir: &Path, exe_name: &str) -> Result<String, String> {
+    load_env_reliably(workspace_dir);
     let target = find_executable(workspace_dir, exe_name);
 
     let res = StdCommand::new(&target)
@@ -318,7 +319,7 @@ fn probe_gpu_status() -> String {
     }
 }
 
-async fn get_performance_stats() -> String {
+async fn get_performance_stats(workspace_dir: &Path) -> String {
     let mut sys = System::new_all();
     sys.refresh_all();
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -353,6 +354,7 @@ async fn get_performance_stats() -> String {
         .await
         .unwrap_or_else(|_| "GPU : indisponible".to_string());
 
+    load_env_reliably(workspace_dir);
     let ollama_cfg = OllamaConfig::from_env();
     let probe_timeout = Duration::from_secs(ollama_cfg.probe_timeout_secs);
     let (primary_health, fallback_health) = tokio::join!(
@@ -759,7 +761,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .await;
                             }
                             "/perf" => {
-                                let stats = get_performance_stats().await;
+                                let stats = get_performance_stats(&workspace_dir).await;
                                 send_message(
                                     &client,
                                     &tg_url,
@@ -895,7 +897,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                         }
                         "menu_perf" => {
-                            let stats = get_performance_stats().await;
+                            let stats = get_performance_stats(&workspace_dir).await;
                             edit_message(
                                 &client,
                                 &tg_url,

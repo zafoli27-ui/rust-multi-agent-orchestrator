@@ -8,8 +8,11 @@
 //! - `TELEGRAM_JOB_TOKEN` *(repli sur `TELEGRAM_BOT_TOKEN`)* : jeton du bot Telegram `job_agent`.
 //! - `TELEGRAM_CHAT_ID` : identifiant numérique (`i64`) unique du chat autorisé.
 //! - `TELEGRAM_USER_ID` *(optionnel, recommandé)* : identifiant numérique (`i64`) de l'utilisateur autorisé (`from.id`).
-//! - `OLLAMA_URL` *(optionnel, défaut `http://localhost:11434/api/chat`)* : Ollama local ou tour RX 7900 XT.
-//! - `OLLAMA_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle Ollama.
+//! - `OLLAMA_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : nœud primaire Ollama (ex. tour RX 7900 XT).
+//! - `OLLAMA_MODEL` *(optionnel, défaut `qwen4-agent:stable`)* : modèle primaire Ollama.
+//! - `OLLAMA_FALLBACK_URL` *(optionnel, défaut `http://127.0.0.1:11434`)* : nœud de repli local (ROG).
+//! - `OLLAMA_FALLBACK_MODEL` *(optionnel, défaut `huihui_ai/qwen3-abliterated:8b`)* : modèle de repli local.
+//! - `OLLAMA_NUM_CTX` *(optionnel, défaut `16384`)* et `OLLAMA_TIMEOUT_SECS` *(optionnel, défaut `300`)*.
 //! - `JOB_LLM_PROVIDER` *(optionnel, `ollama` ou `gemini`)* + `GEMINI_API_KEY` / `GEMINI_MODEL`.
 //! - `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` *(optionnels)* : API Adzuna Canada.
 //! - `JOB_MIN_SCORE` *(optionnel, défaut `70`)* et `JOB_MAX_ALERTS` *(optionnel, défaut `10`)*.
@@ -122,19 +125,16 @@ struct ScanSummary {
 }
 
 fn load_env_files() {
+    for candidate in [
+        Path::new(".env"),
+        Path::new("C:/Agents/.env"),
+        Path::new("../.env"),
+    ] {
+        if candidate.exists() && dotenvy::from_path_override(candidate).is_ok() {
+            return;
+        }
+    }
     dotenvy::dotenv().ok();
-    if env::var("TELEGRAM_JOB_TOKEN").is_err()
-        && env::var("TELEGRAM_BOT_TOKEN").is_err()
-        && Path::new("C:/Agents/.env").exists()
-    {
-        dotenvy::from_path("C:/Agents/.env").ok();
-    }
-    if env::var("TELEGRAM_JOB_TOKEN").is_err()
-        && env::var("TELEGRAM_BOT_TOKEN").is_err()
-        && Path::new("../.env").exists()
-    {
-        dotenvy::from_filename("../.env").ok();
-    }
 }
 
 fn get_min_score() -> i32 {
@@ -1744,6 +1744,42 @@ mod tests {
         assert!(
             reg.try_acquire(53, Duration::from_secs(10)).is_none(),
             "double-clic dans la fenêtre de debounce doit être ignoré"
+        );
+    }
+
+    #[test]
+    fn offer_generation_lock_deduplicates_concurrent_threads_for_same_offer() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let reg: &'static OfferGenerationRegistry =
+            Box::leak(Box::new(OfferGenerationRegistry::new()));
+        let threads = 8usize;
+        let start_barrier = Arc::new(Barrier::new(threads));
+        let hold_barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let sb = Arc::clone(&start_barrier);
+            let hb = Arc::clone(&hold_barrier);
+            handles.push(thread::spawn(move || {
+                sb.wait();
+                let guard = reg.try_acquire(53, Duration::from_secs(10));
+                let won = guard.is_some();
+                // Maintient le verrou jusqu'à ce que tous les threads aient tenté l'acquisition
+                hb.wait();
+                drop(guard);
+                won
+            }));
+        }
+
+        let winners: usize = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().expect("thread join")))
+            .sum();
+        assert_eq!(
+            winners, 1,
+            "exactement un seul clic concurrent doit obtenir le verrou pour l'offre #53"
         );
     }
 }
