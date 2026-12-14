@@ -227,7 +227,8 @@ pub async fn verify_domain_mx(domain: &str) -> Result<Vec<String>, String> {
 
     let resolver = TokioResolver::builder_tokio()
         .map_err(|e| format!("initialisation résolveur DNS impossible : {}", e))?
-        .build();
+        .build()
+        .map_err(|e| format!("construction résolveur DNS impossible : {}", e))?;
 
     let lookup = resolver
         .mx_lookup(norm.as_str())
@@ -235,14 +236,19 @@ pub async fn verify_domain_mx(domain: &str) -> Result<Vec<String>, String> {
         .map_err(|e| format!("aucun enregistrement MX valide pour {} ({})", norm, e))?;
 
     let mut records: Vec<(u16, String)> = lookup
+        .answers()
         .iter()
+        .filter_map(|rec| match &rec.data {
+            hickory_resolver::proto::rr::RData::MX(mx) => Some(mx),
+            _ => None,
+        })
         .filter_map(|mx| {
-            let host = mx.exchange().to_utf8().trim_end_matches('.').to_string();
+            let host = mx.exchange.to_utf8().trim_end_matches('.').to_string();
             // RFC 7505 : un MX vide (".") indique explicitement que le domaine n'accepte aucun mail
             if host.is_empty() {
                 None
             } else {
-                Some((mx.preference(), host))
+                Some((mx.preference, host))
             }
         })
         .collect();
@@ -272,7 +278,8 @@ async fn fetch_public_page_ssrf_safe(client: &Client, url_str: &str) -> Result<S
     // Résolution DNS explicite avant connexion pour bloquer toute résolution vers IP privée/loopback
     let resolver = TokioResolver::builder_tokio()
         .map_err(|e| format!("DNS indisponible : {}", e))?
-        .build();
+        .build()
+        .map_err(|e| format!("résolveur DNS indisponible : {}", e))?;
     let ips = resolver
         .lookup_ip(host)
         .await

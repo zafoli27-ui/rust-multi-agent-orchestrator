@@ -6,6 +6,10 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Correctifs Sécurité RustSec (`Cargo.lock`, `spontaneous_mail_agent`, `.cargo/audit.toml`)
+- **Résolution des 17 avis RustSec `hickory-proto` / `hickory-resolver`** : mise à jour de `hickory-resolver` (`0.25.2 -> 0.26.4`, `hickory-proto 0.26.4`) et d'`async-imap` (`0.11.3 -> 0.12.0`) dans `spontaneous_mail_agent/Cargo.toml` et `Cargo.lock` (zéro vulnérabilité `cargo audit`).
+- **Avis `unmaintained` transitif documenté (`.cargo/audit.toml`)** : documentation de `RUSTSEC-2026-0441` (`pin-utils 0.1.1`, dépendance transitive d'`async-imap 0.12.0` sans CVE ni correctif amont).
+
 ### Chantier B — Nouvel Agent `spontaneous_mail_agent` (SMTP/IMAP `rustls` Pure Rust & Supervision `watchdog_bot`)
 - **Nouvelle crate workspace `spontaneous_mail_agent`** (`Cargo.toml`, `.gitignore`, `.env.example`, `README.md`, `docs/ARCHITECTURE.md`) : 4e agent 100 % Rust dédié aux candidatures spontanées par courriel avec TLS pure Rust (`rustls` uniquement — zéro `openssl-sys` / `native-tls`).
 - **Base SQLite dédiée (`spontaneous_mail_agent/data/spontaneous.db`, `db.rs`)** : tables persistantes `prospects` (contrainte `UNIQUE` sur `domain`), `spontaneous_settings` (`auto_send_enabled` défaut `false`, `daily_limit` défaut `5`, warm-up `8–20 min`), `send_log` (plafond quotidien par date `YYYY-MM-DD`) et `imap_seen_uids`.
