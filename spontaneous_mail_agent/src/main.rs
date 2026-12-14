@@ -17,7 +17,7 @@
 //! - `GMAIL_APP_PASSWORD` : mot de passe d'application Gmail (les espaces éventuels sont retirés).
 //! - `SMTP_HOST` *(défaut `smtp.gmail.com`)*, `SMTP_PORT` *(défaut `465`)*.
 //! - `IMAP_HOST` *(défaut `imap.gmail.com`)*, `IMAP_PORT` *(défaut `993`)*.
-//! - `SPONTANEOUS_DAILY_LIMIT` *(optionnel, défaut `5`)* et `SPONTANEOUS_CV_PATH` *(optionnel)*.
+//! - `SPONTANEOUS_DAILY_LIMIT` *(optionnel, défaut `5`)*, `SPONTANEOUS_CV_PATH_FR`, `SPONTANEOUS_CV_PATH_EN` et `SPONTANEOUS_CV_PATH` *(optionnels)*.
 //! - `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_FALLBACK_URL`, `OLLAMA_FALLBACK_MODEL`, `OLLAMA_NUM_CTX`.
 //!
 //! ## Règles de sécurité
@@ -298,9 +298,13 @@ fn build_options_view(db: &SpontaneousDb, workspace_dir: &Path) -> (String, Valu
     } else {
         settings.auto_hunt_last_date.clone()
     };
-    let cv_label = match mail::resolve_cv_attachment(workspace_dir) {
+    let cv_fr_label = match mail::resolve_cv_attachment_for_language(workspace_dir, "fr") {
         Ok(cv) => format!("{} ({} Ko)", cv.attachment_filename, cv.size_bytes / 1024),
-        Err(_) => "Aucun CV PDF détecté".to_string(),
+        Err(_) => "Aucun CV FR détecté".to_string(),
+    };
+    let cv_en_label = match mail::resolve_cv_attachment_for_language(workspace_dir, "en") {
+        Ok(cv) => format!("{} ({} Ko)", cv.attachment_filename, cv.size_bytes / 1024),
+        Err(_) => "Aucun CV EN détecté".to_string(),
     };
     let highlights_label = if drafting::load_profile_highlights(workspace_dir).is_some() {
         "✅ profile_highlights.json actif"
@@ -316,7 +320,8 @@ fn build_options_view(db: &SpontaneousDb, workspace_dir: &Path) -> (String, Valu
          • Dernière chasse auto : {}\n\
          • Plafond quotidien : {}/{} aujourd'hui\n\
          • Warm-Up délai : {}–{} min entre 2 envois\n\
-         • Pièce jointe CV : {}\n\
+         • Pièce jointe CV FR : {}\n\
+         • Pièce jointe CV EN : {}\n\
          • Profil rédactionnel : {}\n\n\
          Mode Auto-Envoi OFF = aperçu complet + bouton [Approuver & Mettre en file].\n\
          Mode Auto-Envoi ON = mise en file progressive automatique (délai {}–{} min).\n\n\
@@ -329,7 +334,8 @@ fn build_options_view(db: &SpontaneousDb, workspace_dir: &Path) -> (String, Valu
         settings.daily_limit,
         settings.min_delay_mins,
         settings.max_delay_mins,
-        cv_label,
+        cv_fr_label,
+        cv_en_label,
         highlights_label,
         settings.min_delay_mins,
         settings.max_delay_mins,
@@ -449,7 +455,12 @@ fn build_queue_view(db: &SpontaneousDb) -> (String, Value) {
     (text, json!({ "inline_keyboard": rows }))
 }
 
-fn build_draft_preview(prospect: &Prospect, cv_filename: &str, mx_note: &str) -> (String, Value) {
+fn build_draft_preview(
+    workspace_dir: &Path,
+    prospect: &Prospect,
+    cv_filename: &str,
+    mx_note: &str,
+) -> (String, Value) {
     let alt_lang = if prospect.language.eq_ignore_ascii_case("en") {
         "FR"
     } else {
@@ -465,6 +476,12 @@ fn build_draft_preview(prospect: &Prospect, cv_filename: &str, mx_note: &str) ->
         String::new()
     } else {
         format!("\n• Page carrières : {}", prospect.careers_url.trim())
+    };
+    let sig = drafting::build_workspace_signature(workspace_dir, None);
+    let body_with_sig = if sig.trim().is_empty() {
+        prospect.body.trim().to_string()
+    } else {
+        format!("{}\n\n{}", prospect.body.trim(), sig)
     };
     let text = format!(
         "✉️ Aperçu candidature spontanée (#{} — {})\n\n\
@@ -489,7 +506,7 @@ fn build_draft_preview(prospect: &Prospect, cv_filename: &str, mx_note: &str) ->
         context_line,
         careers_line,
         prospect.subject,
-        prospect.body,
+        body_with_sig,
         now_hms()
     );
     let markup = json!({
@@ -680,10 +697,6 @@ async fn process_and_notify_hunt_report(
     .await;
 
     // 4. Pour chaque prospect prêt : rédige le brouillon et envoie l'aperçu (ou met en file auto)
-    let cv_name = mail::resolve_cv_attachment(workspace_dir)
-        .map(|c| c.attachment_filename)
-        .unwrap_or_else(|_| "CV introuvable".to_string());
-
     for (pid, idx) in inserted_ready {
         let discovered = &report.ready[idx];
         let prospect_opt = {
@@ -738,7 +751,12 @@ async fn process_and_notify_hunt_report(
                     )
                     .await;
                 } else {
-                    let (preview, kb) = build_draft_preview(&prospect, &cv_name, &mx_note);
+                    let cv_name =
+                        mail::resolve_cv_attachment_for_language(workspace_dir, &prospect.language)
+                            .map(|c| c.attachment_filename)
+                            .unwrap_or_else(|_| "CV introuvable".to_string());
+                    let (preview, kb) =
+                        build_draft_preview(workspace_dir, &prospect, &cv_name, &mx_note);
                     send_tg_message(tg_client, tg_url, chat_id, &preview, Some(kb)).await;
                 }
             }
@@ -1399,12 +1417,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(cfg) => {
                                 let smtp_res = mail::test_smtp_connection(&cfg, send_self).await;
                                 let imap_res = mail::test_imap_connection(&cfg).await;
-                                let cv_res = mail::resolve_cv_attachment(&workspace_dir);
+                                let cv_fr_res =
+                                    mail::resolve_cv_attachment_for_language(&workspace_dir, "fr");
+                                let cv_en_res =
+                                    mail::resolve_cv_attachment_for_language(&workspace_dir, "en");
                                 format!(
                                     "🧪 Résultat /test_mail\n\n\
                                      • SMTP : {}\n\
                                      • IMAP : {}\n\
-                                     • CV PDF : {}\n\
+                                     • CV PDF FR : {}\n\
+                                     • CV PDF EN : {}\n\
                                      🕒 {}",
                                     match smtp_res {
                                         Ok(s) => format!("✅ {}", s),
@@ -1414,7 +1436,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         Ok(s) => format!("✅ {}", s),
                                         Err(e) => format!("❌ {}", e),
                                     },
-                                    match cv_res {
+                                    match cv_fr_res {
+                                        Ok(c) => format!(
+                                            "✅ {} ({} Ko)",
+                                            c.attachment_filename,
+                                            c.size_bytes / 1024
+                                        ),
+                                        Err(e) => format!("⚠️ {}", e),
+                                    },
+                                    match cv_en_res {
                                         Ok(c) => format!(
                                             "✅ {} ({} Ko)",
                                             c.attachment_filename,
@@ -1564,13 +1594,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         )
                                                         .await;
                                                     } else {
-                                                        let cv_name = mail::resolve_cv_attachment(
-                                                            &workspace_dir,
-                                                        )
-                                                        .map(|c| c.attachment_filename)
-                                                        .unwrap_or_else(|_| {
-                                                            "CV introuvable".to_string()
-                                                        });
+                                                        let cv_name =
+                                                            mail::resolve_cv_attachment_for_language(
+                                                                &workspace_dir,
+                                                                &p.language,
+                                                            )
+                                                            .map(|c| c.attachment_filename)
+                                                            .unwrap_or_else(|_| {
+                                                                "CV introuvable".to_string()
+                                                            });
                                                         let mx_note = format!(
                                                             "OK ({})",
                                                             found
@@ -1580,7 +1612,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                 .unwrap_or("valide")
                                                         );
                                                         let (preview, kb) = build_draft_preview(
-                                                            &p, &cv_name, &mx_note,
+                                                            &workspace_dir,
+                                                            &p,
+                                                            &cv_name,
+                                                            &mx_note,
                                                         );
                                                         send_tg_message(
                                                             &tg_client,
@@ -2038,9 +2073,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
 
-                                let cv_name = mail::resolve_cv_attachment(&workspace_dir)
-                                    .map(|c| c.attachment_filename)
-                                    .unwrap_or_else(|_| "CV introuvable".to_string());
+                                load_env_files(&workspace_dir);
+                                let cv_name = mail::resolve_cv_attachment_for_language(
+                                    &workspace_dir,
+                                    &prospect.language,
+                                )
+                                .map(|c| c.attachment_filename)
+                                .unwrap_or_else(|_| "CV introuvable".to_string());
                                 let mx_note =
                                     match discovery::verify_domain_mx(&prospect.domain).await {
                                         Ok(hosts) => format!(
@@ -2049,8 +2088,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ),
                                         Err(e) => format!("⚠️ {}", e),
                                     };
-                                let (preview, kb) =
-                                    build_draft_preview(&prospect, &cv_name, &mx_note);
+                                let (preview, kb) = build_draft_preview(
+                                    &workspace_dir,
+                                    &prospect,
+                                    &cv_name,
+                                    &mx_note,
+                                );
                                 edit_tg_message(
                                     &tg_client,
                                     &tg_url,

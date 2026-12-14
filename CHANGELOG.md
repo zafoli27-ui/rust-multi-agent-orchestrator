@@ -6,6 +6,19 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Correctifs Ciblage `/hunt`, Structure Courriel & Double CV Maître FR/EN (`spontaneous_mail_agent`)
+- **Durcissement du ciblage et de la fouille web (`spontaneous_mail_agent/src/discovery.rs`)** :
+  - Suppression de `/.well-known/security.txt` des pages explorées (réservé à la divulgation de vulnérabilités, jamais au recrutement).
+  - Élargissement de la liste noire d'adresses non-recrutement : blocage de `security`, `security+*`, `infosec`, `cert`, `csirt`, `soc`, `abuse`, `divulgation`, `divulgation-responsable`, `vuln`, `vulnerability`, `bugbounty`, `admin`, `administrator`, `hostmaster`, `postmaster`, `sales`, `ventes`, `billing`, `facturation`, `legal`, `juridique`, `press`, `media`, `marketing`, `contactme`.
+  - **Priorité stricte `portal_only`** (`decide_contact_channel`) : classement immédiat en `portal_only` dès qu'un portail ATS/carrières est détecté sans boîte strictement RH/recrutement (`rh@`, `hr@`, `recrutement@`, `carrieres@`, `careers@`, `jobs@`, `talent@`, `stages@`, etc.) ; `info@`/`contact@` n'est conservé en repli que pour les PME/firmes TI sans ATS externe.
+  - **Contrôle de pertinence métier (`is_company_context_relevant`)** : rejet des domaines hors-sujet (ex. vitres d'auto, garage, plomberie, etc.), décodage complet des entités HTML nommées et numériques (`decode_html_entities`, ex. `&#8211;`, `&amp;`, `&rsquo;`), et détection `FR` renforcée lorsque l'URL carrières contient `/fr` ou `/ca/fr` (ex. `jobs.bell.ca/ca/fr`).
+- **Nouvelle structure de courriel, zéro téléphone & signature propre (`spontaneous_mail_agent/src/drafting.rs`)** :
+  - Ordre imposé (FR & EN) : salutation sobre -> présentation directe du candidat en premier (nom issu de `cv_master.json`, fin de bac < 1 an, poste junior visé) -> compétences/expérience/projets IA + cybersécurité reliés sobrement à `company_context` -> mention que le CV est déjà en pièce jointe -> clôture orientée réponse par courriel -> signature propre déterministe (nom + `GMAIL_USER` + liens GitHub/LinkedIn optionnels de `profile_highlights.json`, strictement sans numéro de téléphone).
+  - Nouveaux garde-fous déterministes dans `verify_outreach_draft()` (`85–175` mots) : blocage de tout numéro de téléphone (`contains_phone_number`) et des formulations incohérentes sur la pièce jointe (« I can send my résumé », « je peux vous envoyer mon CV », etc.).
+- **Support de deux CV maîtres FR et EN (`spontaneous_mail_agent/src/mail.rs`, `main.rs`, `.env.example`, `README.md`)** :
+  - Sélection automatique de `SPONTANEOUS_CV_PATH_FR` pour les prospects `fr` et `SPONTANEOUS_CV_PATH_EN` pour les prospects `en` (avec repli sur `SPONTANEOUS_CV_PATH` puis le dernier `CV_*.pdf` de `job_agent/output/`), affichage du nom exact du PDF joint dans `/options`, `/test_mail` et les aperçus Telegram (y compris lors d'un basculement `[🌐 Changer -> FR/EN]`).
+  - Ajout de 5 nouveaux tests unitaires couvrant tous les cas réels de ciblage, de vérification courriel/signature et de sélection de CV FR/EN.
+
 ### Prospection Autonome, Fouille SSRF-Safe & File Progressive (`spontaneous_mail_agent`)
 - **Fouille web durcie & correction de `/discover` (`spontaneous_mail_agent/src/discovery.rs`)** :
   - Remplacement du blocage total des redirections par un suiveur manuel SSRF-safe (<= 4 sauts max) vérifiant le schéma (`http`/`https`), l'hôte et la résolution DNS publique (blocage localhost, RFC1918, CGNAT, métadonnées cloud `169.254.169.254`) à **chaque saut** (corrige `domaine.ca -> www.domaine.ca`).

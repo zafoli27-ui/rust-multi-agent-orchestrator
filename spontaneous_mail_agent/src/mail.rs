@@ -4,7 +4,7 @@
 //! - Sanitisation `<untrusted_external_data>` et classification déterministe des réponses.
 
 use crate::db::{Prospect, normalize_domain};
-use crate::drafting::{build_signature_block, load_candidate_master};
+use crate::drafting::{build_workspace_signature, load_candidate_master, verify_no_phone_number};
 use futures_util::TryStreamExt;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
@@ -132,14 +132,28 @@ fn verify_pdf_attachment(path: &Path) -> Result<u64, String> {
     Ok(size)
 }
 
-/// Résout le CV PDF à joindre via `SPONTANEOUS_CV_PATH` ou le dernier `CV_*.pdf` valide
-/// présent dans `job_agent/output/` (avec repli `job_agent/contexte/cv_base_fr.pdf`).
-/// Nomme la pièce jointe proprement `CV_<Nom>.pdf` d'après `cv_master.json`.
-pub fn resolve_cv_attachment(workspace_dir: &Path) -> Result<ResolvedCvAttachment, String> {
-    let candidate_path = if let Ok(custom) = env::var("SPONTANEOUS_CV_PATH")
-        && !custom.trim().is_empty()
-    {
-        PathBuf::from(custom.trim())
+/// Résout le CV PDF à joindre selon la langue du prospect (`fr` | `en`) :
+/// 1. `SPONTANEOUS_CV_PATH_FR` (si `fr`) ou `SPONTANEOUS_CV_PATH_EN` (si `en`)
+/// 2. Repli sur `SPONTANEOUS_CV_PATH`
+/// 3. Repli sur le dernier `CV_*.pdf` valide dans `job_agent/output/`
+/// 4. Repli sur `job_agent/contexte/cv_base_en.pdf` / `cv_base_fr.pdf` / `cv_base.pdf`
+pub fn resolve_cv_attachment_with_overrides(
+    workspace_dir: &Path,
+    language: &str,
+    cv_path_fr: Option<&str>,
+    cv_path_en: Option<&str>,
+    cv_path_fallback: Option<&str>,
+) -> Result<ResolvedCvAttachment, String> {
+    let is_en = language.eq_ignore_ascii_case("en");
+    let explicit_lang = if is_en { cv_path_en } else { cv_path_fr }
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_generic = cv_path_fallback.map(str::trim).filter(|s| !s.is_empty());
+
+    let (candidate_path, from_explicit_env) = if let Some(p) = explicit_lang {
+        (PathBuf::from(p), true)
+    } else if let Some(p) = explicit_generic {
+        (PathBuf::from(p), true)
     } else {
         let output_dir = workspace_dir.join("job_agent").join("output");
         let mut latest: Option<(SystemTime, PathBuf)> = None;
@@ -167,23 +181,23 @@ pub fn resolve_cv_attachment(workspace_dir: &Path) -> Result<ResolvedCvAttachmen
             }
         }
         if let Some((_, p)) = latest {
-            p
+            (p, false)
         } else {
-            let fallback_fr = workspace_dir
-                .join("job_agent")
-                .join("contexte")
-                .join("cv_base_fr.pdf");
-            let fallback_base = workspace_dir
-                .join("job_agent")
-                .join("contexte")
-                .join("cv_base.pdf");
-            if fallback_fr.is_file() {
-                fallback_fr
+            let ctx_dir = workspace_dir.join("job_agent").join("contexte");
+            let fallback_en = ctx_dir.join("cv_base_en.pdf");
+            let fallback_fr = ctx_dir.join("cv_base_fr.pdf");
+            let fallback_base = ctx_dir.join("cv_base.pdf");
+            if is_en && fallback_en.is_file() {
+                (fallback_en, false)
+            } else if fallback_fr.is_file() {
+                (fallback_fr, false)
+            } else if fallback_en.is_file() {
+                (fallback_en, false)
             } else if fallback_base.is_file() {
-                fallback_base
+                (fallback_base, false)
             } else {
                 return Err(
-                    "Aucun CV PDF trouvé (définis SPONTANEOUS_CV_PATH ou génère un CV dans job_agent/output/)."
+                    "Aucun CV PDF trouvé (définis SPONTANEOUS_CV_PATH_FR / SPONTANEOUS_CV_PATH_EN ou SPONTANEOUS_CV_PATH)."
                         .to_string(),
                 );
             }
@@ -191,15 +205,29 @@ pub fn resolve_cv_attachment(workspace_dir: &Path) -> Result<ResolvedCvAttachmen
     };
 
     let size_bytes = verify_pdf_attachment(&candidate_path)?;
-    let attachment_filename = match load_candidate_master(workspace_dir) {
-        Ok(master) if !master.identite.nom.trim().is_empty() => {
-            format!("CV_{}.pdf", sanitize_filename_part(&master.identite.nom))
-        }
-        _ => candidate_path
+    let attachment_filename = if from_explicit_env
+        && let Some(exact_name) = candidate_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("CV_Candidat.pdf")
-            .to_string(),
+            .filter(|n| !n.trim().is_empty())
+    {
+        exact_name.to_string()
+    } else {
+        let lang_suffix = if is_en { "EN" } else { "FR" };
+        match load_candidate_master(workspace_dir) {
+            Ok(master) if !master.identite.nom.trim().is_empty() => {
+                format!(
+                    "CV_{}_{}.pdf",
+                    sanitize_filename_part(&master.identite.nom),
+                    lang_suffix
+                )
+            }
+            _ => candidate_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("CV_Candidat.pdf")
+                .to_string(),
+        }
     };
 
     Ok(ResolvedCvAttachment {
@@ -207,6 +235,24 @@ pub fn resolve_cv_attachment(workspace_dir: &Path) -> Result<ResolvedCvAttachmen
         attachment_filename,
         size_bytes,
     })
+}
+
+/// Résout le CV PDF pour la langue donnée en lisant `SPONTANEOUS_CV_PATH_FR`,
+/// `SPONTANEOUS_CV_PATH_EN` et `SPONTANEOUS_CV_PATH` depuis l'environnement `.env`.
+pub fn resolve_cv_attachment_for_language(
+    workspace_dir: &Path,
+    language: &str,
+) -> Result<ResolvedCvAttachment, String> {
+    let fr = env::var("SPONTANEOUS_CV_PATH_FR").ok();
+    let en = env::var("SPONTANEOUS_CV_PATH_EN").ok();
+    let generic = env::var("SPONTANEOUS_CV_PATH").ok();
+    resolve_cv_attachment_with_overrides(
+        workspace_dir,
+        language,
+        fr.as_deref(),
+        en.as_deref(),
+        generic.as_deref(),
+    )
 }
 
 /// Calcule un délai aléatoire de warm-up (en secondes) borné dans `min_mins..=max_mins`.
@@ -248,13 +294,15 @@ fn build_smtp_transport(cfg: &MailConfig) -> Result<AsyncSmtpTransport<Tokio1Exe
     )
 }
 
-/// Envoie un courriel de candidature spontanée via Gmail SMTP (`rustls`) avec pièce jointe CV PDF.
+/// Envoie un courriel de candidature spontanée via Gmail SMTP (`rustls`) avec pièce jointe CV PDF
+/// sélectionnée selon la langue du prospect (`fr` -> `SPONTANEOUS_CV_PATH_FR`, `en` -> `SPONTANEOUS_CV_PATH_EN`)
+/// et signature propre sans aucun numéro de téléphone.
 pub async fn send_prospect_email(
     cfg: &MailConfig,
     workspace_dir: &Path,
     prospect: &Prospect,
 ) -> Result<ResolvedCvAttachment, String> {
-    let cv = resolve_cv_attachment(workspace_dir)?;
+    let cv = resolve_cv_attachment_for_language(workspace_dir, &prospect.language)?;
     let pdf_bytes = fs::read(&cv.path)
         .map_err(|_| format!("Impossible de lire le CV PDF : {}", cv.path.display()))?;
 
@@ -275,14 +323,13 @@ pub async fn send_prospect_email(
         .parse()
         .map_err(|_| format!("adresse destinataire invalide : {}", prospect.email))?;
 
-    let full_body = match load_candidate_master(workspace_dir) {
-        Ok(master) => format!(
-            "{}\n\n{}",
-            prospect.body.trim(),
-            build_signature_block(&master.identite)
-        ),
-        Err(_) => prospect.body.trim().to_string(),
+    let sig = build_workspace_signature(workspace_dir, Some(&cfg.gmail_user));
+    let full_body = if sig.trim().is_empty() {
+        prospect.body.trim().to_string()
+    } else {
+        format!("{}\n\n{}", prospect.body.trim(), sig)
     };
+    verify_no_phone_number(&full_body)?;
 
     let pdf_ct = ContentType::parse("application/pdf")
         .map_err(|_| "type MIME application/pdf invalide".to_string())?;
@@ -792,5 +839,65 @@ mod tests {
             let secs = compute_warmup_delay_secs(8, 20);
             assert!((8 * 60..=20 * 60).contains(&secs));
         }
+    }
+
+    #[test]
+    fn cv_selector_picks_fr_or_en_master_cv_with_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = env::temp_dir().join(format!("spontaneous_cv_lang_test_{}", nanos));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let fake_pdf = [b"%PDF-1.7\n".as_slice(), &vec![b'0'; 2048]].concat();
+        let fr_pdf = tmp_dir.join("CV_Candidat_FR.pdf");
+        let en_pdf = tmp_dir.join("CV_Candidat_EN.pdf");
+        let fallback_pdf = tmp_dir.join("CV_Candidat_Default.pdf");
+        fs::write(&fr_pdf, &fake_pdf).unwrap();
+        fs::write(&en_pdf, &fake_pdf).unwrap();
+        fs::write(&fallback_pdf, &fake_pdf).unwrap();
+
+        let fr_str = fr_pdf.to_string_lossy().to_string();
+        let en_str = en_pdf.to_string_lossy().to_string();
+        let fb_str = fallback_pdf.to_string_lossy().to_string();
+
+        // Prospect FR -> SPONTANEOUS_CV_PATH_FR
+        let picked_fr = resolve_cv_attachment_with_overrides(
+            &tmp_dir,
+            "fr",
+            Some(&fr_str),
+            Some(&en_str),
+            Some(&fb_str),
+        )
+        .expect("cv fr");
+        assert_eq!(picked_fr.attachment_filename, "CV_Candidat_FR.pdf");
+        assert_eq!(picked_fr.path, fr_pdf);
+
+        // Prospect EN -> SPONTANEOUS_CV_PATH_EN
+        let picked_en = resolve_cv_attachment_with_overrides(
+            &tmp_dir,
+            "en",
+            Some(&fr_str),
+            Some(&en_str),
+            Some(&fb_str),
+        )
+        .expect("cv en");
+        assert_eq!(picked_en.attachment_filename, "CV_Candidat_EN.pdf");
+        assert_eq!(picked_en.path, en_pdf);
+
+        // Si SPONTANEOUS_CV_PATH_EN absent -> repli automatique sur SPONTANEOUS_CV_PATH
+        let picked_fb = resolve_cv_attachment_with_overrides(
+            &tmp_dir,
+            "en",
+            Some(&fr_str),
+            None,
+            Some(&fb_str),
+        )
+        .expect("cv fallback");
+        assert_eq!(picked_fb.attachment_filename, "CV_Candidat_Default.pdf");
+        assert_eq!(picked_fb.path, fallback_pdf);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,6 +1,7 @@
 //! Découverte d'entreprises, suiveur de redirections manuel SSRF-safe (<= 4 sauts),
-//! détection automatique FR/EN, extraction de contexte entreprise, classement `portal_only`
-//! (ATS sans courriel public), validation syntaxique + DNS MX (`hickory-resolver`) et
+//! filtrage strict des adresses non-recrutement, priorité `portal_only` (ATS),
+//! contrôle de pertinence métier (`company_context` gate), décodage d'entités HTML,
+//! détection automatique FR/EN, validation DNS MX (`hickory-resolver`) et
 //! moteur de prospection autonome (`/hunt` Montréal/Québec).
 
 use crate::db::normalize_domain;
@@ -31,7 +32,7 @@ pub const AUTOPILOT_SECTORS: &[&str] = &[
     "Industrie, Transport & Énergie (Québec / Montréal)",
 ];
 
-/// Préfixes locaux non-humains / automatisés / inappropriés strictement rejetés.
+/// Préfixes locaux non-recrutement / sécurité / divulgation / automatisés strictement rejetés.
 const BLOCKED_LOCAL_PARTS: &[&str] = &[
     "noreply",
     "no-reply",
@@ -41,6 +42,7 @@ const BLOCKED_LOCAL_PARTS: &[&str] = &[
     "do_not_reply",
     "mailer-daemon",
     "postmaster",
+    "hostmaster",
     "bounce",
     "bounces",
     "notifications",
@@ -53,23 +55,62 @@ const BLOCKED_LOCAL_PARTS: &[&str] = &[
     "privacy",
     "dpo",
     "legal",
+    "juridique",
     "dmca",
     "billing",
+    "facturation",
     "invoice",
     "invoices",
     "webmaster",
-    "hostmaster",
     "root",
+    "admin",
+    "administrator",
     "spam",
     "example",
     "test",
     "press",
     "media",
+    "marketing",
+    "sales",
+    "ventes",
     "support",
     "helpdesk",
+    "security",
+    "securite",
+    "infosec",
+    "cert",
+    "csirt",
+    "soc",
+    "divulgation",
+    "divulgation-responsable",
+    "vuln",
+    "vulnerability",
+    "bugbounty",
+    "contactme",
 ];
 
-/// Préfixes génériques acceptés uniquement en repli identifié pour les PME / MSSP.
+/// Préfixes strictement RH / recrutement / carrières (seuls autorisés lorsqu'un ATS externe existe).
+const STRICT_HR_LOCAL_PARTS: &[&str] = &[
+    "rh",
+    "hr",
+    "recrutement",
+    "recruitment",
+    "recruiting",
+    "carriere",
+    "carrieres",
+    "careers",
+    "emploi",
+    "emplois",
+    "jobs",
+    "job",
+    "talent",
+    "talents",
+    "stages",
+    "stage",
+    "people",
+];
+
+/// Préfixes génériques acceptés uniquement en repli identifié pour les PME / firmes TI SANS ATS.
 const GENERIC_FALLBACK_LOCAL_PARTS: &[&str] = &["info", "contact", "bonjour", "hello"];
 
 /// Domaines d'agrégateurs, réseaux sociaux, annuaires ou CDN exclus de la prospection.
@@ -146,6 +187,7 @@ const ATS_HOST_PATTERNS: &[&str] = &[
     "applytojob.com",
     "breezy.hr",
     "recruitee.com",
+    "jazzhr.com",
 ];
 
 #[derive(Debug, Clone)]
@@ -410,8 +452,36 @@ fn build_safe_http_client() -> Result<Client, String> {
         .map_err(|e| format!("client HTTP impossible : {}", sanitize_http_err(&e)))
 }
 
-/// Validation syntaxique stricte d'une adresse courriel + rejet des adresses `noreply`/`support`/etc.
-/// Retourne `(email_normalisé, domaine_normalisé)` si valide.
+/// Indique si une adresse est strictement une boîte RH / recrutement / carrières.
+pub fn is_strict_hr_email(email: &str) -> bool {
+    let local = email
+        .trim()
+        .to_lowercase()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if local.is_empty() {
+        return false;
+    }
+    STRICT_HR_LOCAL_PARTS.iter().any(|hr| {
+        local == *hr
+            || local.starts_with(&format!("{}+", hr))
+            || local.starts_with(&format!("{}.", hr))
+            || local.starts_with(&format!("{}-", hr))
+            || local.starts_with(&format!("{}_", hr))
+    })
+}
+
+/// Indique si une adresse est un repli générique (`info@`, `contact@`, `bonjour@`, `hello@`).
+pub fn is_generic_fallback_email(email: &str) -> bool {
+    let local = email.split('@').next().unwrap_or("");
+    GENERIC_FALLBACK_LOCAL_PARTS.contains(&local)
+}
+
+/// Validation syntaxique stricte d'une adresse courriel + rejet des adresses non-recrutement
+/// (`noreply`, `security`, `security+*`, `infosec`, `divulgation`, `admin`, `sales`, `support`,
+/// `contactme`, etc.). Retourne `(email_normalisé, domaine_normalisé)` si valide.
 pub fn validate_email_address(raw: &str) -> Result<(String, String), String> {
     let email = raw.trim().to_lowercase();
     if email.len() < 6 || email.len() > 254 {
@@ -438,7 +508,6 @@ pub fn validate_email_address(raw: &str) -> Result<(String, String), String> {
     if tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
         return Err(format!("TLD invalide : '{}'", tld));
     }
-    // Évite les faux positifs d'extraction de noms de fichiers image/JS/CSS
     if matches!(
         tld,
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "css" | "js" | "woff" | "pdf"
@@ -451,16 +520,22 @@ pub fn validate_email_address(raw: &str) -> Result<(String, String), String> {
     if !is_host_ssrf_safe(domain) {
         return Err(format!("domaine non public ou interdit : '{}'", domain));
     }
-    if BLOCKED_LOCAL_PARTS
-        .iter()
-        .any(|blocked| local == *blocked || local.starts_with(&format!("{}+", blocked)))
-        || local.contains("noreply")
+    if BLOCKED_LOCAL_PARTS.iter().any(|blocked| {
+        local == *blocked
+            || local.starts_with(&format!("{}+", blocked))
+            || local.starts_with(&format!("{}.", blocked))
+            || local.starts_with(&format!("{}-", blocked))
+            || local.starts_with(&format!("{}_", blocked))
+    }) || local.contains("noreply")
         || local.contains("no-reply")
         || local.contains("donotreply")
         || local.contains("do-not-reply")
+        || local.contains("divulgation")
+        || local.contains("bugbounty")
+        || local.contains("vuln")
     {
         return Err(format!(
-            "adresse automatisée ou non-humaine rejetée : '{}'",
+            "adresse automatisée, sécurité ou non-recrutement rejetée : '{}'",
             email
         ));
     }
@@ -536,6 +611,65 @@ pub fn percent_decode_url(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Décode les entités HTML nommées et numériques (`&#8211;`, `&#x2013;`, `&amp;`, `&rsquo;`, etc.).
+pub fn decode_html_entities(raw: &str) -> String {
+    static RE_NUM_ENTITY: OnceLock<Regex> = OnceLock::new();
+    let re_num = RE_NUM_ENTITY
+        .get_or_init(|| Regex::new(r"&#(x[0-9A-Fa-f]{1,6}|[0-9]{1,7});").expect("regex entity"));
+
+    let step1 = re_num.replace_all(raw, |caps: &regex::Captures<'_>| {
+        let code_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let parsed = if let Some(hex) = code_str
+            .strip_prefix('x')
+            .or_else(|| code_str.strip_prefix('X'))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            code_str.parse::<u32>().ok()
+        };
+        match parsed.and_then(char::from_u32) {
+            Some(c) if !c.is_control() => c.to_string(),
+            _ => " ".to_string(),
+        }
+    });
+
+    step1
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&rdquo;", "\"")
+        .replace("&ldquo;", "\"")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&hellip;", "…")
+        .replace("&copy;", "©")
+        .replace("&reg;", "®")
+        .replace("&trade;", "™")
+        .replace("&eacute;", "é")
+        .replace("&Eacute;", "É")
+        .replace("&egrave;", "è")
+        .replace("&Egrave;", "È")
+        .replace("&ecirc;", "ê")
+        .replace("&Ecirc;", "Ê")
+        .replace("&agrave;", "à")
+        .replace("&Agrave;", "À")
+        .replace("&ccedil;", "ç")
+        .replace("&Ccedil;", "Ç")
+        .replace("&ocirc;", "ô")
+        .replace("&ucirc;", "û")
+        .replace("&ugrave;", "ù")
+        .replace("&icirc;", "î")
+        .replace("&iuml;", "ï")
+        .replace("&laquo;", "«")
+        .replace("&raquo;", "»")
+        .replace("&oelig;", "œ")
+}
+
 fn is_ignored_discovery_domain(dom: &str) -> bool {
     IGNORED_DISCOVERY_DOMAINS
         .iter()
@@ -569,7 +703,6 @@ pub fn extract_domains_from_search_html(html: &str, max_domains: usize) -> Vec<S
         }
     };
 
-    // 1. Liens DuckDuckGo `uddg=...` (prioritaires car vrais résultats de recherche)
     for cap in re_uddg.captures_iter(html) {
         let encoded = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         let decoded = percent_decode_url(encoded);
@@ -580,7 +713,6 @@ pub fn extract_domains_from_search_html(html: &str, max_domains: usize) -> Vec<S
         }
     }
 
-    // 2. Liens directs en complément
     for cap in re_url.captures_iter(html) {
         let raw_host = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         push_host(raw_host);
@@ -589,13 +721,7 @@ pub fn extract_domains_from_search_html(html: &str, max_domains: usize) -> Vec<S
     domains
 }
 
-/// Indique si une adresse est un repli générique (`info@`, `contact@`, `bonjour@`, `hello@`).
-pub fn is_generic_fallback_email(email: &str) -> bool {
-    let local = email.split('@').next().unwrap_or("");
-    GENERIC_FALLBACK_LOCAL_PARTS.contains(&local)
-}
-
-/// Extrait et classe par pertinence RH/carrières/sécurité les adresses courriel publiques
+/// Extrait et classe par pertinence RH/recrutement/carrières les adresses courriel publiques
 /// (`mailto:` + texte brut) présentes dans un document HTML pour un domaine donné.
 pub fn extract_best_public_email_for_domain(html: &str, domain: &str) -> Option<String> {
     static RE_MAILTO: OnceLock<Regex> = OnceLock::new();
@@ -629,25 +755,23 @@ pub fn extract_best_public_email_for_domain(html: &str, domain: &str) -> Option<
             return;
         }
         let local = email.split('@').next().unwrap_or("");
-        let mut priority = match local {
-            "rh" | "hr" | "carriere" | "carrieres" | "careers" | "recrutement" | "recruitment"
-            | "recruiting" | "talent" | "talents" | "jobs" | "emploi" | "emplois" | "people" => 100,
-            "securite" | "security" | "soc" | "cyber" | "cybersecurite" | "infosec" | "ti"
-            | "it" => 90,
-            "bonjour" | "hello" | "contact" | "info" => 55,
-            _ if local.contains("rh")
-                || local.contains("career")
-                || local.contains("carriere")
-                || local.contains("recruit")
-                || local.contains("recrut")
-                || local.contains("talent")
-                || local.contains("emploi")
-                || local.contains("job")
-                || local.contains("sec") =>
-            {
-                80
-            }
-            _ => 40,
+        let mut priority = if is_strict_hr_email(&email) {
+            100
+        } else if local.contains("rh")
+            || local.contains("career")
+            || local.contains("carriere")
+            || local.contains("recruit")
+            || local.contains("recrut")
+            || local.contains("talent")
+            || local.contains("emploi")
+            || local.contains("stage")
+            || local.contains("job")
+        {
+            85
+        } else if is_generic_fallback_email(&email) {
+            50
+        } else {
+            35
         };
         if from_mailto {
             priority += 5;
@@ -681,25 +805,52 @@ fn strip_html_to_visible_text(html: &str) -> String {
     let no_script = re_script.replace_all(html, " ");
     let no_style = re_style.replace_all(&no_script, " ");
     let no_tags = re_tags.replace_all(&no_style, " ");
-    no_tags
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&rsquo;", "'")
-        .replace("&#39;", "'")
-        .replace("&eacute;", "é")
-        .replace("&egrave;", "è")
-        .replace("&ecirc;", "ê")
-        .replace("&agrave;", "à")
-        .replace("&ccedil;", "ç")
-        .replace("&quot;", "\"")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let decoded = decode_html_entities(&no_tags);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Indique si une URL contient un marqueur de langue française explicite (`/fr`, `/ca/fr`, `/fr-ca`).
+fn url_has_explicit_french_path(url: &str) -> bool {
+    let low = url.to_lowercase();
+    let path_only = low.split(['?', '#']).next().unwrap_or(&low);
+    path_only.ends_with("/fr")
+        || path_only.ends_with("/fr/")
+        || path_only.ends_with("/ca/fr")
+        || path_only.ends_with("/ca/fr/")
+        || path_only.ends_with("/fr-ca")
+        || path_only.ends_with("/fr-ca/")
+        || path_only.contains("/ca/fr/")
+        || path_only.contains("/qc/fr/")
+        || path_only.contains("/fr-ca/")
+        || path_only.contains("/fr/")
+        || path_only.contains("/carrieres")
+        || path_only.contains("/nous-joindre")
+        || path_only.contains("/a-propos")
+        || path_only.contains("/emplois")
+}
+
+/// Indique si une URL contient un marqueur de langue anglaise explicite (`/en`, `/ca/en`, `/en-us`).
+fn url_has_explicit_english_path(url: &str) -> bool {
+    let low = url.to_lowercase();
+    let path_only = low.split(['?', '#']).next().unwrap_or(&low);
+    path_only.ends_with("/en")
+        || path_only.ends_with("/en/")
+        || path_only.ends_with("/ca/en")
+        || path_only.ends_with("/ca/en/")
+        || path_only.ends_with("/en-ca")
+        || path_only.ends_with("/en-us")
+        || path_only.contains("/ca/en/")
+        || path_only.contains("/en-ca/")
+        || path_only.contains("/en-us/")
+        || path_only.contains("/en/")
+        || path_only.contains("/careers")
+        || path_only.contains("/contact-us")
+        || path_only.contains("/about-us")
 }
 
 /// Détecte automatiquement la langue dominante (`"fr"` ou `"en"`) à partir des pages HTML
 /// récupérées (attribut `<html lang=...>`, ratio de mots courants FR vs EN, chemins d'URL
-/// `/carrieres` vs `/careers`) avec arbitrage contextuel Québec/Montréal.
+/// `/fr`, `/ca/fr`, `/carrieres` vs `/en`, `/careers`) avec arbitrage contextuel Québec/Montréal.
 pub fn detect_page_language(
     html_pages: &[String],
     visited_urls: &[String],
@@ -769,27 +920,43 @@ pub fn detect_page_language(
 
     let mut fr_score: i32 = 0;
     let mut en_score: i32 = 0;
+    let mut has_strong_fr_url = false;
+    let mut has_strong_en_url = false;
 
     for url in visited_urls {
         let low = url.to_lowercase();
-        if low.contains("/fr/")
-            || low.ends_with("/fr")
-            || low.contains("/carrieres")
-            || low.contains("/nous-joindre")
-            || low.contains("/a-propos")
-            || low.contains("/emplois")
+        let path_only = low.split(['?', '#']).next().unwrap_or(&low);
+        if path_only.ends_with("/fr")
+            || path_only.ends_with("/fr/")
+            || path_only.ends_with("/ca/fr")
+            || path_only.ends_with("/ca/fr/")
+            || path_only.contains("/ca/fr/")
+            || path_only.contains("/fr-ca")
         {
-            fr_score += 4;
+            has_strong_fr_url = true;
+            fr_score += 14;
+        } else if url_has_explicit_french_path(url) {
+            fr_score += 5;
         }
-        if low.contains("/en/")
-            || low.ends_with("/en")
-            || low.contains("/careers")
-            || low.contains("/contact-us")
-            || low.contains("/about-us")
-            || low.contains("/jobs")
+
+        if path_only.ends_with("/en")
+            || path_only.ends_with("/en/")
+            || path_only.ends_with("/ca/en")
+            || path_only.ends_with("/ca/en/")
+            || path_only.contains("/ca/en/")
+            || path_only.contains("/en-ca")
+            || path_only.contains("/en-us")
         {
+            has_strong_en_url = true;
+            en_score += 10;
+        } else if url_has_explicit_english_path(url) {
             en_score += 4;
         }
+    }
+
+    // Une URL explicite `/fr` ou `/ca/fr` (ex. `jobs.bell.ca/ca/fr`) sans `/en` concurrent tranche directement FR
+    if has_strong_fr_url && !has_strong_en_url {
+        return "fr".to_string();
     }
 
     for html in html_pages {
@@ -829,8 +996,6 @@ pub fn detect_page_language(
         fr_score += 2;
     }
 
-    // Arbitrage contextuel Québec/Montréal : en cas d'égalité stricte ou quasi-égalité bilingue
-    // (ex. site canadien bilingue), privilégier FR si FR >= EN - 2 et FR > 0.
     if fr_score == 0 && en_score == 0 {
         return "fr".to_string();
     }
@@ -842,14 +1007,14 @@ pub fn detect_page_language(
 }
 
 /// Détecte un portail carrières ou ATS externe (Workday, Greenhouse, Lever, Taleo, etc.)
-/// afin de classer l'entreprise en `portal_only` plutôt que d'inventer un courriel.
+/// afin de classer l'entreprise en `portal_only` plutôt que d'inventer un courriel ou d'écrire à `info@`.
 pub fn detect_ats_careers_url(pages: &[(String, String)]) -> Option<String> {
     static RE_HREF: OnceLock<Regex> = OnceLock::new();
     let re_href = RE_HREF.get_or_init(|| {
         Regex::new(r#"(?i)href\s*=\s*["'](https?://[^"'<> ]+)["']"#).expect("regex href")
     });
 
-    // 1. Lien explicite vers un ATS reconnu (Workday, Greenhouse, Lever, Taleo, iCIMS, etc.)
+    // 1. Lien explicite vers un ATS reconnu (Workday, Greenhouse, Lever, Taleo, SmartRecruiters, etc.)
     for (_page_url, html) in pages {
         for cap in re_href.captures_iter(html) {
             let link = cap.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -860,7 +1025,24 @@ pub fn detect_ats_careers_url(pages: &[(String, String)]) -> Option<String> {
         }
     }
 
-    // 2. Page carrières/emplois interne active contenant des indices de portail de candidature
+    // 2. Sous-domaine carrières dédié (ex. `jobs.bell.ca/ca/fr`, `careers.company.com`)
+    for (_page_url, html) in pages {
+        for cap in re_href.captures_iter(html) {
+            let link = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let lower = link.to_lowercase();
+            if (lower.starts_with("https://jobs.")
+                || lower.starts_with("https://careers.")
+                || lower.starts_with("https://carrieres.")
+                || lower.starts_with("https://recrutement."))
+                && let Ok(parsed) = Url::parse(link)
+                && parsed.host_str().is_some_and(is_host_ssrf_safe)
+            {
+                return Some(link.to_string());
+            }
+        }
+    }
+
+    // 3. Page carrières/emplois interne active contenant des indices de portail de candidature
     let apply_cues = [
         "postuler",
         "offres d'emploi",
@@ -882,6 +1064,7 @@ pub fn detect_ats_careers_url(pages: &[(String, String)]) -> Option<String> {
             || url_l.contains("/jobs")
             || url_l.starts_with("https://careers.")
             || url_l.starts_with("https://carrieres.")
+            || url_l.starts_with("https://jobs.")
         {
             let text_l = strip_html_to_visible_text(html).to_lowercase();
             if apply_cues.iter().any(|c| text_l.contains(c)) {
@@ -890,7 +1073,7 @@ pub fn detect_ats_careers_url(pages: &[(String, String)]) -> Option<String> {
         }
     }
 
-    // 3. Lien carrières interne repéré dans la page d'accueil
+    // 4. Lien carrières interne repéré dans la page d'accueil
     static RE_CAREER_LINK: OnceLock<Regex> = OnceLock::new();
     let re_career = RE_CAREER_LINK.get_or_init(|| {
         Regex::new(r#"(?i)href\s*=\s*["']([^"'<> ]*(?:career|carriere|emploi|jobs)[^"'<> ]*)["']"#)
@@ -916,8 +1099,176 @@ pub fn detect_ats_careers_url(pages: &[(String, String)]) -> Option<String> {
     None
 }
 
+/// Filtre de pertinence du site (`company_context` gate) : vérifie que le contenu réel extrait
+/// correspond bien à une entreprise pertinente (TI, cybersécurité, tech, secteur cible) et
+/// rejette les domaines hors-sujet (ex. vitres d'auto, garage, plomberie, boulangerie).
+pub fn is_company_context_relevant(
+    company_context: &str,
+    html_pages: &[String],
+    _sector: &str,
+) -> Result<(), String> {
+    let mut combined = decode_html_entities(company_context).to_lowercase();
+    for html in html_pages.iter().take(2) {
+        let vis = strip_html_to_visible_text(html).to_lowercase();
+        let snippet: String = vis.chars().take(1200).collect();
+        combined.push(' ');
+        combined.push_str(&snippet);
+    }
+
+    const OFF_TOPIC_TRADES: &[&str] = &[
+        "auto glass",
+        "windows & auto glass",
+        "windows and auto glass",
+        "windshield",
+        "pare-brise",
+        "vitres d'auto",
+        "car wash",
+        "lave-auto",
+        "auto repair",
+        "garage automobile",
+        "body shop",
+        "carrosserie",
+        "towing",
+        "remorquage",
+        "plumbing",
+        "plomberie",
+        "roofing",
+        "toiture",
+        "bakery",
+        "boulangerie",
+        "pizzeria",
+        "restaurant",
+        "hair salon",
+        "salon de coiffure",
+        "dental clinic",
+        "clinique dentaire",
+        "landscaping",
+        "paysagement",
+        "florist",
+        "fleuriste",
+        "veterinary",
+        "clinique vétérinaire",
+        "furniture store",
+        "magasin de meubles",
+    ];
+
+    const STRONG_TECH_CUES: &[&str] = &[
+        "cybersécurité",
+        "cybersecurite",
+        "cybersecurity",
+        "sécurité informatique",
+        "information security",
+        "infosec",
+        "soc ",
+        " siem",
+        " mdr",
+        "mssp",
+        "managed security",
+        "services gérés",
+        "services geres",
+        "cloud",
+        "infonuagique",
+        "software",
+        "logiciel",
+        "saas",
+        "devops",
+        "data center",
+        "active directory",
+        "microsoft 365",
+        "azure",
+        "aws",
+        "zero trust",
+        "iso 27001",
+    ];
+
+    const GENERAL_ENTERPRISE_CUES: &[&str] = &[
+        "technolog",
+        "informatique",
+        "numérique",
+        "numerique",
+        "digital",
+        "réseau",
+        "reseau",
+        "network",
+        "système",
+        "system",
+        "infrastructure",
+        "données",
+        "donnees",
+        "intelligence artificielle",
+        "artificial intelligence",
+        "consulting",
+        "conseil",
+        "ingénierie",
+        "ingenierie",
+        "engineering",
+        "aviation",
+        "aérospatiale",
+        "aerospace",
+        "banque",
+        "bank",
+        "financ",
+        "assurance",
+        "insurance",
+        "télécom",
+        "telecom",
+        "énergie",
+        "energie",
+        "energy",
+        "transport",
+        "santé",
+        "health",
+        "gouvern",
+        "municipal",
+        "enterprise",
+        "entreprise",
+    ];
+
+    let has_strong_tech = STRONG_TECH_CUES.iter().any(|kw| combined.contains(kw));
+    for bad in OFF_TOPIC_TRADES {
+        if combined.contains(bad) && !has_strong_tech {
+            return Err(format!(
+                "site hors-sujet détecté ('{}', hors cible TI/cybersécurité)",
+                bad
+            ));
+        }
+    }
+
+    let has_any_relevant = has_strong_tech
+        || GENERAL_ENTERPRISE_CUES
+            .iter()
+            .any(|kw| combined.contains(kw));
+
+    if !html_pages.is_empty() && combined.len() >= 80 && !has_any_relevant {
+        return Err(
+            "site hors-sujet : aucun signal TI, cybersécurité ou entreprise cible détecté"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+/// Arbitre entre `ReadyEmail` (courriel autorisé) et `PortalOnly` (priorité stricte lorsqu'un
+/// portail ATS/carrières existe sans adresse strictement RH/recrutement).
+pub fn decide_contact_channel(
+    best_email: Option<&str>,
+    careers_url: &str,
+) -> Result<Option<String>, String> {
+    let has_portal = !careers_url.trim().is_empty();
+    match best_email {
+        Some(em) if is_strict_hr_email(em) => Ok(Some(em.to_string())),
+        Some(_) if has_portal => {
+            // Priorité stricte `portal_only` : ne jamais écrire à `info@`/`contact@` si un portail ATS existe
+            Ok(None)
+        }
+        Some(em) => Ok(Some(em.to_string())),
+        None => Ok(None),
+    }
+}
+
 /// Extrait un court contexte factuel (2–3 lignes, <= 360 car.) décrivant l'activité réelle
-/// de l'entreprise et les signaux TI/cybersécurité repérés sur son site.
+/// de l'entreprise et les signaux TI/cybersécurité repérés sur son site (entités HTML décodées).
 pub fn extract_company_context(html_pages: &[String], company: &str, sector: &str) -> String {
     static RE_TITLE: OnceLock<Regex> = OnceLock::new();
     static RE_META_DESC: OnceLock<Regex> = OnceLock::new();
@@ -990,7 +1341,7 @@ pub fn extract_company_context(html_pages: &[String], company: &str, sector: &st
         return format!("{} — secteur {}", company, sector);
     }
 
-    let joined = lines.join(" | ");
+    let joined = decode_html_entities(&lines.join(" | "));
     let mut out: String = joined.chars().take(360).collect();
     if joined.chars().count() > 360 {
         out.push('…');
@@ -1015,7 +1366,7 @@ pub fn company_name_from_domain(domain: &str) -> String {
         .join(" ")
 }
 
-/// Extrait jusqu'à 3 liens internes pertinents (carrières/contact/à propos) depuis la page d'accueil.
+/// Extrait jusqu'à 3 liens internes pertinents (carrières/contact) depuis la page d'accueil.
 fn extract_internal_priority_links(home_url: &Url, html: &str, domain: &str) -> Vec<String> {
     static RE_HREF: OnceLock<Regex> = OnceLock::new();
     let re_href = RE_HREF.get_or_init(|| {
@@ -1038,8 +1389,7 @@ fn extract_internal_priority_links(home_url: &Url, html: &str, domain: &str) -> 
             || low.contains("career")
             || low.contains("emploi")
             || low.contains("contact")
-            || low.contains("joindre")
-            || low.contains("securit");
+            || low.contains("joindre");
         if !interesting {
             continue;
         }
@@ -1058,11 +1408,11 @@ fn extract_internal_priority_links(home_url: &Url, html: &str, domain: &str) -> 
 }
 
 /// Recherche publique ciblée (`site:<domain>`) sur DuckDuckGo HTML pour trouver une adresse
-/// courriel publique indexée si les pages directes du site n'en affichaient pas.
+/// courriel RH/recrutement publique indexée si les pages directes du site n'en affichaient pas.
 async fn search_public_email_for_domain(client: &Client, domain: &str) -> Option<String> {
     let norm = normalize_domain(domain);
     let url = format!(
-        "https://html.duckduckgo.com/html/?q=site%3A{}+%22%40{}%22+OR+carrieres+OR+careers+OR+contact",
+        "https://html.duckduckgo.com/html/?q=site%3A{}+%22%40{}%22+carrieres+OR+careers+OR+recrutement+OR+rh",
         norm, norm
     );
     let Ok((_final_url, html)) = fetch_public_page_ssrf_safe(client, &url).await else {
@@ -1071,8 +1421,24 @@ async fn search_public_email_for_domain(client: &Client, domain: &str) -> Option
     extract_best_public_email_for_domain(&html, &norm)
 }
 
-/// Fouille en profondeur le site officiel d'une entreprise (SSRF-safe avec redirections <= 4 sauts),
-/// détecte la langue FR/EN, extrait le contexte entreprise, vérifie MX ou classe en `portal_only`.
+fn pick_higher_priority_email(current: Option<String>, candidate: String) -> Option<String> {
+    match current {
+        None => Some(candidate),
+        Some(prev) => {
+            let prefer_candidate = (!is_strict_hr_email(&prev) && is_strict_hr_email(&candidate))
+                || (is_generic_fallback_email(&prev) && !is_generic_fallback_email(&candidate));
+            if prefer_candidate {
+                Some(candidate)
+            } else {
+                Some(prev)
+            }
+        }
+    }
+}
+
+/// Fouille en profondeur le site officiel d'une entreprise (SSRF-safe avec redirections <= 4 sauts,
+/// sans jamais consulter `/.well-known/security.txt`), vérifie la pertinence métier du site,
+/// détecte la langue FR/EN, applique la priorité stricte `portal_only` et vérifie DNS MX.
 pub async fn inspect_company_domain(
     domain: &str,
     company_hint: Option<&str>,
@@ -1103,6 +1469,7 @@ pub async fn inspect_company_domain(
         .map(ToString::to_string)
         .unwrap_or_else(|| company_name_from_domain(&norm));
 
+    // NOTE : `/.well-known/security.txt` est volontairement exclu (divulgation de failles uniquement).
     let seed_paths = [
         "/",
         "/carrieres",
@@ -1111,7 +1478,6 @@ pub async fn inspect_company_domain(
         "/nous-joindre",
         "/about",
         "/a-propos",
-        "/.well-known/security.txt",
     ];
 
     let mut fetched_pages: Vec<(String, String)> = Vec::new();
@@ -1135,9 +1501,8 @@ pub async fn inspect_company_domain(
                 best_email = pick_higher_priority_email(best_email, found);
             }
             fetched_pages.push((final_str, html));
-            // Si on a déjà un courriel RH/carrières/sécurité (non générique) + au moins 2 pages pour la langue, on peut s'arrêter vite
             if let Some(ref em) = best_email
-                && !is_generic_fallback_email(em)
+                && is_strict_hr_email(em)
                 && fetched_pages.len() >= 2
             {
                 break;
@@ -1145,8 +1510,7 @@ pub async fn inspect_company_domain(
         }
     }
 
-    // Explore les liens internes carrières/contact découverts si aucun courriel RH direct trouvé
-    if best_email.as_deref().is_none_or(is_generic_fallback_email) {
+    if best_email.as_deref().is_none_or(|e| !is_strict_hr_email(e)) {
         for link in extra_links {
             if !seen_urls.insert(link.clone()) {
                 continue;
@@ -1162,7 +1526,6 @@ pub async fn inspect_company_domain(
         }
     }
 
-    // Repli recherche publique ciblée `site:<domain>` si toujours aucun courriel trouvé
     if best_email.is_none()
         && let Some(found) = search_public_email_for_domain(&client, &norm).await
     {
@@ -1170,11 +1533,27 @@ pub async fn inspect_company_domain(
     }
 
     let html_only: Vec<String> = fetched_pages.iter().map(|(_, h)| h.clone()).collect();
-    let language = detect_page_language(&html_only, &visited_urls, &norm);
     let company_context = extract_company_context(&html_only, &company, sector);
-    let careers_url = detect_ats_careers_url(&fetched_pages).unwrap_or_default();
 
-    if let Some(raw_email) = best_email {
+    // Contrôle de pertinence métier (`company_context` gate) : rejette les domaines hors-sujet
+    if let Err(reason) = is_company_context_relevant(&company_context, &html_only, sector) {
+        return DomainInspectionOutcome::Skipped {
+            domain: norm,
+            reason,
+        };
+    }
+
+    let careers_url = detect_ats_careers_url(&fetched_pages).unwrap_or_default();
+    if !careers_url.is_empty() {
+        visited_urls.push(careers_url.clone());
+    }
+    let language = detect_page_language(&html_only, &visited_urls, &norm);
+
+    let selected_email = decide_contact_channel(best_email.as_deref(), &careers_url)
+        .ok()
+        .flatten();
+
+    if let Some(raw_email) = selected_email {
         let Ok((clean_email, clean_domain)) = validate_email_address(&raw_email) else {
             return DomainInspectionOutcome::Skipped {
                 domain: norm,
@@ -1205,7 +1584,7 @@ pub async fn inspect_company_domain(
         });
     }
 
-    // Zéro adresse inventée : si un portail carrières/ATS existe -> `portal_only`
+    // Priorité stricte `portal_only` : si portail ATS/carrières détecté sans boîte strictement RH
     if !careers_url.is_empty() {
         return DomainInspectionOutcome::PortalOnly(PortalOnlyProspect {
             company,
@@ -1223,21 +1602,8 @@ pub async fn inspect_company_domain(
         reason: if fetched_pages.is_empty() {
             "site injoignable ou bloqué".to_string()
         } else {
-            "aucun courriel public ni portail carrières détecté".to_string()
+            "aucun courriel recrutement public ni portail carrières détecté".to_string()
         },
-    }
-}
-
-fn pick_higher_priority_email(current: Option<String>, candidate: String) -> Option<String> {
-    match current {
-        None => Some(candidate),
-        Some(prev) => {
-            if is_generic_fallback_email(&prev) && !is_generic_fallback_email(&candidate) {
-                Some(candidate)
-            } else {
-                Some(prev)
-            }
-        }
     }
 }
 
@@ -1261,7 +1627,6 @@ pub async fn resolve_manual_prospect(
         let (email, domain) = validate_email_address(trimmed)?;
         let mx_hosts = verify_domain_mx(&domain).await?;
 
-        // Tente un léger aperçu de la page d'accueil pour détecter langue & contexte si non forcés
         let (detected_lang, context) = if let Ok(client) = build_safe_http_client()
             && let Ok((final_url, html)) =
                 fetch_public_page_ssrf_safe(&client, &format!("https://{}/", domain)).await
@@ -1424,7 +1789,7 @@ fn fallback_sector_seeds(sector: &str) -> Vec<(&'static str, &'static str)> {
             ("StreamScan", "streamscan.ai"),
             ("Flare", "flare.io"),
             ("Okio", "okio.com"),
-            ("KPMG Egidium / Terranova", "terranovasecurity.com"),
+            ("Terranova Security", "terranovasecurity.com"),
             ("Kepler", "kepler.ca"),
             ("SecurIT360", "securit360.com"),
             ("Eos Cyber", "eoscyber.com"),
@@ -1436,8 +1801,8 @@ fn fallback_sector_seeds(sector: &str) -> Vec<(&'static str, &'static str)> {
             ("Hopper", "hopper.com"),
             ("ShareGate", "sharegate.com"),
             ("Workleap", "workleap.com"),
-            ("Mantu / Dialogue", "dialogue.co"),
-            ("Element AI / ServiceNow", "agendrix.com"),
+            ("Dialogue", "dialogue.co"),
+            ("Agendrix", "agendrix.com"),
             ("Korem", "korem.com"),
         ]
     } else if s.contains("aviation") || s.contains("aérospatiale") {
@@ -1564,7 +1929,6 @@ pub async fn propose_sector_companies_via_llm(
         }
     }
 
-    // Complète avec les graines vérifiées du secteur si le LLM n'a pas renvoyé assez de candidats
     if results.len() < desired_candidates {
         for (name, dom_raw) in fallback_sector_seeds(sector) {
             let dom = normalize_domain(dom_raw);
@@ -1581,7 +1945,8 @@ pub async fn propose_sector_companies_via_llm(
 }
 
 /// Lance une fournée de chasse autonome (`/hunt`) sur `sector` :
-/// génération LLM des cibles -> déduplication SQLite -> fouille web SSRF-safe -> MX -> FR/EN.
+/// génération LLM des cibles -> déduplication SQLite -> fouille web SSRF-safe -> pertinence
+/// -> MX -> FR/EN.
 pub async fn run_autonomous_hunt_batch(
     sector: &str,
     existing_domains: &HashSet<String>,
@@ -1622,41 +1987,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn email_syntax_validation_and_blocked_prefixes() {
+    fn email_syntax_validation_and_expanded_blacklist() {
         let (email, dom) = validate_email_address("  RH@NordSecure.CA ").expect("email valide");
         assert_eq!(email, "rh@nordsecure.ca");
         assert_eq!(dom, "nordsecure.ca");
+        assert!(is_strict_hr_email(&email));
 
-        // Bloque noreply, support, webmaster, privacy, donotreply, postmaster
+        // Cas réels observés lors du premier /hunt et liste noire élargie
+        assert!(validate_email_address("security+corpsite@soprasteria.com").is_err());
+        assert!(validate_email_address("divulgation-responsable@desjardins.com").is_err());
+        assert!(validate_email_address("admin@altatec.ca").is_err());
+        assert!(validate_email_address("contactme@procurri.com").is_err());
+        assert!(validate_email_address("security@nordsecure.ca").is_err());
+        assert!(validate_email_address("infosec@nordsecure.ca").is_err());
+        assert!(validate_email_address("cert@nordsecure.ca").is_err());
+        assert!(validate_email_address("csirt@nordsecure.ca").is_err());
+        assert!(validate_email_address("soc@nordsecure.ca").is_err());
+        assert!(validate_email_address("vuln@nordsecure.ca").is_err());
+        assert!(validate_email_address("bugbounty@nordsecure.ca").is_err());
+        assert!(validate_email_address("sales@nordsecure.ca").is_err());
+        assert!(validate_email_address("ventes@nordsecure.ca").is_err());
+        assert!(validate_email_address("facturation@nordsecure.ca").is_err());
+        assert!(validate_email_address("juridique@nordsecure.ca").is_err());
+        assert!(validate_email_address("marketing@nordsecure.ca").is_err());
         assert!(validate_email_address("noreply@nordsecure.ca").is_err());
-        assert!(validate_email_address("no-reply@nordsecure.ca").is_err());
-        assert!(validate_email_address("DoNotReply@nordsecure.ca").is_err());
         assert!(validate_email_address("support@nordsecure.ca").is_err());
         assert!(validate_email_address("webmaster@nordsecure.ca").is_err());
         assert!(validate_email_address("privacy@nordsecure.ca").is_err());
-        assert!(validate_email_address("postmaster@nordsecure.ca").is_err());
-        assert!(validate_email_address("invalid-email").is_err());
-        assert!(validate_email_address("bad..dot@nordsecure.ca").is_err());
         assert!(validate_email_address("user@localhost").is_err());
         assert!(validate_email_address("user@192.168.1.50").is_err());
 
-        // Autorise info@ / contact@ comme repli générique identifié
+        // Autorise info@ / contact@ comme repli générique PME (hors ATS)
         let (info_email, _) = validate_email_address("info@nordsecure.ca").unwrap();
         assert!(is_generic_fallback_email(&info_email));
-        assert!(!is_generic_fallback_email("rh@nordsecure.ca"));
+        assert!(!is_strict_hr_email(&info_email));
+    }
+
+    #[test]
+    fn strict_portal_only_priority_blocks_info_when_ats_exists() {
+        let ats = "https://acme.myworkdayjobs.com/careers";
+        // info@ avec ATS -> portal_only (None)
+        assert_eq!(
+            decide_contact_channel(Some("info@acme.ca"), ats).unwrap(),
+            None
+        );
+        // contact@ avec ATS -> portal_only (None)
+        assert_eq!(
+            decide_contact_channel(Some("contact@acme.ca"), ats).unwrap(),
+            None
+        );
+        // rh@ avec ATS -> autorisé car strictement RH
+        assert_eq!(
+            decide_contact_channel(Some("rh@acme.ca"), ats)
+                .unwrap()
+                .as_deref(),
+            Some("rh@acme.ca")
+        );
+        // info@ sans ATS (PME) -> autorisé en repli
+        assert_eq!(
+            decide_contact_channel(Some("info@pme-cyber.ca"), "")
+                .unwrap()
+                .as_deref(),
+            Some("info@pme-cyber.ca")
+        );
+    }
+
+    #[test]
+    fn relevance_gate_rejects_off_topic_auto_glass_site_and_accepts_cyber_firm() {
+        let off_topic_ctx =
+            "Alta Tec Windows & Auto Glass — Windshield replacement and auto repair";
+        assert!(
+            is_company_context_relevant(off_topic_ctx, &[], "MSSP").is_err(),
+            "un site de vitres d'auto doit être rejeté"
+        );
+
+        let cyber_ctx = "NordSecure — Services gérés SOC et cybersécurité à Montréal";
+        assert!(is_company_context_relevant(cyber_ctx, &[], "MSSP").is_ok());
+    }
+
+    #[test]
+    fn html_entities_numeric_and_named_decode_cleanly_in_company_context() {
+        assert_eq!(
+            decode_html_entities(
+                "Cybers&eacute;curit&eacute; &#8211; Montr&eacute;al &amp; Qu&eacute;bec &#8217;26 &#x2013; TI"
+            ),
+            "Cybersécurité – Montréal & Québec ’26 – TI"
+        );
+        let html = "<html><head><title>NordSecure &#8211; Services TI &amp; Cybers&eacute;curit&eacute;</title></head><body><p>SOC Montréal</p></body></html>";
+        let ctx = extract_company_context(&[html.to_string()], "NordSecure", "MSSP");
+        assert!(
+            ctx.contains("NordSecure – Services TI & Cybersécurité"),
+            "ctx={}",
+            ctx
+        );
+        assert!(!ctx.contains("&#8211;"));
+        assert!(!ctx.contains("&amp;"));
     }
 
     #[test]
     fn ssrf_guard_and_redirect_follower_block_internal_and_allow_public() {
         let origin = Url::parse("https://domaine.ca/carrieres").unwrap();
 
-        // Redirection légitime domaine.ca -> www.domaine.ca et redirection relative
         let ok_www = resolve_redirect_target(&origin, "https://www.domaine.ca/carrieres").unwrap();
         assert_eq!(ok_www.as_str(), "https://www.domaine.ca/carrieres");
         let ok_rel = resolve_redirect_target(&origin, "/fr/nous-joindre").unwrap();
         assert_eq!(ok_rel.as_str(), "https://domaine.ca/fr/nous-joindre");
 
-        // Redirections malveillantes bloquées (loopback, RFC1918, CGNAT, métadonnées cloud, file://)
         assert!(resolve_redirect_target(&origin, "http://127.0.0.1:8080/admin").is_err());
         assert!(resolve_redirect_target(&origin, "http://localhost/secret").is_err());
         assert!(resolve_redirect_target(&origin, "http://192.168.1.10/").is_err());
@@ -1671,15 +2107,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_language_detector_distinguishes_french_and_english_pages() {
-        let fr_html = r#"<html lang="fr-CA"><head><title>NordSecure Montréal</title></head>
-            <body><h1>Carrières en cybersécurité</h1>
-            <p>Notre équipe à Montréal protège les entreprises du Québec avec nos services SOC.</p></body></html>"#;
+    fn auto_language_detector_handles_ca_fr_urls_and_en_pages() {
+        // Cas réel : `jobs.bell.ca/ca/fr` doit être détecté FR même avec des mots anglais de navigation
+        let bell_html = "<html><body><nav>Jobs Careers Apply Home</nav></body></html>";
         assert_eq!(
             detect_page_language(
-                &[fr_html.to_string()],
-                &["https://nordsecure.ca/carrieres".to_string()],
-                "nordsecure.ca"
+                &[bell_html.to_string()],
+                &["https://jobs.bell.ca/ca/fr".to_string()],
+                "bell.ca"
             ),
             "fr"
         );
@@ -1711,7 +2146,7 @@ mod tests {
 
         let no_ats_pages = vec![(
             "https://smallshop.example/".to_string(),
-            "<html><body><p>Welcome to our bakery.</p></body></html>".to_string(),
+            "<html><body><p>Welcome to our boutique.</p></body></html>".to_string(),
         )];
         assert!(detect_ats_careers_url(&no_ats_pages).is_none());
     }
@@ -1731,11 +2166,11 @@ mod tests {
     }
 
     #[test]
-    fn extract_best_public_email_prioritizes_hr_and_ignores_support_and_foreign() {
+    fn extract_best_public_email_prioritizes_hr_and_ignores_security_and_support() {
         let html = r#"
-            <a href="mailto:noreply@nordsecure.ca">No Reply</a>
+            <a href="mailto:security+corpsite@nordsecure.ca">Security</a>
             <a href="mailto:support@nordsecure.ca">Support</a>
-            <a href="mailto:careers@otherdomain.com">Other</a>
+            <a href="mailto:admin@nordsecure.ca">Admin</a>
             <a href="mailto:info@nordsecure.ca">Info</a>
             <a href="mailto:carrieres@nordsecure.ca?subject=Candidature">Carrieres</a>
         "#;

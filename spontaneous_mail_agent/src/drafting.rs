@@ -1,6 +1,15 @@
 //! Rédaction « Zéro AI Slop » de candidatures spontanées via `ollama_client`
-//! (tour RX 7900 XT `qwen4-agent:stable` + repli local ROG), ancrée dans `cv_master.json`
-//! et les règles de `rx-node/skills/outreach-email/SKILL.md`, avec vérificateur déterministe.
+//! (tour RX 7900 XT `qwen4-agent:stable` + repli local ROG), ancrée dans `cv_master.json`,
+//! `profile_highlights.json` (optionnel) et `rx-node/skills/outreach-email/SKILL.md`.
+//!
+//! Structure imposée (FR et EN) :
+//! 1. Salutation sobre (`Bonjour,` / `Hello,`)
+//! 2. Présentation directe du candidat en premier (nom, fin de bac < 1 an, poste visé)
+//! 3. Compétences, expérience terrain et projets IA + cybersécurité reliés à `company_context`
+//! 4. Mention naturelle que le CV est déjà en pièce jointe
+//! 5. Clôture professionnelle orientée réponse par courriel (sans pousser vers un appel)
+//! 6. Signature propre ajoutée de manière déterministe (nom + `GMAIL_USER` + liens optionnels,
+//!    strictement SANS numéro de téléphone).
 
 use crate::db::Prospect;
 use ollama_client::{ChatRequestOptions, OllamaConfig, ThinkLevel};
@@ -11,8 +20,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub const MIN_BODY_WORDS: usize = 80;
-pub const MAX_BODY_WORDS: usize = 160;
+pub const MIN_BODY_WORDS: usize = 85;
+pub const MAX_BODY_WORDS: usize = 175;
 pub const MAX_EM_DASHES: usize = 1;
 
 /// Liste des clichés IA bannis alignée sur `rx-node/skills/outreach-email/SKILL.md`.
@@ -49,14 +58,34 @@ const BANNED_AI_SLOP: &[&str] = &[
     "robuste",
 ];
 
+/// Formulations incohérentes suggérant que le CV n'est pas déjà joint au courriel.
+const BANNED_ATTACHMENT_CONTRADICTIONS: &[&str] = &[
+    "i can send my resume",
+    "i can send you my resume",
+    "i can send my cv",
+    "i can send you my cv",
+    "i can share my resume",
+    "i can share my cv",
+    "happy to send my resume",
+    "happy to send you my resume",
+    "can send over my resume",
+    "send my resume upon request",
+    "je peux vous envoyer mon cv",
+    "je peux vous transmettre mon cv",
+    "je pourrai vous envoyer mon cv",
+    "je pourrais vous envoyer mon cv",
+    "je serais ravi de vous envoyer mon cv",
+    "mon cv sur demande",
+];
+
 const FALLBACK_OUTREACH_SKILL_RULES: &str = "\
 Règles strictes Zéro AI Slop :
-- Corps du courriel : 80 à 160 mots maximum (hors signature), ton sobre, direct et factuel.
+- Corps du courriel : 85 à 175 mots maximum (hors signature), ton sobre, direct et factuel.
 - Objet : 4 à 9 mots, concret et informatif.
 - 0 point d'exclamation (!), maximum 1 tiret cadratin (—) dans tout le courriel.
 - Bannir tout cliché IA (FR/EN) et toute flatterie artificielle.
-- N'inventer aucune expérience, certification, métrique ni outil absent du profil vérifié.
-- Zéro placeholder non rempli ([...], <...>, TODO) et zéro syntaxe LaTeX/Markdown.";
+- N'inventer aucune expérience, certification, métrique ni activité d'entreprise absente des faits vérifiés.
+- Zéro numéro de téléphone, zéro placeholder ([...], <...>, TODO) et zéro syntaxe LaTeX/Markdown.";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CandidateMaster {
@@ -83,6 +112,7 @@ pub struct CandidateIdentity {
     #[serde(default)]
     pub courriel: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub telephone: String,
 }
 
@@ -128,6 +158,10 @@ pub struct ProfileHighlights {
     pub target_roles: Vec<String>,
     #[serde(default)]
     pub availability: String,
+    #[serde(default)]
+    pub github_url: String,
+    #[serde(default)]
+    pub linkedin_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +197,31 @@ fn normalize_cmp(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Détecte tout numéro de téléphone nord-américain ou international courant
+/// (ex. `(514) 555-1234`, `514-555-1234`, `+1 514 555 1234`, `514.555.1234`).
+pub fn contains_phone_number(text: &str) -> bool {
+    static RE_PHONE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PHONE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^\d])(?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]\d{3}[\s.\-]\d{4}(?:[^\d]|$)",
+        )
+        .expect("regex phone")
+    });
+    re.is_match(text)
+}
+
+/// Vérifie qu'un texte (corps complet ou signature) ne contient aucun numéro de téléphone.
+pub fn verify_no_phone_number(text: &str) -> Result<(), String> {
+    if contains_phone_number(text) {
+        Err(
+            "Numéro de téléphone détecté et strictement interdit dans le courriel ou la signature."
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
 }
 
 /// Charge les faits vérifiés du candidat depuis `job_agent/contexte/cv_master.json`.
@@ -320,12 +379,35 @@ pub fn count_words(text: &str) -> usize {
         .count()
 }
 
+/// Retire une éventuelle répétition finale du nom ou des coordonnées du candidat après la formule
+/// de politesse afin d'éviter toute double signature avant l'ajout déterministe de `build_signature_block`.
+fn strip_trailing_candidate_signature(body: &str, candidate_name: &str) -> String {
+    let norm_name = normalize_cmp(candidate_name);
+    let mut lines: Vec<&str> = body.trim().lines().collect();
+    while let Some(last) = lines.last().copied() {
+        let l_trim = last.trim();
+        let l_norm = normalize_cmp(l_trim);
+        if l_trim.is_empty()
+            || (!norm_name.is_empty() && l_norm == norm_name)
+            || l_trim.contains('@')
+            || contains_phone_number(l_trim)
+        {
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
 /// Vérificateur déterministe en Rust avant validation d'un brouillon de candidature spontanée :
 /// - Rejette tout cliché AI slop banni (FR & EN)
+/// - Rejette tout numéro de téléphone (`(xxx) xxx-xxxx`, `xxx-xxx-xxxx`, etc.)
+/// - Rejette toute formulation incohérente sur la pièce jointe (« I can send my résumé », etc.)
 /// - Rejette tout placeholder non rempli (`[...]`, `<...>`, `{{...}}`, `TODO`, `FIXME`, `TBD`)
 /// - Rejette tout point d'exclamation (`!`)
 /// - Rejette plus d'un tiret cadratin (`—`)
-/// - Rejette tout texte hors plage `80..=160` mots ou objet vide / contenant LaTeX `$...$`
+/// - Rejette tout texte hors plage `85..=175` mots ou objet vide / contenant LaTeX `$...$`
 pub fn verify_outreach_draft(subject: &str, body: &str) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     let subj = subject.trim();
@@ -351,6 +433,13 @@ pub fn verify_outreach_draft(subject: &str, body: &str) -> Result<(), Vec<String
     }
 
     let combined = format!("{}\n{}", subj, body_t);
+
+    if contains_phone_number(&combined) {
+        violations.push(
+            "Numéro de téléphone interdit dans le courriel (contact exclusivement par courriel)"
+                .to_string(),
+        );
+    }
 
     if combined.contains('!') {
         violations.push("Point d'exclamation interdit dans un courriel sobre".to_string());
@@ -384,6 +473,16 @@ pub fn verify_outreach_draft(subject: &str, body: &str) -> Result<(), Vec<String
     }
 
     let norm = normalize_cmp(&combined);
+    for phrase in BANNED_ATTACHMENT_CONTRADICTIONS {
+        let np = normalize_cmp(phrase);
+        if !np.is_empty() && norm.contains(&np) {
+            violations.push(format!(
+                "Formulation incohérente sur la pièce jointe (le CV est déjà joint) : '{}'",
+                phrase
+            ));
+        }
+    }
+
     for cliche in BANNED_AI_SLOP {
         let nc = normalize_cmp(cliche);
         if !nc.is_empty() && norm.contains(&nc) {
@@ -413,31 +512,75 @@ fn strip_thinking_and_extract_json(raw: &str) -> Option<&str> {
     }
 }
 
-/// Construit une signature sobre sur lignes séparées (sans tirets cadratins) ajoutée à l'envoi.
-pub fn build_signature_block(id: &CandidateIdentity) -> String {
-    let mut lines = vec![id.nom.trim().to_string()];
-    if !id.titre.trim().is_empty() {
-        lines.push(id.titre.trim().to_string());
+/// Construit une signature propre et déterministe :
+/// - Nom complet (`id.nom`)
+/// - Adresse courriel d'envoi (`GMAIL_USER` prioritaire, repli `id.courriel`)
+/// - Liens GitHub / LinkedIn optionnels si configurés dans `profile_highlights.json`
+///
+/// **Strictement aucun numéro de téléphone.**
+pub fn build_signature_block(
+    id: &CandidateIdentity,
+    sender_email: Option<&str>,
+    highlights: Option<&ProfileHighlights>,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let name = id.nom.trim();
+    if !name.is_empty() && !contains_phone_number(name) {
+        lines.push(name.to_string());
     }
-    let mut contact = Vec::new();
-    if !id.localisation.trim().is_empty() {
-        contact.push(id.localisation.trim().to_string());
+
+    let email = sender_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@'))
+        .or_else(|| {
+            let fallback = id.courriel.trim();
+            if fallback.contains('@') {
+                Some(fallback)
+            } else {
+                None
+            }
+        });
+    if let Some(em) = email {
+        lines.push(em.to_string());
     }
-    if !id.telephone.trim().is_empty() {
-        contact.push(id.telephone.trim().to_string());
+
+    if let Some(h) = highlights {
+        let mut links = Vec::new();
+        let gh = h.github_url.trim();
+        if gh.starts_with("http://") || gh.starts_with("https://") {
+            links.push(format!("GitHub : {}", gh));
+        }
+        let li = h.linkedin_url.trim();
+        if li.starts_with("http://") || li.starts_with("https://") {
+            links.push(format!("LinkedIn : {}", li));
+        }
+        if !links.is_empty() {
+            lines.push(links.join(" | "));
+        }
     }
-    if !id.courriel.trim().is_empty() {
-        contact.push(id.courriel.trim().to_string());
-    }
-    if !contact.is_empty() {
-        lines.push(contact.join(" | "));
-    }
+
     lines.join("\n")
 }
 
+/// Construit la signature complète pour un workspace (utilisé pour l'aperçu Telegram et l'envoi SMTP).
+pub fn build_workspace_signature(workspace_dir: &Path, sender_email: Option<&str>) -> String {
+    let highlights = load_profile_highlights(workspace_dir);
+    let env_gmail = std::env::var("GMAIL_USER").ok();
+    let effective_email = sender_email.or(env_gmail.as_deref());
+    match load_candidate_master(workspace_dir) {
+        Ok(master) => build_signature_block(&master.identite, effective_email, highlights.as_ref()),
+        Err(_) => effective_email
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
 /// Génère un brouillon de candidature spontanée vérifié (Zéro AI Slop) via `ollama_client`,
-/// ancré dans `cv_master.json`, le fichier optionnel `profile_highlights.json` et le contexte
-/// réel de l'entreprise (`prospect.company_context`), en FR ou EN selon `prospect.language`.
+/// suivant strictement la structure en 5 points (présentation candidat d'abord -> compétences/projets
+/// reliés au contexte réel -> CV déjà en pièce jointe -> clôture par courriel) + signature
+/// déterministe ajoutée séparément sans numéro de téléphone.
 pub async fn draft_outreach_email(
     workspace_dir: &Path,
     prospect: &Prospect,
@@ -453,31 +596,39 @@ pub async fn draft_outreach_email(
 
     let is_en = prospect.language.eq_ignore_ascii_case("en");
     let lang_label = if is_en { "anglais" } else { "français" };
-    let angle_guidance = if is_en {
-        "Write in natural, concise Canadian/North American professional English. \
-         Anchor the opening in the target company's actual activity/IT context (without flattery), \
-         highlight that the candidate is finishing a Cybersecurity bachelor's degree (< 1 year left), \
-         mention concrete personal cybersecurity & AI engineering projects plus hands-on IT support / \
-         Active Directory / Entra ID / L1 incident experience, and close with a simple, direct call to action."
+    let structure_guidance = if is_en {
+        format!(
+            "MANDATORY EMAIL STRUCTURE (Canadian/North American professional English, sober and direct):\n\
+             1. Simple greeting: 'Hello,'\n\
+             2. Introduce the candidate FIRST (DO NOT open by describing the company): introduce yourself by full name ('{}'), state clearly that you are finishing a bachelor's degree in cybersecurity (< 1 year left), and state the target role (junior cybersecurity / SOC / IT security role).\n\
+             3. Present verified skills, hands-on IT experience (IT support, Active Directory / Entra ID, L1 incidents), and personal cybersecurity + AI projects, connecting them concretely and soberly to the company's real activity from `company_context` (NEVER invent what the company does).\n\
+             4. State naturally that your résumé is ALREADY ATTACHED to this email (e.g., 'I have attached my résumé for your review.'). FORBIDDEN: 'I can send my résumé' or offering to send it later.\n\
+             5. Professional email-first closing: politely invite the recipient to reply by email if they would like to discuss or if an opportunity fits (DO NOT push for a phone call, DO NOT include any phone number). End with 'Best regards,' ONLY (do NOT add your name or signature block; it is appended automatically).",
+            master.identite.nom.trim()
+        )
     } else {
-        "Rédige en français professionnel naturel (Québec/Canada), sobre et direct. \
-         Ancre l'accroche dans l'activité réelle et le contexte TI/cybersécurité de l'entreprise (sans flatterie), \
-         mets factuellement de l'avant la fin imminente du baccalauréat en cybersécurité (< 1 an), \
-         les projets personnels concrets en cybersécurité et IA ainsi que l'expérience terrain en soutien TI / \
-         Active Directory / Entra ID / premier niveau d'incidents, et termine par une proposition d'échange simple."
+        format!(
+            "STRUCTURE OBLIGATOIRE DU COURRIEL (français professionnel Québec/Canada, sobre et direct) :\n\
+             1. Salutation sobre : « Bonjour, »\n\
+             2. Présentation directe du candidat EN PREMIER (NE PAS commencer par décrire l'entreprise) : présentez-vous par votre nom complet (« {} »), indiquez que vous êtes étudiant en fin de baccalauréat en cybersécurité (moins d'un an avant la diplomation) et précisez clairement le poste recherché (poste junior en cybersécurité / SOC / sécurité des TI).\n\
+             3. Présentez vos compétences vérifiées, votre expérience terrain (soutien TI, Active Directory / Entra ID, incidents N1) et vos projets personnels en cybersécurité et IA, reliés de façon concrète et sobre à l'activité réelle de l'entreprise issue de `company_context` (INTERDICTION ABSOLUE d'inventer le métier de l'entreprise).\n\
+             4. Mentionnez naturellement que le CV est DÉJÀ en pièce jointe (ex. « Vous trouverez mon CV en pièce jointe. »). INTERDIT : « je peux vous envoyer mon CV ».\n\
+             5. Clôture professionnelle orientée courriel : invitez poliment le destinataire à répondre par courriel s'il souhaite en discuter ou si une opportunité correspond (NE PAS pousser vers un appel téléphonique, ZÉRO numéro de téléphone). Terminez uniquement par « Cordialement, » (NE METTEZ PAS votre nom ni votre signature en dessous, ils sont ajoutés automatiquement).",
+            master.identite.nom.trim()
+        )
     };
 
     let sys_prompt = format!(
         "Tu rédiges un courriel de candidature spontanée professionnel, sobre, naturel et factuel en {lang_label}.\n\
-        HIÉRARCHIE : 1. Sécurité et honnêteté factuelle > 2. Format JSON strict > 3. Style sobre sans AI slop.\n\
-        ANGLE RÉDACTIONNEL :\n{angle_guidance}\n\
+        HIÉRARCHIE : 1. Sécurité et honnêteté factuelle > 2. Structure imposée & format JSON strict > 3. Style sobre sans AI slop.\n\
+        {structure_guidance}\n\n\
         CONTRAINTES NON NÉGOCIABLES :\n\
         - Date du jour : {today}. Utilise le PASSÉ pour toute expérience terminée avant cette date.\n\
-        - Corps (`body`) strictement entre {MIN_BODY_WORDS} et {MAX_BODY_WORDS} mots (hors signature — NE METS PAS de bloc signature à la fin, la signature est ajoutée séparément).\n\
+        - Corps (`body`) strictement entre {MIN_BODY_WORDS} et {MAX_BODY_WORDS} mots (hors signature).\n\
         - Objet (`subject`) : 4 à 9 mots, concret, sans préfixe 'Objet :' ni 'Subject:'.\n\
         - 0 point d'exclamation (!), maximum 1 tiret cadratin (—) dans l'ensemble (objet + corps).\n\
-        - ZÉRO placeholder ([...], <...>, TODO), ZÉRO LaTeX ($...$), ZÉRO Markdown (**, `).\n\
-        - ZÉRO invention d'expérience, de diplôme, de certification ou de métrique absente des FAITS VÉRIFIÉS.\n\
+        - ZÉRO numéro de téléphone, ZÉRO placeholder ([...], <...>, TODO), ZÉRO LaTeX ($...$), ZÉRO Markdown (**, `).\n\
+        - ZÉRO invention d'expérience, de diplôme, de certification, de métrique ou de métier d'entreprise.\n\
         - RÈGLES OUTREACH-EMAIL :\n{skill_rules}\n\n\
         Réponds UNIQUEMENT par un objet JSON valide : {{\"subject\": \"...\", \"body\": \"...\"}}."
     );
@@ -505,7 +656,7 @@ pub async fn draft_outreach_email(
         let user_prompt = format!(
             "=== FAITS VÉRIFIÉS DU CANDIDAT (cv_master.json) ===\n{}{}\n\n\
             === ENTREPRISE CIBLE ===\nEntreprise : {}\nDomaine : {}\nSecteur : {}\nContexte réel extrait du site : {}\nLangue cible : {}\n{}\n\n\
-            Produis uniquement l'objet JSON {{\"subject\": \"...\", \"body\": \"...\"}} (le corps doit faire entre 95 et 145 mots, sobre et direct, sans signature finale).",
+            Produis uniquement l'objet JSON {{\"subject\": \"...\", \"body\": \"...\"}} (corps entre 100 et 155 mots, en commençant par la présentation du candidat, CV déjà joint, clôture par courriel, sans bloc signature final).",
             facts,
             highlights_section,
             prospect.company,
@@ -539,7 +690,7 @@ pub async fn draft_outreach_email(
             .trim_start_matches("Subject:")
             .trim()
             .to_string();
-        let body = payload.body.trim().to_string();
+        let body = strip_trailing_candidate_signature(&payload.body, &master.identite.nom);
 
         match verify_outreach_draft(&subject, &body) {
             Ok(()) => {
@@ -564,7 +715,7 @@ pub async fn draft_outreach_email(
         }
     }
 
-    Err("Le brouillon généré n'a pas satisfait les contrôles déterministes anti-AI slop / longueur après 2 tentatives.".to_string())
+    Err("Le brouillon généré n'a pas satisfait les contrôles déterministes anti-AI slop / longueur / pièce jointe / téléphone après 2 tentatives.".to_string())
 }
 
 #[cfg(test)]
@@ -572,19 +723,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outreach_verifier_accepts_clean_draft_and_rejects_slop_placeholders_and_length() {
-        let valid_subject = "Candidature spontanée — Analyste SOC et IAM";
+    fn outreach_verifier_accepts_clean_draft_and_rejects_slop_phone_and_attachment_contradiction() {
+        let valid_subject = "Candidature spontanée — Poste junior cybersécurité et SOC";
         let valid_body = "Bonjour,\n\n\
-            Je vous écris au sujet des activités de sécurité opérationnelle et de gestion des accès \
-            au sein de NordSecure. Diplômé en sécurité informatique avec une expérience pratique en \
-            soutien TI de niveau 2 et administration Active Directory, je souhaite contribuer à vos \
-            opérations quotidiennes de surveillance et de durcissement.\n\n\
-            Au cours de mes expériences récentes, j'ai assuré la gestion des identités sur Active \
-            Directory et Microsoft Entra ID, le triage initial d'incidents de sécurité ainsi que \
-            l'automatisation de tâches d'administration en PowerShell et Python. J'ai également \
-            développé des outils d'analyse de journaux et de veille technique en Rust.\n\n\
-            Je joins mon CV pour plus de détails. Seriez-vous disponible pour un bref échange de \
-            quinze minutes cette semaine afin de discuter de vos besoins actuels.\n\n\
+            Je m'appelle Alex Martin, étudiant en fin de baccalauréat en cybersécurité (diplomation \
+            dans moins d'un an), et je recherche un poste junior en cybersécurité, analyse SOC ou \
+            sécurité des TI à Montréal.\n\n\
+            Au cours de mes expériences terrain en soutien TI, j'ai assuré l'administration Active \
+            Directory et Microsoft Entra ID ainsi que le triage initial d'incidents. En parallèle, \
+            j'ai conçu un orchestrateur multi-agents local en Rust et des outils d'analyse de \
+            journaux pour l'automatisation sécurisée, des compétences directement utiles aux \
+            activités de services gérés de NordSecure.\n\n\
+            Vous trouverez mon CV en pièce jointe. Si un besoin correspond à mon profil ou si vous \
+            souhaitez en discuter davantage, je serai heureux de poursuivre cet échange par courriel.\n\n\
             Cordialement,";
 
         let wc = count_words(valid_body);
@@ -612,10 +763,57 @@ mod tests {
         assert!(joined.contains("Placeholder"));
         assert!(joined.contains("Cliché AI slop"));
 
-        // 2. Trop court (< 80 mots)
+        // 2. Numéro de téléphone interdit
+        let phone_body = format!("{}\nVous pouvez me joindre au (514) 555-0199.", valid_body);
+        let phone_errs = verify_outreach_draft(valid_subject, &phone_body).unwrap_err();
+        assert!(
+            phone_errs.iter().any(|e| e.contains("téléphone")),
+            "attendu blocage téléphone, obtenu : {:?}",
+            phone_errs
+        );
+
+        // 3. Formulation incohérente sur la pièce jointe (« I can send my résumé » / « je peux vous envoyer mon CV »)
+        let bad_attach_en = "Hello,\n\nI am Alex Martin, finishing my cybersecurity degree in under a year and \
+             looking for a junior SOC or IT security role. I worked on IT support, Active Directory, \
+             Microsoft Entra ID, and L1 incident triage, and built a local Rust multi-agent \
+             orchestrator for secure log analysis aligned with your managed security services. \
+             I can send my résumé if you are interested in discussing this further by email. \
+             Please feel free to reply to this email whenever convenient.\n\nBest regards,";
+        let attach_errs =
+            verify_outreach_draft("Junior Cybersecurity Application", bad_attach_en).unwrap_err();
+        assert!(
+            attach_errs.iter().any(|e| e.contains("pièce jointe")),
+            "attendu blocage 'I can send my résumé', obtenu : {:?}",
+            attach_errs
+        );
+
+        // 4. Trop court (< 85 mots)
         let short_errs =
             verify_outreach_draft("Candidature SOC", "Bonjour, voici mon CV.").unwrap_err();
         assert!(short_errs.iter().any(|e| e.contains("hors plage")));
+    }
+
+    #[test]
+    fn signature_block_contains_name_email_optional_links_and_strictly_zero_phone() {
+        let id = CandidateIdentity {
+            nom: "Alex Martin".to_string(),
+            titre: "Analyste Cybersécurité".to_string(),
+            localisation: "Montréal, QC".to_string(),
+            courriel: "alex.fallback@example.com".to_string(),
+            telephone: "(514) 555-0199".to_string(),
+        };
+        let hl = ProfileHighlights {
+            github_url: "https://github.com/example-user".to_string(),
+            linkedin_url: "https://www.linkedin.com/in/example-user".to_string(),
+            ..Default::default()
+        };
+        let sig = build_signature_block(&id, Some("alex.sender@example.com"), Some(&hl));
+        assert!(sig.contains("Alex Martin"));
+        assert!(sig.contains("alex.sender@example.com"));
+        assert!(sig.contains("GitHub : https://github.com/example-user"));
+        assert!(sig.contains("LinkedIn : https://www.linkedin.com/in/example-user"));
+        assert!(!sig.contains("514"));
+        assert!(verify_no_phone_number(&sig).is_ok());
     }
 
     #[test]
@@ -626,6 +824,8 @@ mod tests {
             field_experience: "Soutien TI, Active Directory / Entra ID".to_string(),
             target_roles: vec!["Analyste SOC junior".to_string()],
             availability: "Grand Montréal".to_string(),
+            github_url: String::new(),
+            linkedin_url: String::new(),
         };
         let block = format_highlights_block(&h);
         assert!(block.contains("fin < 1 an"));
