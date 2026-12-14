@@ -3,6 +3,7 @@
 //! (en-tête `%PDF-`, `%%EOF`, nombre de pages / débordement, texte extractible ATS et rubriques).
 
 use crate::pdf_gen::{CvData, LettreData};
+use chrono::{Datelike, Local, NaiveDate};
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -283,6 +284,154 @@ pub fn validate_cv_against_master(cv: &CvData, master: &CvData) -> ValidationRep
     ValidationReport { violations }
 }
 
+/// Clichés IA et formules creuses interdits (alignés sur `rx-node/skills/cv-review`
+/// et `rx-node/skills/outreach-email`).
+const AI_SLOP_CLICHES: &[&str] = &[
+    "j'espère que ce courriel vous trouve bien",
+    "passionné par la cybersécurité",
+    "dynamique et motivé",
+    "force de proposition",
+    "dans un monde en constante évolution",
+    "paysage numérique",
+    "à la pointe de l'innovation",
+    "véritable levier",
+    "fort d'une solide expérience",
+    "atout majeur",
+    "enjeux cruciaux",
+    "n'hésitez surtout pas",
+    "me permet de vous soumettre ma candidature",
+    "résultats exceptionnels",
+    "maîtrise parfaite",
+    "i hope this email finds you well",
+    "keen interest",
+    "passionate about",
+    "cutting-edge",
+    "dynamic and results-driven",
+    "proven track record",
+    "leverage my skills",
+    "game-changer",
+    "thrilled to",
+];
+
+/// Retourne les clichés AI slop repérés dans `text` (comparaison normalisée sans casse ni accents).
+pub fn find_ai_slop_cliches(text: &str) -> Vec<&'static str> {
+    let norm = normalize_cmp(text);
+    AI_SLOP_CLICHES
+        .iter()
+        .copied()
+        .filter(|cliche| {
+            let nc = normalize_cmp(cliche);
+            !nc.is_empty() && norm.contains(&nc)
+        })
+        .collect()
+}
+
+fn parse_month_token(token: &str) -> Option<u32> {
+    let t = normalize_cmp(token);
+    let t = t.trim_end_matches('.');
+    match t {
+        "janvier" | "janv" | "jan" | "january" => Some(1),
+        "fevrier" | "fev" | "february" | "feb" => Some(2),
+        "mars" | "mar" | "march" => Some(3),
+        "avril" | "avr" | "april" | "apr" => Some(4),
+        "mai" | "may" => Some(5),
+        "juin" | "jun" | "june" => Some(6),
+        "juillet" | "juil" | "jul" | "july" => Some(7),
+        "aout" | "august" | "aug" => Some(8),
+        "septembre" | "sept" | "sep" | "september" => Some(9),
+        "octobre" | "oct" | "october" => Some(10),
+        "novembre" | "nov" | "november" => Some(11),
+        "decembre" | "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+/// Extrait `(année, mois)` de fin d'une chaîne de dates d'expérience (ex. `"Mai 2026 – Août 2026"`,
+/// `"2024 - 2025"`, `"2025-09 à 2026-08"`). Retourne `None` si l'expérience est en cours
+/// (`présent`, `present`, `actuel`, `en cours`, `current`) ou non parsable.
+pub fn parse_experience_end_ym(dates: &str) -> Option<(i32, u32)> {
+    let norm = normalize_cmp(dates);
+    if norm.is_empty() {
+        return None;
+    }
+    let end_part = norm
+        .split(['-', '–', '—'])
+        .next_back()
+        .unwrap_or(&norm)
+        .trim();
+    if [
+        "present",
+        "actuel",
+        "actuelle",
+        "en cours",
+        "current",
+        "aujourd'hui",
+        "now",
+    ]
+    .iter()
+    .any(|kw| end_part.contains(kw))
+    {
+        return None;
+    }
+
+    static RE_ISO_YM: OnceLock<Regex> = OnceLock::new();
+    let re_iso = RE_ISO_YM.get_or_init(|| {
+        Regex::new(r"\b(19\d{2}|20\d{2})[/\-](0?[1-9]|1[0-2])\b").expect("regex iso ym")
+    });
+    if let Some(cap) = re_iso.captures(end_part)
+        && let (Some(y), Some(m)) = (
+            cap.get(1).and_then(|v| v.as_str().parse::<i32>().ok()),
+            cap.get(2).and_then(|v| v.as_str().parse::<u32>().ok()),
+        )
+    {
+        return Some((y, m));
+    }
+
+    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re_year = RE_YEAR.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("regex year"));
+    let year = re_year
+        .captures_iter(end_part)
+        .last()
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i32>().ok())?;
+
+    let month = end_part
+        .split(|c: char| !c.is_alphabetic())
+        .find_map(parse_month_token)
+        .unwrap_or(12);
+    Some((year, month))
+}
+
+/// Indique si une expérience est strictement terminée par rapport à `today` (mois de fin < mois courant).
+pub fn is_experience_ended(dates: &str, today: NaiveDate) -> bool {
+    let Some((end_y, end_m)) = parse_experience_end_ym(dates) else {
+        return false;
+    };
+    (end_y, end_m) < (today.year(), today.month())
+}
+
+/// Construit le bloc chronologique vérifié injecté dans les prompts CV et Lettre
+/// pour imposer le passé sur toute expérience terminée avant `today`.
+pub fn build_temporal_timeline_prompt(master: &CvData, today: NaiveDate) -> String {
+    let mut lines = vec![format!(
+        "Date du jour : {} (YYYY-MM-DD). Toute expérience terminée avant cette date DOIT être rédigée au PASSÉ (jamais au présent).",
+        today.format("%Y-%m-%d")
+    )];
+    for exp in &master.experiences {
+        let ended = is_experience_ended(&exp.dates, today);
+        let status = if ended {
+            "TERMINÉE — PASSÉ OBLIGATOIRE"
+        } else {
+            "EN COURS — présent autorisé"
+        };
+        lines.push(format!(
+            "- {} @ {} ({}) => [{}]",
+            exp.poste, exp.entreprise, exp.dates, status
+        ));
+    }
+    lines.join("\n")
+}
+
 fn extract_years(text: &str) -> HashSet<String> {
     static RE_YEAR: OnceLock<Regex> = OnceLock::new();
     let re = RE_YEAR.get_or_init(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("regex année"));
@@ -291,12 +440,30 @@ fn extract_years(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Valide une lettre de motivation (`LettreData`) contre la source maître (`cv_master.json`).
-/// Signale toute certification absente de `cv_master.json`, année non sourcée ou employeur inventé.
+/// Valide une lettre de motivation (`LettreData`) contre la source maître (`cv_master.json`)
+/// à la date du jour locale.
 pub fn validate_letter_against_master(
     letter: &LettreData,
     master: &CvData,
     target_company: &str,
+) -> ValidationReport {
+    validate_letter_against_master_on_date(
+        letter,
+        master,
+        target_company,
+        Local::now().date_naive(),
+    )
+}
+
+/// Valide une lettre de motivation (`LettreData`) contre la source maître (`cv_master.json`)
+/// à une date de référence explicite `today`.
+/// Signale toute certification absente de `cv_master.json`, année non sourcée, employeur inventé
+/// ou formulation au présent pour une expérience déjà terminée avant `today`.
+pub fn validate_letter_against_master_on_date(
+    letter: &LettreData,
+    master: &CvData,
+    target_company: &str,
+    today: NaiveDate,
 ) -> ValidationReport {
     let mut violations = Vec::new();
 
@@ -375,6 +542,51 @@ pub fn validate_letter_against_master(
                 candidate_raw
             ));
         }
+    }
+
+    // 4. Cohérence temporelle : interdit le présent pour une expérience déjà terminée avant `today`
+    let norm_body = normalize_cmp(&body);
+    let any_ongoing = master
+        .experiences
+        .iter()
+        .any(|e| !is_experience_ended(&e.dates, today));
+    for exp in &master.experiences {
+        if !is_experience_ended(&exp.dates, today) {
+            continue;
+        }
+        let comp = normalize_cmp(&exp.entreprise);
+        if comp.len() < 3 {
+            continue;
+        }
+        let present_patterns = [
+            format!("actuellement chez {}", comp),
+            format!("je travaille chez {}", comp),
+            format!("j'occupe actuellement un poste chez {}", comp),
+            format!("mon poste actuel chez {}", comp),
+            format!("currently working at {}", comp),
+            format!("currently employed at {}", comp),
+            format!("my current role at {}", comp),
+        ];
+        if present_patterns.iter().any(|p| norm_body.contains(p)) {
+            violations.push(format!(
+                "Incohérence temporelle : expérience terminée ('{}', {}) évoquée au présent",
+                exp.entreprise, exp.dates
+            ));
+        }
+    }
+    if !any_ongoing
+        && !master.experiences.is_empty()
+        && [
+            "j'occupe actuellement le poste",
+            "dans mon poste actuel",
+            "in my current role",
+        ]
+        .iter()
+        .any(|p| norm_body.contains(p))
+    {
+        violations.push(
+            "Incohérence temporelle : référence à un « poste actuel » alors que toutes les expériences de cv_master.json sont terminées".to_string(),
+        );
     }
 
     ValidationReport { violations }
@@ -1646,5 +1858,70 @@ endcmap";
         assert!(norm.contains("experience professionnelle"));
         assert!(norm.contains("formation"));
         let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn temporal_consistency_detects_ended_experience_written_in_present_tense() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 14).expect("date valide");
+        assert!(is_experience_ended("Mai 2026 – Août 2026", today));
+        assert!(is_experience_ended("2024 - 2025", today));
+        assert!(!is_experience_ended("Septembre 2026 – Présent", today));
+        assert!(!is_experience_ended("Janvier 2026 – En cours", today));
+
+        let mut master = load_example_master();
+        master.experiences[0].dates = "Mai 2026 – Août 2026".to_string();
+        let timeline = build_temporal_timeline_prompt(&master, today);
+        assert!(timeline.contains("2026-12-14"));
+        assert!(timeline.contains("TERMINÉE — PASSÉ OBLIGATOIRE"));
+
+        let letter_present = LettreData {
+            langue: "fr".to_string(),
+            identite: master.identite.clone(),
+            date: "14/12/2026".to_string(),
+            destinataire: "Équipe de recrutement".to_string(),
+            entreprise: "NordSecure Conseil".to_string(),
+            lieu_entreprise: "Longueuil, QC".to_string(),
+            objet: "Candidature au poste d'Analyste SOC".to_string(),
+            salutation: "Madame, Monsieur,".to_string(),
+            paragraphes: vec![
+                "Je travaille chez Nom de l'entreprise sur l'administration TI.".to_string(),
+            ],
+            formule_politesse: "Salutations distinguées.".to_string(),
+        };
+        let rep = validate_letter_against_master_on_date(
+            &letter_present,
+            &master,
+            "NordSecure Conseil",
+            today,
+        );
+        assert!(!rep.is_valid());
+        assert!(rep.summary().contains("Incohérence temporelle"));
+
+        let mut letter_past = letter_present;
+        letter_past.paragraphes = vec![
+            "Lors de mon passage chez Nom de l'entreprise, j'ai assuré le soutien TI.".to_string(),
+        ];
+        let rep_ok = validate_letter_against_master_on_date(
+            &letter_past,
+            &master,
+            "NordSecure Conseil",
+            today,
+        );
+        assert!(
+            rep_ok.is_valid(),
+            "lettre au passé attendue valide : {:?}",
+            rep_ok.violations
+        );
+    }
+
+    #[test]
+    fn ai_slop_detector_flags_banned_cliches() {
+        let bad = "J'espère que ce courriel vous trouve bien. Je suis passionné par la cybersécurité et force de proposition.";
+        let hits = find_ai_slop_cliches(bad);
+        assert!(hits.len() >= 3);
+        assert!(
+            find_ai_slop_cliches("J'ai analysé les journaux SIEM et durci Active Directory.")
+                .is_empty()
+        );
     }
 }

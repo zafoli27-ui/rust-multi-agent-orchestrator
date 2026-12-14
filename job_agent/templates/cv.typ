@@ -75,9 +75,9 @@
   #v(0.3em)
   #text(size: 8.8pt, fill: muted)[
     #data.identite.localisation
-    #if data.identite.at("courriel", default: "") != "" [  •  #data.identite.courriel ]
-    #if data.identite.at("telephone", default: "") != "" [  •  #data.identite.telephone ]
-    #if data.identite.at("liens", default: "") != "" [  •  #data.identite.liens ]
+    #if data.identite.at("courriel", default: "") != "" [  |  #data.identite.courriel ]
+    #if data.identite.at("telephone", default: "") != "" [  |  #data.identite.telephone ]
+    #if data.identite.at("liens", default: "") != "" [  |  #data.identite.liens ]
   ]
 ]
 
@@ -91,8 +91,11 @@
 #if data.at("competences", default: ()).len() > 0 [
   #section_header(labels.skills)
   #for cat in data.competences [
-    #par(spacing: 0.32em, leading: 0.56em)[
-      #text(weight: "bold", fill: secondary)[#cat.domaine :] #cat.elements.join(" · ")
+    #let clean_elements = cat.elements.map(e => e.trim()).filter(e => e != "")
+    #if clean_elements.len() > 0 [
+      #par(spacing: 0.32em, leading: 0.56em)[
+        #text(weight: "bold", fill: secondary)[#cat.domaine :] #clean_elements.join(", ")
+      ]
     ]
   ]
 ]
@@ -108,7 +111,7 @@
         #text(weight: "semibold", fill: primary)[#exp.entreprise]
         #h(1fr)
         #text(size: 8.8pt, weight: "medium", fill: muted)[
-          #exp.dates #if exp.at("lieu", default: "") != "" [ · #exp.lieu ]
+          #exp.dates #if exp.at("lieu", default: "") != "" [ | #exp.lieu ]
         ]
       ]
       #v(0.1em)

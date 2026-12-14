@@ -122,6 +122,7 @@ struct ScanSummary {
     collected: usize,
     new_inserted: usize,
     notified: usize,
+    auto_processed: usize,
 }
 
 fn load_env_files() {
@@ -199,6 +200,122 @@ fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
 }
 
+fn now_ymd_hms() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn today_ymd() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Formate un message de synthèse Telegram concis après traitement/soumission en mode automatique.
+#[allow(clippy::too_many_arguments)]
+fn format_auto_apply_summary(
+    job: &JobRecord,
+    ats_keywords: &[String],
+    channel_label: &str,
+    target_status: &str,
+    cv_filename: &str,
+    letter_filename: &str,
+    output_dir_display: &str,
+    timestamp: &str,
+) -> String {
+    let top_kws = if ats_keywords.is_empty() {
+        "Aucun mot-clé spécifique".to_string()
+    } else {
+        ats_keywords
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    format!(
+        "🤖 Traitement automatique terminé\n\n\
+         • Poste : {}\n\
+         • Entreprise : {}\n\
+         • Score : {}/100\n\
+         • Mots-clés ATS : {}\n\
+         • Canal / Statut : {} (`{}`)\n\
+         • PDF validés : {} | {}\n\
+         • Dossier : {}\n\
+         🕒 {}",
+        job.title,
+        job.company,
+        job.score,
+        top_kws,
+        channel_label,
+        target_status,
+        cv_filename,
+        letter_filename,
+        output_dir_display,
+        timestamp
+    )
+}
+
+fn build_options_view(db: &JobDb, output_dir: &Path) -> (String, Value) {
+    let settings = db.get_agent_settings().unwrap_or_default();
+    let used_today = db.count_auto_applies_on_date(&today_ymd()).unwrap_or(0);
+    let auto_badge = if settings.auto_apply_enabled {
+        "🟢 ON"
+    } else {
+        "🔴 OFF"
+    };
+    let toggle_label = if settings.auto_apply_enabled {
+        "🟢 Auto-Postulation : ON (Passer OFF)"
+    } else {
+        "🔴 Auto-Postulation : OFF (Passer ON)"
+    };
+    let output_display = pdf_gen::format_display_path(output_dir);
+
+    let text = format!(
+        "⚙️ job_agent — Options persistantes (SQLite)\n\n\
+         • Auto-Postulation : {}\n\
+         • Seuil minimum auto : {}/100\n\
+         • Plafond quotidien : {}/{} aujourd'hui\n\
+         • Canaux autorisés : {}\n\
+         • 📁 Dossier PDF : {}\n\n\
+         Mode OFF = brouillon en attente d'approbation Telegram.\n\
+         Mode ON = passage direct au statut canal après validation cv_validator + PDF.\n\n\
+         🕒 Mis à jour : {}",
+        auto_badge,
+        settings.auto_apply_min_score,
+        used_today,
+        settings.auto_apply_daily_limit,
+        settings.enabled_channels.label(),
+        output_display,
+        now_hms()
+    );
+
+    let markup = json!({
+        "inline_keyboard": [
+            [
+                { "text": toggle_label, "callback_data": "opt:toggle_auto" }
+            ],
+            [
+                { "text": "➖ Seuil -5", "callback_data": "opt:score:-5" },
+                { "text": format!("🎯 {}/100", settings.auto_apply_min_score), "callback_data": "opt:refresh" },
+                { "text": "➕ Seuil +5", "callback_data": "opt:score:+5" }
+            ],
+            [
+                { "text": "➖ Limite -1", "callback_data": "opt:limit:-1" },
+                { "text": format!("📊 {}/jour", settings.auto_apply_daily_limit), "callback_data": "opt:refresh" },
+                { "text": "➕ Limite +1", "callback_data": "opt:limit:+1" }
+            ],
+            [
+                { "text": format!("📡 Canal : {} (Changer)", settings.enabled_channels.as_str()), "callback_data": "opt:cycle_channel" }
+            ],
+            [
+                { "text": "🔄 Actualiser", "callback_data": "opt:refresh" },
+                { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+            ]
+        ]
+    });
+
+    (text, markup)
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -212,19 +329,35 @@ fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
         .count_offers_by_threshold(min_score as i64)
         .unwrap_or((0, 0));
     let stats = db.get_stats().unwrap_or_default();
+    let settings = db.get_agent_settings().unwrap_or_default();
+    let used_today = db.count_auto_applies_on_date(&today_ymd()).unwrap_or(0);
+    let auto_status = if settings.auto_apply_enabled {
+        format!(
+            "🟢 ON (seuil >= {}, {}/{}/j, {})",
+            settings.auto_apply_min_score,
+            used_today,
+            settings.auto_apply_daily_limit,
+            settings.enabled_channels.as_str()
+        )
+    } else {
+        "🔴 OFF (approbation Telegram)".to_string()
+    };
 
     let text = format!(
         "💼 job_agent — Menu principal\n\n\
          📊 Mémoire SQLite : {} offre(s) (✅ {} validée(s) >= {}/100 | ❌ {} écartée(s))\n\
-         🔒 Brouillons prêts : {} | 💾 Sauvegardées : {}\n\n\
-         Commandes : /start, /offres, /scan, /generate <id>, /keywords, /stats\n\
+         🔒 Brouillons : {} | 🤖 Auto traitées : {} | 💾 Sauvegardées : {}\n\
+         ⚙️ Auto-Postulation : {}\n\n\
+         Commandes : /start, /offres, /options, /scan, /generate <id>, /keywords, /stats\n\
          🕒 Mis à jour : {}",
         stats.total,
         valid_count,
         min_score,
         rejected_count,
         stats.en_preparation,
+        stats.auto_traitees,
         stats.sauvegardees,
+        auto_status,
         now_hms()
     );
 
@@ -235,9 +368,10 @@ fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
             ],
             [
                 { "text": "🔎 Lancer un scan", "callback_data": "menu:scan" },
-                { "text": "📊 Statistiques", "callback_data": "menu:stats" }
+                { "text": "⚙️ Options", "callback_data": "menu:options" }
             ],
             [
+                { "text": "📊 Statistiques", "callback_data": "menu:stats" },
                 { "text": "🏷️ Mots-clés", "callback_data": "menu:keywords" },
                 { "text": "🔄 Actualiser", "callback_data": "menu:main" }
             ]
@@ -427,6 +561,7 @@ fn build_stats_view(db: &JobDb) -> (String, Value) {
              • Nouvelles : {}\n\
              • Sauvegardées : {}\n\
              • Brouillons (verrouillés) : {}\n\
+             • Auto traitées / prêtes : {}\n\
              • Ignorées : {}\n\
              • Score moyen : {:.1}/100\n\n\
              🕒 Mis à jour : {}",
@@ -434,6 +569,7 @@ fn build_stats_view(db: &JobDb) -> (String, Value) {
             s.nouvelles,
             s.sauvegardees,
             s.en_preparation,
+            s.auto_traitees,
             s.ignorees,
             s.avg_score,
             now_hms()
@@ -680,19 +816,22 @@ async fn run_pdf_pipeline_and_notify(
 
     match (cv_res, lettre_res) {
         (Ok(cv_sel), Ok(lettre_path)) => {
-            let _ = db.mark_draft(&job.id);
-            let gate = db::check_external_submission_gate(db::STATUS_DRAFT, false);
-            debug_assert_eq!(
-                gate,
-                db::ExternalSubmissionGate::BlockedMissingTelegramConfirmation
+            let output_dir_display = pdf_gen::format_display_path(&ctx.base_dir.join("output"));
+            let letter_filename = lettre_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Lettre.pdf")
+                .to_string();
+            println!(
+                "[pdf_gen] PDF enregistrés dans {} : {} | {}",
+                output_dir_display, cv_sel.source_filename, letter_filename
             );
-            let gate_note = match gate {
-                db::ExternalSubmissionGate::BlockedMissingTelegramConfirmation => {
-                    "aucun envoi externe sans confirmation explicite sur Telegram"
-                }
-                db::ExternalSubmissionGate::BlockedNotDraft => "statut non brouillon",
-                db::ExternalSubmissionGate::Allowed => "confirmé",
-            };
+
+            let settings = db.get_agent_settings().unwrap_or_default();
+            let today = today_ymd();
+            let used_today = db.count_auto_applies_on_date(&today).unwrap_or(0);
+            let decision = db::evaluate_auto_apply_decision(&settings, job.score, used_today, true);
+
             let cv_status_note = if cv_sel.reused {
                 format!(
                     "♻️ CV existant réutilisé ({}) — correspondance {} %",
@@ -731,21 +870,60 @@ async fn run_pdf_pipeline_and_notify(
                 ),
             )
             .await;
-            send_tg_message(
-                tg_client,
-                tg_url,
-                chat_id,
-                &format!(
-                    "🔒 Dossier prêt et verrouillé au statut `{}` ({}).\n{}\nMots-clés ATS : {}\nLien officiel : {}",
-                    db::STATUS_DRAFT,
-                    gate_note,
-                    cv_status_note,
-                    analyse.mots_cles_ats.join(", "),
-                    job.url
-                ),
-                None,
-            )
-            .await;
+
+            match decision {
+                db::AutoApplyDecision::Proceed {
+                    target_status,
+                    channel_label,
+                } => {
+                    let _ = db.update_status(&job.id, target_status);
+                    let _ = db.record_auto_apply(
+                        &job.id,
+                        &today,
+                        settings.enabled_channels.as_str(),
+                        target_status,
+                        &cv_sel.source_filename,
+                        &letter_filename,
+                    );
+                    let summary = format_auto_apply_summary(
+                        job,
+                        &analyse.mots_cles_ats,
+                        channel_label,
+                        target_status,
+                        &cv_sel.source_filename,
+                        &letter_filename,
+                        &output_dir_display,
+                        &now_ymd_hms(),
+                    );
+                    send_tg_message(tg_client, tg_url, chat_id, &summary, None).await;
+                }
+                db::AutoApplyDecision::HoldDraft { reason } => {
+                    let _ = db.mark_draft(&job.id);
+                    let gate = db::check_external_submission_gate(db::STATUS_DRAFT, false);
+                    debug_assert_eq!(
+                        gate,
+                        db::ExternalSubmissionGate::BlockedMissingTelegramConfirmation
+                    );
+                    send_tg_message(
+                        tg_client,
+                        tg_url,
+                        chat_id,
+                        &format!(
+                            "🔒 Dossier prêt et verrouillé au statut `{}` ({}).\n{}\n📁 Dossier PDF : {}\n📄 Fichiers validés : {} | {}\nMots-clés ATS : {}\nLien officiel : {}",
+                            db::STATUS_DRAFT,
+                            reason,
+                            cv_status_note,
+                            output_dir_display,
+                            cv_sel.source_filename,
+                            letter_filename,
+                            analyse.mots_cles_ats.join(", "),
+                            job.url
+                        ),
+                        None,
+                    )
+                    .await;
+                }
+            }
         }
         (cv_r, let_r) => {
             let mut errs = Vec::new();
@@ -767,7 +945,136 @@ async fn run_pdf_pipeline_and_notify(
     }
 }
 
-/// Exécute un cycle complet de veille Phase 1 : collecte -> déduplication SQLite -> scoring /100 -> alertes Telegram.
+/// Traite automatiquement une offre éligible lorsque `auto_apply_enabled = ON` :
+/// génération CV + Lettre -> validation déterministe `cv_validator` + PDF -> mise à jour SQLite ->
+/// envoi des PDF et du résumé concis sur Telegram. Retourne `true` si traitée en mode auto.
+async fn try_auto_apply_offer(
+    ctx: &CandidateContext,
+    db: &JobDb,
+    job: &JobRecord,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+) -> bool {
+    let settings = db.get_agent_settings().unwrap_or_default();
+    let today = today_ymd();
+    let used_today = db.count_auto_applies_on_date(&today).unwrap_or(0);
+
+    if !matches!(
+        db::evaluate_auto_apply_decision(&settings, job.score, used_today, true),
+        db::AutoApplyDecision::Proceed { .. }
+    ) {
+        return false;
+    }
+
+    let Some(_gen_guard) =
+        offer_gen_registry().try_acquire(job.row_id, Duration::from_secs(OFFER_GEN_DEBOUNCE_SECS))
+    else {
+        return false;
+    };
+
+    let Ok(analyse) = pdf_gen::analyser_offre(job, &ctx.profil).await else {
+        eprintln!(
+            "[auto_apply] Analyse ATS échouée pour [#{}] {} -> maintenue en brouillon/alerte.",
+            job.row_id, job.title
+        );
+        return false;
+    };
+
+    let cv_res = pdf_gen::generer_cv_pdf(&ctx.base_dir, db, job, &analyse).await;
+    let lettre_res = pdf_gen::generer_lettre_pdf(&ctx.base_dir, job, &analyse, &ctx.profil).await;
+
+    let (Ok(cv_sel), Ok(lettre_path)) = (cv_res, lettre_res) else {
+        eprintln!(
+            "[auto_apply] Validation CV/Lettre échouée pour [#{}] {} -> aucun passage auto.",
+            job.row_id, job.title
+        );
+        return false;
+    };
+
+    // Re-vérifie le quota SQLite et la décision finale après génération et validation PDF
+    let fresh_settings = db.get_agent_settings().unwrap_or(settings);
+    let fresh_used = db.count_auto_applies_on_date(&today).unwrap_or(used_today);
+    let db::AutoApplyDecision::Proceed {
+        target_status,
+        channel_label,
+    } = db::evaluate_auto_apply_decision(&fresh_settings, job.score, fresh_used, true)
+    else {
+        let _ = db.mark_draft(&job.id);
+        return false;
+    };
+
+    let output_dir_display = pdf_gen::format_display_path(&ctx.base_dir.join("output"));
+    let letter_filename = lettre_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Lettre.pdf")
+        .to_string();
+
+    println!(
+        "[auto_apply] Offre [#{}] {} @ {} -> statut={} | canal={} | PDF : {} ({} | {})",
+        job.row_id,
+        job.title,
+        job.company,
+        target_status,
+        fresh_settings.enabled_channels.as_str(),
+        output_dir_display,
+        cv_sel.source_filename,
+        letter_filename
+    );
+
+    let _ = db.update_status(&job.id, target_status);
+    let _ = db.record_auto_apply(
+        &job.id,
+        &today,
+        fresh_settings.enabled_channels.as_str(),
+        target_status,
+        &cv_sel.source_filename,
+        &letter_filename,
+    );
+
+    let _ = send_tg_document(
+        tg_client,
+        tg_url,
+        chat_id,
+        &cv_sel.path,
+        &format!(
+            "📄 CV validé ({}) — {} @ {}",
+            analyse.langue.to_uppercase(),
+            job.title,
+            job.company
+        ),
+    )
+    .await;
+    let _ = send_tg_document(
+        tg_client,
+        tg_url,
+        chat_id,
+        &lettre_path,
+        &format!(
+            "✉️ Lettre validée ({}) — {} @ {}",
+            analyse.langue.to_uppercase(),
+            job.title,
+            job.company
+        ),
+    )
+    .await;
+
+    let summary = format_auto_apply_summary(
+        job,
+        &analyse.mots_cles_ats,
+        channel_label,
+        target_status,
+        &cv_sel.source_filename,
+        &letter_filename,
+        &output_dir_display,
+        &now_ymd_hms(),
+    );
+    send_tg_message(tg_client, tg_url, chat_id, &summary, None).await;
+    true
+}
+
+/// Exécute un cycle complet de veille Phase 1 : collecte -> déduplication SQLite -> scoring /100 -> alertes / auto-postulation Telegram.
 async fn run_scan_cycle(
     ctx: &CandidateContext,
     db: &JobDb,
@@ -819,16 +1126,23 @@ async fn run_scan_cycle(
             eprintln!("[db] Erreur insertion offre : {}", e);
             continue;
         }
-        new_jobs.push(record);
+        let persisted = db.get_by_id(&record.id).ok().flatten().unwrap_or(record);
+        new_jobs.push(persisted);
     }
 
     let new_inserted = new_jobs.len();
     new_jobs.sort_by_key(|a| std::cmp::Reverse(a.score));
 
     let mut notified = 0usize;
+    let mut auto_processed = 0usize;
+    let settings = db.get_agent_settings().unwrap_or_default();
+
     for job in new_jobs
         .iter()
-        .filter(|j| j.score >= min_score)
+        .filter(|j| {
+            j.score >= min_score
+                || (settings.auto_apply_enabled && j.score >= settings.auto_apply_min_score)
+        })
         .take(max_alerts)
     {
         if dry_run {
@@ -838,17 +1152,27 @@ async fn run_scan_cycle(
             );
             notified += 1;
         } else if let Some((client, tg_url, chat_id)) = tg_client {
-            let msg = format_job_alert(job);
-            send_tg_message(
-                client,
-                tg_url,
-                chat_id,
-                &msg,
-                Some(job_inline_keyboard(job, None, 0)),
-            )
-            .await;
-            let _ = db.mark_notified(&job.id);
-            notified += 1;
+            if settings.auto_apply_enabled
+                && try_auto_apply_offer(ctx, db, job, client, tg_url, chat_id).await
+            {
+                let _ = db.mark_notified(&job.id);
+                auto_processed += 1;
+                notified += 1;
+                continue;
+            }
+            if job.score >= min_score {
+                let msg = format_job_alert(job);
+                send_tg_message(
+                    client,
+                    tg_url,
+                    chat_id,
+                    &msg,
+                    Some(job_inline_keyboard(job, None, 0)),
+                )
+                .await;
+                let _ = db.mark_notified(&job.id);
+                notified += 1;
+            }
         }
     }
 
@@ -856,6 +1180,7 @@ async fn run_scan_cycle(
         collected,
         new_inserted,
         notified,
+        auto_processed,
     })
 }
 
@@ -998,9 +1323,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!(
-        "job_agent initialisé | contexte : {} | SQLite : {}",
-        ctx.base_dir.join("contexte").display(),
-        db.db_path.display()
+        "job_agent initialisé | contexte : {} | SQLite : {} | PDF output : {}",
+        pdf_gen::format_display_path(&ctx.base_dir.join("contexte")),
+        pdf_gen::format_display_path(&db.db_path),
+        pdf_gen::format_display_path(&ctx.base_dir.join("output"))
     );
     println!(
         "Requêtes dynamiques ({}) : {}",
@@ -1091,8 +1417,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && summary.notified > 0
                 {
                     let recap = format!(
-                        "📊 Veille automatique ({:02}h00) : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s).",
-                        hour, summary.collected, summary.new_inserted, summary.notified
+                        "📊 Veille automatique ({:02}h00) : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s), {} traitée(s) en mode auto.",
+                        hour,
+                        summary.collected,
+                        summary.new_inserted,
+                        summary.notified,
+                        summary.auto_processed
                     );
                     send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &recap, None).await;
                 }
@@ -1225,6 +1555,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                         }
+                        "/options" => {
+                            let (body, markup) =
+                                build_options_view(&db, &ctx.base_dir.join("output"));
+                            send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &allowed_chat_id,
+                                &body,
+                                Some(markup),
+                            )
+                            .await;
+                        }
                         "/keywords" => {
                             let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
                             let (body, markup) = build_keywords_view(&fresh_ctx);
@@ -1269,10 +1611,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             {
                                 Ok(summary) => {
                                     let recap = format!(
-                                        "✅ Scan terminé : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s) (seuil >= {}/100).",
+                                        "✅ Scan terminé : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s), {} traitée(s) en mode auto (seuil >= {}/100).",
                                         summary.collected,
                                         summary.new_inserted,
                                         summary.notified,
+                                        summary.auto_processed,
                                         get_min_score()
                                     );
                                     send_tg_message(
@@ -1355,6 +1698,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    if data == "menu:options" || data.starts_with("opt:") {
+                        match data {
+                            "opt:toggle_auto" => {
+                                let cur = db.get_agent_settings().unwrap_or_default();
+                                let _ = db.set_auto_apply_enabled(!cur.auto_apply_enabled);
+                            }
+                            "opt:score:-5" => {
+                                let _ = db.adjust_auto_apply_min_score(-5);
+                            }
+                            "opt:score:+5" => {
+                                let _ = db.adjust_auto_apply_min_score(5);
+                            }
+                            "opt:limit:-1" => {
+                                let _ = db.adjust_auto_apply_daily_limit(-1);
+                            }
+                            "opt:limit:+1" => {
+                                let _ = db.adjust_auto_apply_daily_limit(1);
+                            }
+                            "opt:cycle_channel" => {
+                                let _ = db.cycle_enabled_channels();
+                            }
+                            _ => {}
+                        }
+                        let (body, markup) = build_options_view(&db, &ctx.base_dir.join("output"));
+                        edit_tg_message(
+                            &tg_client,
+                            &tg_url,
+                            &allowed_chat_id,
+                            message_id,
+                            &body,
+                            Some(markup),
+                        )
+                        .await;
+                        continue;
+                    }
+
                     if data == "menu:keywords" {
                         let fresh_ctx = context::load_context().unwrap_or_else(|_| ctx.clone());
                         let (body, markup) = build_keywords_view(&fresh_ctx);
@@ -1398,10 +1777,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await
                         {
                             Ok(summary) => format!(
-                                "✅ Scan terminé : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s) envoyée(s) (seuil >= {}/100).\n\n🕒 Mis à jour : {}",
+                                "✅ Scan terminé : {} offre(s) collectée(s), {} nouvelle(s), {} alerte(s), {} auto (seuil >= {}/100).\n\n🕒 Mis à jour : {}",
                                 summary.collected,
                                 summary.new_inserted,
                                 summary.notified,
+                                summary.auto_processed,
                                 get_min_score(),
                                 now_hms()
                             ),
@@ -1781,5 +2161,53 @@ mod tests {
             winners, 1,
             "exactement un seul clic concurrent doit obtenir le verrou pour l'offre #53"
         );
+    }
+
+    #[test]
+    fn format_auto_apply_summary_contains_all_required_fields() {
+        let job = JobRecord {
+            row_id: 53,
+            id: "offer_53".to_string(),
+            source: "Jobillico".to_string(),
+            title: "Analyste SOC Junior".to_string(),
+            company: "NordSecure Conseil".to_string(),
+            location: "Longueuil, QC".to_string(),
+            salary: "72 000 $".to_string(),
+            published_at: "2026-12-14".to_string(),
+            url: "https://example.invalid/job/53".to_string(),
+            description: "Triage SIEM et Active Directory".to_string(),
+            score: 88,
+            score_reason: "Très bon alignement".to_string(),
+            matched_skills: "SIEM, Active Directory".to_string(),
+            missing_skills: String::new(),
+            status: db::STATUS_AUTO_EMAIL.to_string(),
+            notified: false,
+        };
+        let ats = vec![
+            "SIEM".to_string(),
+            "Active Directory".to_string(),
+            "Incident Response".to_string(),
+        ];
+        let msg = format_auto_apply_summary(
+            &job,
+            &ats,
+            "email_only (prêt envoi courriel)",
+            db::STATUS_AUTO_EMAIL,
+            "CV_Candidat_53.pdf",
+            "Lettre_Candidat_53.pdf",
+            r"C:\Agents\job_agent\output",
+            "2026-12-14 08:05:12",
+        );
+
+        assert!(msg.contains("Analyste SOC Junior"));
+        assert!(msg.contains("NordSecure Conseil"));
+        assert!(msg.contains("88/100"));
+        assert!(msg.contains("SIEM, Active Directory, Incident Response"));
+        assert!(msg.contains("email_only (prêt envoi courriel)"));
+        assert!(msg.contains(db::STATUS_AUTO_EMAIL));
+        assert!(msg.contains("CV_Candidat_53.pdf"));
+        assert!(msg.contains("Lettre_Candidat_53.pdf"));
+        assert!(msg.contains(r"C:\Agents\job_agent\output"));
+        assert!(msg.contains("2026-12-14 08:05:12"));
     }
 }

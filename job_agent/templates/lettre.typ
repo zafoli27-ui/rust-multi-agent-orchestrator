@@ -39,9 +39,9 @@
   #v(0.3em)
   #text(size: 8.8pt, fill: muted)[
     #data.identite.localisation
-    #if data.identite.at("courriel", default: "") != "" [  •  #data.identite.courriel ]
-    #if data.identite.at("telephone", default: "") != "" [  •  #data.identite.telephone ]
-    #if data.identite.at("liens", default: "") != "" [  •  #data.identite.liens ]
+    #if data.identite.at("courriel", default: "") != "" [  |  #data.identite.courriel ]
+    #if data.identite.at("telephone", default: "") != "" [  |  #data.identite.telephone ]
+    #if data.identite.at("liens", default: "") != "" [  |  #data.identite.liens ]
   ]
 ]
 
