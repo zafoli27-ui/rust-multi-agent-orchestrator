@@ -1249,6 +1249,106 @@ pub fn is_company_context_relevant(
     Ok(())
 }
 
+/// Contrôle de pertinence géographique Montréal / Québec pour `/hunt` :
+/// vérifie la présence d'indices réels d'implantation au Québec (villes, `.qc.ca`, `.quebec`,
+/// code province `QC`, indicatifs téléphoniques québécois ou bureaux confirmés dans le pied de page)
+/// afin d'écarter les startups SaaS uniquement américaines ou hors-Québec.
+pub fn is_quebec_montreal_anchored(
+    domain: &str,
+    company_context: &str,
+    html_pages: &[String],
+) -> Result<(), String> {
+    let norm_dom = normalize_domain(domain);
+    if norm_dom.ends_with(".qc.ca")
+        || norm_dom.ends_with(".quebec")
+        || norm_dom.contains("quebec")
+        || norm_dom.contains("montreal")
+    {
+        return Ok(());
+    }
+
+    let mut combined = decode_html_entities(company_context).to_lowercase();
+    let mut total_visible_len = 0usize;
+    for html in html_pages.iter().take(4) {
+        let vis = strip_html_to_visible_text(html).to_lowercase();
+        total_visible_len += vis.len();
+        // Inspecte à la fois le début ET la fin (footer où figurent les adresses de bureaux)
+        let chars: Vec<char> = vis.chars().collect();
+        let head: String = chars.iter().take(3000).collect();
+        combined.push(' ');
+        combined.push_str(&head);
+        if chars.len() > 3000 {
+            let tail_start = chars.len().saturating_sub(3000);
+            let tail: String = chars[tail_start..].iter().collect();
+            combined.push(' ');
+            combined.push_str(&tail);
+        }
+    }
+
+    const QUEBEC_GEO_CUES: &[&str] = &[
+        "montréal",
+        "montreal",
+        "québec",
+        "quebec",
+        "longueuil",
+        "laval",
+        "brossard",
+        "gatineau",
+        "sherbrooke",
+        "trois-rivières",
+        "trois-rivieres",
+        "lévis",
+        "levis",
+        "saguenay",
+        "terrebonne",
+        "repentigny",
+        "saint-laurent",
+        "boucherville",
+        "pointe-claire",
+        "westmount",
+        "outremont",
+        "rive-sud",
+        "rive-nord",
+        "montérégie",
+        "monteregie",
+        "laurentides",
+        "estrie",
+        ", qc",
+        " qc ",
+        "(qc)",
+        "qc,",
+        "qc h",
+        "qc g",
+        "qc j",
+        "(514)",
+        "514-",
+        "514.",
+        "(438)",
+        "438-",
+        "(450)",
+        "450-",
+        "(418)",
+        "418-",
+        "(581)",
+        "581-",
+        "(819)",
+        "819-",
+    ];
+
+    if QUEBEC_GEO_CUES.iter().any(|cue| combined.contains(cue)) {
+        return Ok(());
+    }
+
+    if !html_pages.is_empty() && total_visible_len >= 80 {
+        return Err(
+            "ancrage géographique hors-Québec : aucun bureau ou indice Montréal/Québec détecté"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
 /// Arbitre entre `ReadyEmail` (courriel autorisé) et `PortalOnly` (priorité stricte lorsqu'un
 /// portail ATS/carrières existe sans adresse strictement RH/recrutement).
 pub fn decide_contact_channel(
@@ -1438,12 +1538,14 @@ fn pick_higher_priority_email(current: Option<String>, candidate: String) -> Opt
 
 /// Fouille en profondeur le site officiel d'une entreprise (SSRF-safe avec redirections <= 4 sauts,
 /// sans jamais consulter `/.well-known/security.txt`), vérifie la pertinence métier du site,
-/// détecte la langue FR/EN, applique la priorité stricte `portal_only` et vérifie DNS MX.
-pub async fn inspect_company_domain(
+/// l'ancrage géographique Montréal/Québec si `require_quebec_geo == true`, détecte la langue
+/// FR/EN, applique la priorité stricte `portal_only` et vérifie DNS MX.
+pub async fn inspect_company_domain_with_options(
     domain: &str,
     company_hint: Option<&str>,
     sector: &str,
     source: &str,
+    require_quebec_geo: bool,
 ) -> DomainInspectionOutcome {
     let norm = normalize_domain(domain);
     if norm.is_empty() || !is_host_ssrf_safe(&norm) {
@@ -1543,6 +1645,16 @@ pub async fn inspect_company_domain(
         };
     }
 
+    // Contrôle d'ancrage géographique Montréal / Québec (activé pour `/hunt`)
+    if require_quebec_geo
+        && let Err(reason) = is_quebec_montreal_anchored(&norm, &company_context, &html_only)
+    {
+        return DomainInspectionOutcome::Skipped {
+            domain: norm,
+            reason,
+        };
+    }
+
     let careers_url = detect_ats_careers_url(&fetched_pages).unwrap_or_default();
     if !careers_url.is_empty() {
         visited_urls.push(careers_url.clone());
@@ -1605,6 +1717,16 @@ pub async fn inspect_company_domain(
             "aucun courriel recrutement public ni portail carrières détecté".to_string()
         },
     }
+}
+
+/// Wrapper standard sans filtre géographique strict (utilisé pour `/add` manuel et `/discover`).
+pub async fn inspect_company_domain(
+    domain: &str,
+    company_hint: Option<&str>,
+    sector: &str,
+    source: &str,
+) -> DomainInspectionOutcome {
+    inspect_company_domain_with_options(domain, company_hint, sector, source, false).await
 }
 
 /// Parse les arguments de `/add <domaine_ou_email> [secteur] [fr|en]` et valide syntaxe + MX
@@ -1884,16 +2006,19 @@ pub async fn propose_sector_companies_via_llm(
             .join(", ")
     };
 
-    let sys_prompt = "Tu es un assistant de recherche d'entreprises au Québec et à Montréal. \
-        Propose uniquement des entreprises RÉELLES ayant des opérations au Québec/Montréal et \
-        susceptibles de recruter en cybersécurité, SOC, IAM ou administration TI. \
-        Privilégie un bon équilibre entre PME/ETI tech/cybersécurité (souvent joignables par courriel) \
-        et grands employeurs québécois. \
-        Ne propose JAMAIS de sites d'annonces d'emploi (LinkedIn, Indeed, Jobillico, etc.) ni de domaines inventés. \
+    let sys_prompt = "Tu es un assistant de recherche d'entreprises strictement ancrées à Montréal et au Québec. \
+        Propose UNIQUEMENT des entreprises RÉELLES ayant leur siège social ou un bureau physique confirmé à \
+        Montréal ou au Québec (Longueuil, Laval, Québec, Brossard, Gatineau, Sherbrooke, etc.) et susceptibles \
+        de recruter en cybersécurité, SOC, IAM ou administration TI. \
+        PRIORISE les PME TI, MSSP, firmes-conseil TI et entreprises technologiques établies au Québec \
+        (souvent joignables directement par courriel RH). \
+        INTERDICTION ABSOLUE de proposer des startups SaaS uniquement américaines (San Francisco, New York, Austin, etc.) \
+        ou hors-Québec sans bureau établi au Québec, ainsi que tout site d'annonces d'emploi (LinkedIn, Indeed, Jobillico). \
         Réponds UNIQUEMENT en JSON valide : {\"companies\":[{\"name\":\"Nom\",\"domain\":\"exemple.ca\"}]}.";
 
     let user_prompt = format!(
         "Secteur ciblé : {sector}\n\
+         Zone géographique OBLIGATOIRE : Montréal et Québec (Canada) uniquement — zéro entreprise uniquement US.\n\
          Nombre d'entreprises souhaité : {desired_candidates}\n\
          Domaines déjà dans la base (À EXCLURE IMPÉRATIVEMENT) : {exclude_list}\n\n\
          Retourne uniquement le JSON {{\"companies\":[{{\"name\":\"...\",\"domain\":\"...\"}}]}}."
@@ -1970,7 +2095,9 @@ pub async fn run_autonomous_hunt_batch(
             break;
         }
         report.analyzed += 1;
-        match inspect_company_domain(&domain, Some(&company), sector, "hunt").await {
+        match inspect_company_domain_with_options(&domain, Some(&company), sector, "hunt", true)
+            .await
+        {
             DomainInspectionOutcome::ReadyEmail(p) => report.ready.push(p),
             DomainInspectionOutcome::PortalOnly(p) => report.portal_only.push(p),
             DomainInspectionOutcome::Skipped { domain, reason } => {
@@ -2063,6 +2190,41 @@ mod tests {
 
         let cyber_ctx = "NordSecure — Services gérés SOC et cybersécurité à Montréal";
         assert!(is_company_context_relevant(cyber_ctx, &[], "MSSP").is_ok());
+    }
+
+    #[test]
+    fn quebec_montreal_geo_gate_accepts_local_firms_and_rejects_us_only_startups() {
+        // Startup SaaS uniquement américaine (San Francisco, aucun bureau au Québec) -> rejetée
+        let us_html = "<html><head><title>CloudPulse AI</title></head><body>\
+            <p>CloudPulse AI builds enterprise SaaS analytics for modern teams.</p>\
+            <footer>548 Market St, San Francisco, CA 94104, United States · (415) 555-0142</footer>\
+            </body></html>";
+        assert!(
+            is_quebec_montreal_anchored(
+                "cloudpulse.io",
+                "CloudPulse AI — SaaS analytics",
+                &[us_html.to_string()]
+            )
+            .is_err(),
+            "une startup uniquement américaine doit être écartée par /hunt"
+        );
+
+        // Firme TI établie à Montréal / Longueuil (adresse en pied de page) -> acceptée
+        let qc_html = "<html><head><title>NordSecure TI</title></head><body>\
+            <p>Services gérés de cybersécurité et infrastructure cloud pour PME.</p>\
+            <footer>1000 rue Saint-Charles Ouest, Longueuil, QC · (450) 555-0199</footer>\
+            </body></html>";
+        assert!(
+            is_quebec_montreal_anchored(
+                "nordsecure.ca",
+                "NordSecure TI — Cybersécurité",
+                &[qc_html.to_string()]
+            )
+            .is_ok()
+        );
+
+        // Domaine .qc.ca -> accepté d'emblée
+        assert!(is_quebec_montreal_anchored("chumontreal.qc.ca", "", &[]).is_ok());
     }
 
     #[test]

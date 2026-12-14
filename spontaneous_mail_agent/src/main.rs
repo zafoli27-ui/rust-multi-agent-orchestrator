@@ -209,6 +209,20 @@ fn lang_badge(lang: &str) -> &'static str {
     }
 }
 
+/// Formate la résolution d'un CV PDF avec le chemin complet et la source (env / cv/ / repli).
+fn format_cv_resolution_display(res: Result<mail::ResolvedCvAttachment, String>) -> String {
+    match res {
+        Ok(cv) => format!(
+            "✅ {} [{}] ({} Ko)\n   Chemin : {}",
+            cv.attachment_filename,
+            cv.source_label,
+            cv.size_bytes / 1024,
+            cv.path.display()
+        ),
+        Err(e) => format!("⚠️ {}", e),
+    }
+}
+
 fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
     let stats = db.get_stats().unwrap_or_default();
     let settings = db.get_settings().unwrap_or_default();
@@ -298,14 +312,14 @@ fn build_options_view(db: &SpontaneousDb, workspace_dir: &Path) -> (String, Valu
     } else {
         settings.auto_hunt_last_date.clone()
     };
-    let cv_fr_label = match mail::resolve_cv_attachment_for_language(workspace_dir, "fr") {
-        Ok(cv) => format!("{} ({} Ko)", cv.attachment_filename, cv.size_bytes / 1024),
-        Err(_) => "Aucun CV FR détecté".to_string(),
-    };
-    let cv_en_label = match mail::resolve_cv_attachment_for_language(workspace_dir, "en") {
-        Ok(cv) => format!("{} ({} Ko)", cv.attachment_filename, cv.size_bytes / 1024),
-        Err(_) => "Aucun CV EN détecté".to_string(),
-    };
+    let cv_fr_label = format_cv_resolution_display(mail::resolve_cv_attachment_for_language(
+        workspace_dir,
+        "fr",
+    ));
+    let cv_en_label = format_cv_resolution_display(mail::resolve_cv_attachment_for_language(
+        workspace_dir,
+        "en",
+    ));
     let highlights_label = if drafting::load_profile_highlights(workspace_dir).is_some() {
         "✅ profile_highlights.json actif"
     } else {
@@ -751,12 +765,11 @@ async fn process_and_notify_hunt_report(
                     )
                     .await;
                 } else {
-                    let cv_name =
-                        mail::resolve_cv_attachment_for_language(workspace_dir, &prospect.language)
-                            .map(|c| c.attachment_filename)
-                            .unwrap_or_else(|_| "CV introuvable".to_string());
+                    let cv_display = format_cv_resolution_display(
+                        mail::resolve_cv_attachment_for_language(workspace_dir, &prospect.language),
+                    );
                     let (preview, kb) =
-                        build_draft_preview(workspace_dir, &prospect, &cv_name, &mx_note);
+                        build_draft_preview(workspace_dir, &prospect, &cv_display, &mx_note);
                     send_tg_message(tg_client, tg_url, chat_id, &preview, Some(kb)).await;
                 }
             }
@@ -993,7 +1006,8 @@ async fn send_prospect_with_guards(
          • Destinataire : {}\n\
          • Langue : {}\n\
          • Objet : {}\n\
-         • Pièce jointe : {} ({} Ko)\n\
+         • Pièce jointe : {} [{}] ({} Ko)\n\
+           Chemin : {}\n\
          • Quota du jour : {}/{}\n\
          • Prochain envoi possible dans ~{} min\n\
          🕒 {}",
@@ -1003,7 +1017,9 @@ async fn send_prospect_with_guards(
         prospect.language.to_uppercase(),
         prospect.subject,
         cv.attachment_filename,
+        cv.source_label,
         cv.size_bytes / 1024,
+        cv.path.display(),
         used_before + 1,
         settings.daily_limit,
         delay_secs / 60,
@@ -1436,22 +1452,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         Ok(s) => format!("✅ {}", s),
                                         Err(e) => format!("❌ {}", e),
                                     },
-                                    match cv_fr_res {
-                                        Ok(c) => format!(
-                                            "✅ {} ({} Ko)",
-                                            c.attachment_filename,
-                                            c.size_bytes / 1024
-                                        ),
-                                        Err(e) => format!("⚠️ {}", e),
-                                    },
-                                    match cv_en_res {
-                                        Ok(c) => format!(
-                                            "✅ {} ({} Ko)",
-                                            c.attachment_filename,
-                                            c.size_bytes / 1024
-                                        ),
-                                        Err(e) => format!("⚠️ {}", e),
-                                    },
+                                    format_cv_resolution_display(cv_fr_res),
+                                    format_cv_resolution_display(cv_en_res),
                                     now_hms()
                                 )
                             }
@@ -1594,15 +1596,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         )
                                                         .await;
                                                     } else {
-                                                        let cv_name =
-                                                            mail::resolve_cv_attachment_for_language(
-                                                                &workspace_dir,
-                                                                &p.language,
-                                                            )
-                                                            .map(|c| c.attachment_filename)
-                                                            .unwrap_or_else(|_| {
-                                                                "CV introuvable".to_string()
-                                                            });
+                                                        let cv_display =
+                                                            format_cv_resolution_display(
+                                                                mail::resolve_cv_attachment_for_language(
+                                                                    &workspace_dir,
+                                                                    &p.language,
+                                                                ),
+                                                            );
                                                         let mx_note = format!(
                                                             "OK ({})",
                                                             found
@@ -1614,7 +1614,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         let (preview, kb) = build_draft_preview(
                                                             &workspace_dir,
                                                             &p,
-                                                            &cv_name,
+                                                            &cv_display,
                                                             &mx_note,
                                                         );
                                                         send_tg_message(
@@ -2073,13 +2073,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
 
-                                load_env_files(&workspace_dir);
-                                let cv_name = mail::resolve_cv_attachment_for_language(
-                                    &workspace_dir,
-                                    &prospect.language,
-                                )
-                                .map(|c| c.attachment_filename)
-                                .unwrap_or_else(|_| "CV introuvable".to_string());
+                                let cv_display = format_cv_resolution_display(
+                                    mail::resolve_cv_attachment_for_language(
+                                        &workspace_dir,
+                                        &prospect.language,
+                                    ),
+                                );
                                 let mx_note =
                                     match discovery::verify_domain_mx(&prospect.domain).await {
                                         Ok(hosts) => format!(
@@ -2091,7 +2090,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let (preview, kb) = build_draft_preview(
                                     &workspace_dir,
                                     &prospect,
-                                    &cv_name,
+                                    &cv_display,
                                     &mx_note,
                                 );
                                 edit_tg_message(

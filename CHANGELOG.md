@@ -6,6 +6,17 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Correctifs CV FR/EN Strict & Ancrage Géographique Québec/Montréal (`spontaneous_mail_agent`)
+- **Sélection stricte et transparente des CV FR / EN (`spontaneous_mail_agent/src/mail.rs`, `main.rs`, `.gitignore`, `.env.example`)** :
+  - Rechargement dynamique de `.env` (`dotenvy::from_path_override`) à chaque résolution de CV (`resolve_cv_attachment_for_language`) pour appliquer immédiatement toute modification de `SPONTANEOUS_CV_PATH_FR` / `SPONTANEOUS_CV_PATH_EN`.
+  - **Zéro repli silencieux** : si `SPONTANEOUS_CV_PATH_FR`, `SPONTANEOUS_CV_PATH_EN` ou `SPONTANEOUS_CV_PATH` est défini mais introuvable/invalide, retourne une erreur explicite indiquant la variable et le chemin manquant au lieu de basculer silencieusement sur `job_agent/output/`.
+  - Auto-détection prioritaire dans le dossier dédié `spontaneous_mail_agent/cv/` (`*_FR*.pdf` vs `*_EN*.pdf`, ignoré via `.gitignore`) lorsque les variables ne sont pas définies, avant tout repli.
+  - Affichage du **chemin complet du PDF résolu** et de sa source (`SPONTANEOUS_CV_PATH_*`, `spontaneous_mail_agent/cv` ou repli) dans `/options`, `/test_mail`, les aperçus Telegram et les confirmations d'envoi.
+- **Ancrage géographique strict Montréal / Québec pour `/hunt` (`spontaneous_mail_agent/src/discovery.rs`)** :
+  - Resserrement des prompts LLM de `propose_sector_companies_via_llm` pour prioriser les PME TI, MSSP, firmes-conseil et entreprises tech établies au Québec (exclusion des startups uniquement américaines).
+  - Ajout du filtre géographique `is_quebec_montreal_anchored()` vérifiant les indices d'implantation réelle au Québec/Montréal (villes, `.qc.ca`/`.quebec`, code province `QC`, indicatifs téléphoniques et adresses de pied de page) dans `run_autonomous_hunt_batch`.
+  - Ajout de 3 nouveaux tests unitaires (68/68 tests passés sur le workspace).
+
 ### Correctifs Ciblage `/hunt`, Structure Courriel & Double CV Maître FR/EN (`spontaneous_mail_agent`)
 - **Durcissement du ciblage et de la fouille web (`spontaneous_mail_agent/src/discovery.rs`)** :
   - Suppression de `/.well-known/security.txt` des pages explorées (réservé à la divulgation de vulnérabilités, jamais au recrutement).
