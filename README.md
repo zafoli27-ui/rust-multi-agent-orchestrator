@@ -54,9 +54,9 @@ flowchart LR
 ```
 
 - **Control Node (ASUS ROG laptop, Windows 11, Intel CPU, 16 GB RAM, NVIDIA RTX 2070 8 GB VRAM):** Executes `watchdog_bot`, `job_agent`, and `chat_bot` as native Rust binaries, reads local GPU metrics via `nvidia-smi` (with Windows GPU counter fallback or `indisponible`), compiles PDFs with Typst, and can run a local 8B Ollama model as fallback.
-- **Remote Inference Node (Desktop tower, AMD Radeon RX 7900 XT 20 GB VRAM):** Serves larger models over the private network via `OLLAMA_URL`. No control agents run on the inference tower.
+- **Remote Inference Node (`rx-node/` — Ubuntu 24.04 LTS tower, AMD Radeon RX 7900 XT 20 GB VRAM, ROCm 7.2):** Serves `qwen4-agent:stable` (`qwen4-abliterated:iq4xs`, 56.4B IQ4_XS, `num_ctx = 32768`, `OLLAMA_NO_CLOUD=1`) over a UFW-restricted private LAN via `OLLAMA_URL`, and includes the tower's local CLI (`qwen-web`), MCP v2.3 server (`qwen-research-mcp`, 15 tools), systemd/Modelfile templates, and bilingual anti-AI-slop skills (`outreach-email`, `cv-review`). No Telegram control agents run on the inference tower.
 
-For detailed trust boundaries, data flows, and threat controls, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For detailed trust boundaries, data flows, and threat controls, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [rx-node/README.md](rx-node/README.md).
 
 ---
 
@@ -71,6 +71,7 @@ All five crates live in a single Cargo workspace (`Cargo.toml`, `resolver = "2"`
 | **`job_agent`** | Binary (`job_agent.exe`) | Multi-source QC/CA public job collection (Job Bank QC, Jobillico QC, Remotive filtered, optional Adzuna) with deterministic geo and off-topic pre-filters before any LLM call. Local SQLite persistence (`jobs.db`) with normalized `(company, title, location)` deduplication, backup/restore helpers, and `cv_registry` deterministic CV reuse (`>= 75%` ATS overlap or matching job family). Prompt-injection delimiter sanitization (`<OFFRE_EXTERNE_NON_FIABLE>`). Native Ollama routing via `ollama_client` (`think: false` / `temperature: 0` for `offer_extraction`, `think: "medium"` for `cv_generation` and `cover_letter`). Master-data separation (`cv_master.json`), deterministic `cv_validator` factual checks (skills, employers, titles, dates, unsourced certifications), post-compilation Typst PDF structural checks (`%PDF-`, `%%EOF`, page overflow limit, FlateDecode + `ToUnicode` ATS text extraction, expected headings), and `brouillon` (draft) lock blocking any external send without explicit Telegram confirmation. |
 | **`chat_bot`** | Binary (`chat_bot.exe`) | Telegram conversational client routed through `ollama_client` (primary RX 7900 XT with automatic ROG local fallback, adaptive `think: "medium"`/`"high"`, 20-message sliding history, `/info` reporting primary/fallback models and last route, `/clear`, `/help`), Qwen `<think>...</think>` stripping, UTF-8 safe chunking, sanitized `reqwest` error logging, and budgeted runtime skills via `skill_loader`. |
 | **`skill_loader`** | Library (pure `std`) | Zero-external-dependency loader for `skills/registry.toml`. Enforces strict `dev` vs `runtime` separation (`dev` skills are never injected into bots), individual `enabled` toggles, agent/task filtering, strict `max_chars` context budgets, path-traversal rejection, and sanitization of hostile override directives. Provenance and verified MIT licenses/commits are tracked in [skills/PROVENANCE.md](skills/PROVENANCE.md). |
+| **`rx-node/`** | Tower Inference Stack (Ubuntu 24.04 + ROCm 7.2) | Dedicated remote GPU node configuration (`config/systemd/*.example`, `qwen4-agent:stable` Modelfile, parameterized UFW LAN script), local CLI (`qwen-web`), MCP v2.3 server (`qwen-research-mcp`: runtime probe, 5 SSRF-hardened web research tools, 6 sandboxed dev tools, and 3 local skill/audit tools), plus bilingual anti-AI-slop skills (`outreach-email`, `cv-review`) verified in [rx-node/docs/SKILLS_EVALUATION.md](rx-node/docs/SKILLS_EVALUATION.md). |
 
 ---
 

@@ -1,0 +1,34 @@
+{
+  "name": "cv-review",
+  "version": "1.0.0",
+  "mode": "cv",
+  "languages": ["fr", "en"],
+  "word_count_target": {
+    "min": 180,
+    "ideal_max": 650,
+    "hard_max": 900
+  },
+  "default_target_domains": {
+    "soc_blue_team": ["SIEM", "EDR", "triage", "logs", "MITRE ATT&CK", "detection", "Sigma", "alert"],
+    "incident_response": ["incident response", "containment", "forensics", "playbook", "remediation", "confinement"],
+    "active_directory_iam": ["Active Directory", "IAM", "GPO", "Kerberos", "RBAC", "Entra ID", "least privilege", "moindre privilège", "LDAP"],
+    "automation": ["Python", "PowerShell", "Bash", "Rust", "API", "automation", "automatisation", "SOAR"]
+  },
+  "criteria": [
+    {
+      "id": "human_naturalness",
+      "label": "Lecture humaine & absence d'AI slop",
+      "weight": 0.35
+    },
+    {
+      "id": "concrete_impact",
+      "label": "Impact concret & preuves techniques",
+      "weight": 0.35
+    },
+    {
+      "id": "ats_alignment",
+      "label": "Lisibilité & alignement ATS sans bourrage",
+      "weight": 0.30
+    }
+  ]
+}

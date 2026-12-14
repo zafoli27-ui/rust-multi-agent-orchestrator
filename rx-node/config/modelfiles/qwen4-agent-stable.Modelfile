@@ -1,0 +1,2 @@
+FROM qwen4-abliterated:iq4xs
+PARAMETER num_ctx 32768

@@ -39,3 +39,22 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Nœud RX 7900 XT (rx-node/ Python venv, caches, backups et traces locales)
+rx-node/.venv/
+rx-node/venv/
+rx-node/backups/
+rx-node/local_runs/
+rx-node/__pycache__/
+rx-node/**/__pycache__/
+rx-node/*.egg-info/
+rx-node/src/*.egg-info/
+rx-node/.pytest_cache/
+rx-node/.mypy_cache/
+rx-node/.ruff_cache/
+rx-node/docs/*_results.json
+rx-node/docs/rust_app_eval.json
+rx-node/docs/skills_eval_raw.json
+rx-node/.env
+rx-node/.env.*
+**/*.py[cod]

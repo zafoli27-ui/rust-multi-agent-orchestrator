@@ -15,10 +15,11 @@ The system is intentionally split into two physical/network roles:
    - Reads local host telemetry (`sysinfo` for CPU/RAM/disk, `nvidia-smi` for RTX 2070 GPU metrics with Windows counter fallback or `indisponible`).
    - Optionally serves a local 8B Ollama model (`huihui_ai/qwen3-abliterated:8b`) as inference fallback.
 
-2. **Remote Inference Node (Private Network — Desktop Tower, AMD Radeon RX 7900 XT 20 GB VRAM, ROCm 7.1):**
-   - Exposed exclusively on the private LAN/VPN via `OLLAMA_URL` (example: `http://192.168.1.50:11434`), configured with `OLLAMA_NUM_PARALLEL=1` and `num_ctx = 16384` (`qwen4-agent:stable`).
+2. **Remote Inference Node (`rx-node/` — Private Network, Ubuntu 24.04 LTS Desktop Tower, AMD Radeon RX 7900 XT 20 GB VRAM, ROCm 7.2):**
+   - Exposed exclusively on the private LAN/VPN via `OLLAMA_URL` (generic example: `http://192.168.1.50:11434`) with UFW restricting TCP `11434` to the trusted control workstation (`rx-node/scripts/enable_ollama_lan_rog.sh --client-ip <TRUSTED_CLIENT_IPV4>`), `OLLAMA_NO_CLOUD=1`, Flash Attention, `q8_0` KV cache, `LLAMA_ARG_FIT_TARGET=2048` (2 GiB VRAM margin), `OLLAMA_NUM_PARALLEL=1`, and `qwen4-agent:stable` (`qwen4-abliterated:iq4xs`, `num_ctx = 32768`).
    - Accessed through the shared `ollama_client` crate, which probes `/api/tags` (3 s timeout), serializes requests between `job_agent` and `chat_bot` with an inter-process lock file, and automatically falls back to `OLLAMA_FALLBACK_URL` (`http://127.0.0.1:11434`, `huihui_ai/qwen3-abliterated:8b`, `num_ctx` capped at `8192`) if the tower is offline or busy.
    - Monitored separately from the local ROG fallback node by `watchdog_bot` via dual `/api/tags` probes.
+   - Also houses the tower's local interactive CLI (`qwen-web`), MCP v2.3 server (`qwen-research-mcp` exposing 15 tools across runtime introspection, SSRF-protected web research, sandboxed development, and local anti-AI-slop auditing), and canonical bilingual skills (`rx-node/skills/outreach-email/` and `rx-node/skills/cv-review/`, evaluated in `rx-node/docs/SKILLS_EVALUATION.md`). See `rx-node/README.md` for full node details.
 
 ---
 

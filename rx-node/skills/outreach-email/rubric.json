@@ -1,0 +1,30 @@
+{
+  "name": "outreach-email",
+  "version": "1.0.0",
+  "mode": "email",
+  "languages": ["fr", "en"],
+  "word_count_target": {
+    "min": 75,
+    "ideal_max": 160,
+    "hard_max": 200
+  },
+  "max_em_dashes": 1,
+  "max_exclamations": 0,
+  "criteria": [
+    {
+      "id": "naturalness",
+      "label": "Naturel & zéro AI slop",
+      "weight": 0.4
+    },
+    {
+      "id": "clarity_concision",
+      "label": "Clarté & concision",
+      "weight": 0.3
+    },
+    {
+      "id": "target_relevance",
+      "label": "Pertinence opérationnelle pour la cible",
+      "weight": 0.3
+    }
+  ]
+}

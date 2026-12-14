@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-web-research"
+version = "0.1.0"
+description = "Autonomous internet research MCP server and CLI wrapper for local Ollama Qwen4 models"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+    "httpx[http2]>=0.27.0",
+    "ddgs>=9.0.0",
+    "trafilatura>=2.0.0",
+    "beautifulsoup4>=4.12.0",
+    "html2text>=2024.2.26",
+    "rich>=13.9.0",
+    "prompt-toolkit>=3.0.48",
+]
+
+[project.scripts]
+qwen-web = "qwen_web_research.cli:main"
+qwen-research-mcp = "qwen_web_research.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
