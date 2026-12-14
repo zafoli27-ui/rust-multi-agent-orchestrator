@@ -6,6 +6,18 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Correctifs Post-Déploiement Chantier A (`job_agent` — PDF `#75`, Anti-LaTeX/Signature, Cache CV)
+- **Correctif d'extraction PDF `0 caractère(s)` (`job_agent/src/cv_validator.rs`, `pdf_gen.rs`)** :
+  - `extract_stream_bytes()` utilise désormais la longueur exacte `/Length N` (directe ou indirecte `/Length M 0 R`) et retire au maximum un seul saut de ligne EOL avant `endstream` (corrige la troncature de la somme de contrôle Adler-32 lorsque le dernier octet d'un flux `FlateDecode` vaut `0x0A` ou `0x0D`, qui faisait échouer la décompression zlib et produisait `0 caractère(s) extractible(s)`).
+  - Prise en charge complète de tous les en-têtes zlib RFC 1950 + repli `DeflateDecoder`, des flux d'objets compressés PDF 1.5+ `/ObjStm`, des tableaux `/Contents [N 0 R M 0 R]` (directs ou indirects), des chaînes hexadécimales `<...>` avec espaces ou longueur impaire, des opérateurs `TJ`/`Tj`/`'`/`"`, des dictionnaires `<< ... >>` dans `BT..ET` et du repli UTF-16BE / polices globales.
+  - Validation pré-Typst dans `generer_lettre_pdf()` garantissant au moins 80 caractères non blancs avant compilation (repli automatique vérifié sinon) et journalisation diagnostique structurée (`diagnose_pdf_structure`) en cas d'échec post-compilation.
+- **Nettoyage déterministe anti-LaTeX & anti-double signature (`job_agent/src/pdf_gen.rs`)** :
+  - `strip_latex_math_delimiters()` supprime les délimiteurs LaTeX `$ ... $` / `$$ ... $$` et Markdown accidentels autour des nombres/versions (ex. `Windows $10/11.$` -> `Windows 10/11.`) tout en préservant les montants monétaires réels, et le prompt lettre interdit explicitement LaTeX/Markdown.
+  - `sanitize_closing_formula()` retire dynamiquement toute répétition du nom ou des coordonnées du candidat à la fin de `formule_politesse` (évite la double signature sous `templates/lettre.typ`).
+- **Invalidation du cache de réutilisation CV par empreinte de gabarit (`job_agent/src/db.rs`, `pdf_gen.rs`)** :
+  - Ajout de la colonne `template_hash` dans `cv_registry` (migration SQLite idempotente `ALTER TABLE`) et calcul de `compute_cv_template_fingerprint()` sur `templates/cv.typ` + `contexte/cv_master.json`, invalidant automatiquement tout CV généré avant une mise à jour de gabarit ou du profil maître.
+  - Ajout de 4 nouveaux tests unitaires (reproduction lettre `#75` avec flux zlib finissant par `0x0A` + `/ObjStm` + `/Contents` + compilation Typst réelle, anti-LaTeX, anti-double signature, et invalidation de cache CV — 43/43 tests passés sur le workspace).
+
 ### Chantier A — Qualité Rédactionnelle, Options Persistantes `/options` & Résumé Auto (`job_agent`)
 - **Cohérence temporelle stricte & anti-AI slop aligné sur `cv-review` / `outreach-email` (`job_agent/src/cv_validator.rs`, `pdf_gen.rs`, `templates/cv.typ`, `templates/lettre.typ`)** :
   - Injection de la date courante (`YYYY-MM-DD`) et de la chronologie vérifiée de `cv_master.json` (`TERMINÉE — PASSÉ OBLIGATOIRE` vs `EN COURS`) dans les prompts CV et Lettre ; ajout de la vérification déterministe `validate_letter_against_master_on_date()` qui rejette toute formulation au présent pour une expérience déjà terminée.

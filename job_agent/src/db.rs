@@ -196,6 +196,7 @@ pub struct CvRegistryEntry {
     pub chemin_pdf: String,
     pub famille_poste: String,
     pub mots_cles: Vec<String>,
+    pub template_hash: String,
 }
 
 #[derive(Debug, Default)]
@@ -291,7 +292,8 @@ impl JobDb {
                 langue TEXT NOT NULL,
                 famille_poste TEXT NOT NULL,
                 mots_cles_json TEXT NOT NULL,
-                date_creation TEXT NOT NULL
+                date_creation TEXT NOT NULL,
+                template_hash TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_cv_registry_langue ON cv_registry(langue);
 
@@ -316,6 +318,7 @@ impl JobDb {
         )?;
 
         let db = Self { conn, db_path };
+        db.ensure_cv_registry_template_hash_column()?;
         db.seed_default_settings()?;
         if let Ok(removed) = db.deduplicate_existing()
             && removed > 0
@@ -640,25 +643,52 @@ impl JobDb {
         Ok((valid, rejected))
     }
 
-    /// Enregistre ou met à jour un CV PDF valide dans le registre `cv_registry`.
+    /// Migration idempotente pour les bases existantes : ajoute `template_hash` à `cv_registry`
+    /// afin d'invalider automatiquement les anciens CV compilés avant une mise à jour de gabarit.
+    fn ensure_cv_registry_template_hash_column(&self) -> Result<(), rusqlite::Error> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(cv_registry)")?;
+        let has_col = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "template_hash");
+        drop(stmt);
+        if !has_col {
+            self.conn.execute(
+                "ALTER TABLE cv_registry ADD COLUMN template_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enregistre ou met à jour un CV PDF valide dans le registre `cv_registry` avec son `template_hash`.
     pub fn register_cv(
         &self,
         chemin_pdf: &str,
         langue: &str,
         famille_poste: &str,
         mots_cles: &[String],
+        template_hash: &str,
     ) -> Result<(), rusqlite::Error> {
         let now = Utc::now().to_rfc3339();
         let mots_cles_json = serde_json::to_string(mots_cles).unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
-            "INSERT INTO cv_registry (chemin_pdf, langue, famille_poste, mots_cles_json, date_creation)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO cv_registry (chemin_pdf, langue, famille_poste, mots_cles_json, date_creation, template_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(chemin_pdf) DO UPDATE SET
                 langue = excluded.langue,
                 famille_poste = excluded.famille_poste,
                 mots_cles_json = excluded.mots_cles_json,
-                date_creation = excluded.date_creation",
-            params![chemin_pdf, langue, famille_poste, mots_cles_json, now],
+                date_creation = excluded.date_creation,
+                template_hash = excluded.template_hash",
+            params![
+                chemin_pdf,
+                langue,
+                famille_poste,
+                mots_cles_json,
+                now,
+                template_hash
+            ],
         )?;
         Ok(())
     }
@@ -666,7 +696,7 @@ impl JobDb {
     /// Liste les CV enregistrés dans `cv_registry` pour une langue donnée (`fr` ou `en`).
     pub fn list_cvs_by_lang(&self, langue: &str) -> Result<Vec<CvRegistryEntry>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT chemin_pdf, famille_poste, mots_cles_json
+            "SELECT chemin_pdf, famille_poste, mots_cles_json, COALESCE(template_hash, '')
              FROM cv_registry
              WHERE langue = ?1
              ORDER BY id DESC",
@@ -678,6 +708,7 @@ impl JobDb {
                 chemin_pdf: row.get(0)?,
                 famille_poste: row.get(1)?,
                 mots_cles,
+                template_hash: row.get(3)?,
             })
         })?;
         rows.collect()

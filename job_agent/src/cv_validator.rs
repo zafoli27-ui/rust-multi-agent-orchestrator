@@ -4,7 +4,7 @@
 
 use crate::pdf_gen::{CvData, LettreData};
 use chrono::{Datelike, Local, NaiveDate};
-use flate2::read::ZlibDecoder;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -629,8 +629,64 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn extract_stream_bytes(obj_bytes: &[u8]) -> Option<Vec<u8>> {
+fn is_valid_zlib_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    let cmf = bytes[0];
+    let flg = bytes[1];
+    (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && (((cmf as u16) << 8) | (flg as u16)).is_multiple_of(31)
+}
+
+fn parse_stream_length(header_str: &str, obj_by_id: &HashMap<usize, Vec<u8>>) -> Option<usize> {
+    static RE_LEN_REF: OnceLock<Regex> = OnceLock::new();
+    let re_len_ref =
+        RE_LEN_REF.get_or_init(|| Regex::new(r"/Length\s+(\d+)\s+0\s+R\b").expect("regex len ref"));
+    if let Some(cap) = re_len_ref.captures(header_str)
+        && let Some(ref_id) = cap.get(1).and_then(|m| m.as_str().parse::<usize>().ok())
+        && let Some(target_bytes) = obj_by_id.get(&ref_id)
+    {
+        let s = String::from_utf8_lossy(target_bytes);
+        if let Some(n) = s
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<usize>().ok())
+        {
+            return Some(n);
+        }
+    }
+
+    static RE_LEN_DIRECT: OnceLock<Regex> = OnceLock::new();
+    let re_len_direct = RE_LEN_DIRECT
+        .get_or_init(|| Regex::new(r"/Length\s+(\d+)(?:\s|$|/|>)").expect("regex len direct"));
+    re_len_direct
+        .captures(header_str)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<usize>().ok())
+}
+
+fn try_inflate_stream(raw_stream: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(raw_stream);
+    let mut out = Vec::new();
+    let res = decoder.read_to_end(&mut out);
+    if !out.is_empty() && (res.is_ok() || out.len() >= 8) {
+        return Some(out);
+    }
+
+    // Repli raw deflate si un flux FlateDecode omet l'en-tête zlib 2 octets
+    let mut raw_dec = DeflateDecoder::new(raw_stream);
+    let mut raw_out = Vec::new();
+    if raw_dec.read_to_end(&mut raw_out).is_ok() && !raw_out.is_empty() {
+        return Some(raw_out);
+    }
+    None
+}
+
+fn extract_stream_bytes(obj_bytes: &[u8], obj_by_id: &HashMap<usize, Vec<u8>>) -> Option<Vec<u8>> {
     let stream_pos = find_subslice(obj_bytes, b"stream")?;
+    let header_str: String = obj_bytes[..stream_pos].iter().map(|&b| b as char).collect();
+    let declared_flate = header_str.contains("/FlateDecode");
+
     let mut start = stream_pos + b"stream".len();
     if obj_bytes.get(start) == Some(&b'\r') {
         start += 1;
@@ -639,21 +695,108 @@ fn extract_stream_bytes(obj_bytes: &[u8]) -> Option<Vec<u8>> {
         start += 1;
     }
     let rest = obj_bytes.get(start..)?;
-    let end_rel = find_subslice(rest, b"endstream")?;
-    let mut raw_stream = &rest[..end_rel];
-    while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
-        raw_stream = &raw_stream[..raw_stream.len() - 1];
-    }
 
-    // Décompression FlateDecode (zlib) si applicable, sinon octets bruts
-    if raw_stream.first() == Some(&0x78) {
-        let mut decoder = ZlibDecoder::new(raw_stream);
-        let mut out = Vec::new();
-        if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
-            return Some(out);
+    // Utilise `/Length N` exact lorsqu'il est valide afin de ne JAMAIS tronquer un octet
+    // binaire final `0x0A` / `0x0D` appartenant à la somme de contrôle Adler-32 de zlib.
+    let raw_stream = if let Some(len) = parse_stream_length(&header_str, obj_by_id)
+        && len > 0
+        && len <= rest.len()
+    {
+        &rest[..len]
+    } else {
+        let end_rel = find_subslice(rest, b"endstream")?;
+        let mut s = &rest[..end_rel];
+        // Retire au maximum UN saut de ligne EOL immédiatement avant `endstream` (PDF 1.7 §7.3.8.1)
+        if let Some(stripped) = s.strip_suffix(b"\r\n") {
+            s = stripped;
+        } else if let Some(stripped) = s.strip_suffix(b"\n").or_else(|| s.strip_suffix(b"\r")) {
+            s = stripped;
+        }
+        s
+    };
+
+    if declared_flate || is_valid_zlib_header(raw_stream) {
+        if let Some(decompressed) = try_inflate_stream(raw_stream) {
+            return Some(decompressed);
+        }
+        // Si un octet EOL supplémentaire a été capturé, tente sans retirer plus d'un EOL
+        if let Some(trimmed) = raw_stream
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw_stream.strip_suffix(b"\n"))
+            .or_else(|| raw_stream.strip_suffix(b"\r"))
+            && let Some(decompressed) = try_inflate_stream(trimmed)
+        {
+            return Some(decompressed);
         }
     }
     Some(raw_stream.to_vec())
+}
+
+/// Décompresse les objets embarqués dans un flux PDF 1.5+ `/Type /ObjStm` (`/N`, `/First`).
+fn unpack_objstm_objects(
+    body: &[u8],
+    obj_by_id: &HashMap<usize, Vec<u8>>,
+) -> Vec<(usize, Vec<u8>)> {
+    let header_end = find_subslice(body, b"stream").unwrap_or(body.len());
+    let header_str: String = body[..header_end].iter().map(|&b| b as char).collect();
+    if !header_str.contains("/ObjStm") {
+        return Vec::new();
+    }
+
+    static RE_N: OnceLock<Regex> = OnceLock::new();
+    static RE_FIRST: OnceLock<Regex> = OnceLock::new();
+    let re_n = RE_N.get_or_init(|| Regex::new(r"/N\s+(\d+)").expect("regex objstm N"));
+    let re_first =
+        RE_FIRST.get_or_init(|| Regex::new(r"/First\s+(\d+)").expect("regex objstm First"));
+
+    let Some(n) = re_n
+        .captures(&header_str)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<usize>().ok())
+    else {
+        return Vec::new();
+    };
+    let Some(first) = re_first
+        .captures(&header_str)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<usize>().ok())
+    else {
+        return Vec::new();
+    };
+
+    let Some(stream) = extract_stream_bytes(body, obj_by_id) else {
+        return Vec::new();
+    };
+    if first > stream.len() {
+        return Vec::new();
+    }
+
+    let index_str = String::from_utf8_lossy(&stream[..first]);
+    let nums: Vec<usize> = index_str
+        .split_whitespace()
+        .filter_map(|t| t.parse::<usize>().ok())
+        .collect();
+    let pairs: Vec<(usize, usize)> = nums
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(n)
+        .map(|c| (c[0], c[1]))
+        .collect();
+
+    let mut out = Vec::with_capacity(pairs.len());
+    for (idx, &(embedded_id, rel_off)) in pairs.iter().enumerate() {
+        let start = first.saturating_add(rel_off);
+        let end = pairs
+            .get(idx + 1)
+            .map(|&(_, next_off)| first.saturating_add(next_off))
+            .unwrap_or(stream.len())
+            .min(stream.len());
+        if start < end {
+            out.push((embedded_id, stream[start..end].to_vec()));
+        }
+    }
+    out
 }
 
 fn decode_utf16be_hex(hex: &str) -> String {
@@ -880,6 +1023,23 @@ fn decode_glyph_bytes(raw_bytes: &[u8], cmap: Option<&HashMap<u16, String>>) -> 
         }
     }
 
+    // Repli UTF-16BE avec BOM (0xFE 0xFF) si une chaîne PDF est encodée directement en Unicode
+    if raw_bytes.len() >= 4
+        && raw_bytes.starts_with(&[0xFE, 0xFF])
+        && raw_bytes.len().is_multiple_of(2)
+    {
+        let u16s: Vec<u16> = raw_bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        let decoded = String::from_utf16_lossy(&u16s);
+        if !decoded.trim().is_empty() {
+            return decoded;
+        }
+    }
+
     raw_bytes
         .iter()
         .filter_map(|&b| {
@@ -938,6 +1098,7 @@ fn is_immediate_tf_operator(ahead: &[u8]) -> bool {
 fn extract_text_from_content_stream(
     stream_bytes: &[u8],
     font_cmaps: &HashMap<String, HashMap<u16, String>>,
+    fallback_cmaps: &HashMap<String, HashMap<u16, String>>,
 ) -> String {
     let mut out = String::new();
     let mut current_font: Option<String> = None;
@@ -978,6 +1139,24 @@ fn extract_text_from_content_stream(
             continue;
         }
 
+        // Ignore proprement les dictionnaires `<< ... >>` éventuels dans BT...ET
+        if stream_bytes[i] == b'<' && stream_bytes.get(i + 1) == Some(&b'<') {
+            i += 2;
+            continue;
+        }
+        if stream_bytes[i] == b'>' && stream_bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+
+        // Opérateurs de saut de ligne texte `'` / `"` / `T*`
+        if matches!(stream_bytes[i], b'\'' | b'"') && !out.is_empty() && !out.ends_with([' ', '\n'])
+        {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
         // Changement de police strict `/f0 18.5 Tf` ou `/F_1 12 Tf`
         if stream_bytes[i] == b'/' {
             let start = i + 1;
@@ -1000,17 +1179,19 @@ fn extract_text_from_content_stream(
             continue;
         }
 
-        // Chaîne littérale PDF `(...)` (utilisée par Typst et les PDF ASCII standard)
+        // Chaîne littérale PDF `(...)` (Tj, TJ, ', ")
         if stream_bytes[i] == b'(' {
             let (decoded, next_i) = decode_pdf_literal_bytes(stream_bytes, i + 1);
-            let cmap = current_font.as_deref().and_then(|f| font_cmaps.get(f));
+            let cmap = current_font
+                .as_deref()
+                .and_then(|f| font_cmaps.get(f).or_else(|| fallback_cmaps.get(f)));
             out.push_str(&decode_glyph_bytes(&decoded, cmap));
             i = next_i;
             continue;
         }
 
-        // Chaîne hexadécimale `<00010002>` (hors dictionnaire `<<`)
-        if stream_bytes[i] == b'<' && stream_bytes.get(i + 1) != Some(&b'<') {
+        // Chaîne hexadécimale `<0001 0002>` (espaces autorisés + padding impair PDF 1.7 §7.3.4.3)
+        if stream_bytes[i] == b'<' {
             let start = i + 1;
             let mut end = start;
             while end < stream_bytes.len() && stream_bytes[end] != b'>' {
@@ -1018,13 +1199,18 @@ fn extract_text_from_content_stream(
             }
             if end < stream_bytes.len() {
                 let hex_str = String::from_utf8_lossy(&stream_bytes[start..end]);
-                let clean: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-                if clean.len() >= 2 && clean.len().is_multiple_of(2) {
+                let mut clean: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if !clean.is_empty() {
+                    if !clean.len().is_multiple_of(2) {
+                        clean.push('0');
+                    }
                     let bytes: Vec<u8> = (0..clean.len())
                         .step_by(2)
                         .filter_map(|k| u8::from_str_radix(&clean[k..k + 2], 16).ok())
                         .collect();
-                    let cmap = current_font.as_deref().and_then(|f| font_cmaps.get(f));
+                    let cmap = current_font
+                        .as_deref()
+                        .and_then(|f| font_cmaps.get(f).or_else(|| fallback_cmaps.get(f)));
                     out.push_str(&decode_glyph_bytes(&bytes, cmap));
                 }
                 i = end + 1;
@@ -1038,16 +1224,20 @@ fn extract_text_from_content_stream(
     out
 }
 
-/// Extrait le texte lisible ATS d'un fichier PDF (supporte les flux FlateDecode + ToUnicode
-/// générés par Typst ainsi que les flux texte PDF non compressés).
-pub fn extract_pdf_text(raw: &[u8]) -> String {
-    // Indexation de tous les objets `N 0 obj ... endobj` directement en octets (indices exacts sur `raw`)
+/// Résultat interne d'indexation d'un PDF (objets directs + `/ObjStm` décompressés).
+struct ParsedPdfIndex {
+    objects: Vec<(usize, Vec<u8>)>,
+    obj_by_id: HashMap<usize, Vec<u8>>,
+    objstm_count: usize,
+}
+
+fn index_pdf_objects(raw: &[u8]) -> ParsedPdfIndex {
     static RE_OBJ_HDR: OnceLock<regex::bytes::Regex> = OnceLock::new();
     let re_obj_hdr = RE_OBJ_HDR.get_or_init(|| {
         regex::bytes::Regex::new(r"(?m)(?:^|\s)(\d+)\s+0\s+obj\b").expect("regex obj")
     });
 
-    let mut objects: Vec<(usize, &[u8])> = Vec::new();
+    let mut objects: Vec<(usize, Vec<u8>)> = Vec::new();
     let matches: Vec<(usize, usize, usize)> = re_obj_hdr
         .captures_iter(raw)
         .filter_map(|cap| {
@@ -1072,18 +1262,79 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
         } else {
             slice
         };
-        objects.push((obj_id, body));
+        objects.push((obj_id, body.to_vec()));
     }
+
+    let mut obj_by_id: HashMap<usize, Vec<u8>> = objects.iter().cloned().collect();
+
+    // Décompresse les éventuels flux `/Type /ObjStm` (PDF 1.5+) pour exposer les objets imbriqués
+    let mut embedded_all = Vec::new();
+    let mut objstm_count = 0usize;
+    for (_, body) in &objects {
+        let embedded = unpack_objstm_objects(body, &obj_by_id);
+        if !embedded.is_empty() {
+            objstm_count += 1;
+            embedded_all.extend(embedded);
+        }
+    }
+    for (eid, ebody) in embedded_all {
+        obj_by_id.entry(eid).or_insert_with(|| ebody.clone());
+        objects.push((eid, ebody));
+    }
+
+    ParsedPdfIndex {
+        objects,
+        obj_by_id,
+        objstm_count,
+    }
+}
+
+/// Résume la structure interne d'un PDF (nombre d'objets, `/ObjStm`, CMaps, flux `BT..ET`)
+/// pour diagnostiquer précisément un échec d'extraction ATS dans les journaux (sans aucune donnée privée).
+pub fn diagnose_pdf_structure(raw: &[u8]) -> String {
+    let idx = index_pdf_objects(raw);
+    let mut cmap_count = 0usize;
+    let mut bt_stream_count = 0usize;
+    let mut stream_count = 0usize;
+    for (_, body) in &idx.objects {
+        if let Some(stream) = extract_stream_bytes(body, &idx.obj_by_id) {
+            stream_count += 1;
+            if find_subslice(&stream, b"begincmap").is_some() {
+                cmap_count += 1;
+            }
+            if find_subslice(&stream, b"BT").is_some() && find_subslice(&stream, b"ET").is_some() {
+                bt_stream_count += 1;
+            }
+        }
+    }
+    format!(
+        "taille={} o, objets={}, objstm={}, flux={}, cmaps={}, flux_BT_ET={}",
+        raw.len(),
+        idx.objects.len(),
+        idx.objstm_count,
+        stream_count,
+        cmap_count,
+        bt_stream_count
+    )
+}
+
+/// Extrait le texte lisible ATS d'un fichier PDF (supporte les flux FlateDecode + ToUnicode
+/// générés par Typst, `/ObjStm`, `/Contents [N 0 R M 0 R]`, chaînes `<...>` avec espaces,
+/// opérateurs `TJ`/`Tj`/`'`/`"`, ainsi que les flux texte PDF non compressés).
+pub fn extract_pdf_text(raw: &[u8]) -> String {
+    let parsed = index_pdf_objects(raw);
+    let objects = &parsed.objects;
+    let obj_by_id = &parsed.obj_by_id;
 
     // 1. Parse toutes les tables ToUnicode CMap
     let mut cmap_by_obj: HashMap<usize, HashMap<u16, String>> = HashMap::new();
-    for &(obj_id, body) in &objects {
-        if let Some(stream) = extract_stream_bytes(body) {
+    for (obj_id, body) in objects {
+        if let Some(stream) = extract_stream_bytes(body, obj_by_id) {
             let as_str = String::from_utf8_lossy(&stream);
             if as_str.contains("begincmap") {
-                let parsed = parse_tounicode_cmap(&as_str);
-                if !parsed.is_empty() {
-                    cmap_by_obj.insert(obj_id, parsed);
+                let parsed_cmap = parse_tounicode_cmap(&as_str);
+                if !parsed_cmap.is_empty() {
+                    cmap_by_obj.insert(*obj_id, parsed_cmap);
                 }
             }
         }
@@ -1094,19 +1345,17 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     let re_tounicode =
         RE_TOUNICODE.get_or_init(|| Regex::new(r"/ToUnicode\s+(\d+)\s+0\s+R").expect("regex"));
     let mut cmap_by_font_obj: HashMap<usize, HashMap<u16, String>> = HashMap::new();
-    for &(obj_id, body) in &objects {
+    for (obj_id, body) in objects {
         let body_str: String = body.iter().map(|&b| b as char).collect();
         if let Some(cap) = re_tounicode.captures(&body_str)
             && let Some(cmap_id) = cap.get(1).and_then(|m| m.as_str().parse::<usize>().ok())
             && let Some(cmap) = cmap_by_obj.get(&cmap_id)
         {
-            cmap_by_font_obj.insert(obj_id, cmap.clone());
+            cmap_by_font_obj.insert(*obj_id, cmap.clone());
         }
     }
 
-    // 3. Parse les dictionnaires `/Font` par objet (indispensable pour les PDF Typst multi-pages,
-    //    où chaque page possède son propre dictionnaire `/Resources N 0 R` réattribuant `/f0`, `/f3`, etc.,
-    //    avec prise en charge des dictionnaires `/Font << ... >>` en ligne ET indirects `/Font M 0 R`)
+    // 3. Parse les dictionnaires `/Font` par objet (inline `/Font << ... >>` ET indirect `/Font M 0 R`)
     static RE_FONT_REF: OnceLock<Regex> = OnceLock::new();
     let re_font_ref = RE_FONT_REF.get_or_init(|| {
         Regex::new(r"/([A-Za-z][A-Za-z0-9_-]*)\s+(\d+)\s+0\s+R").expect("regex font ref")
@@ -1114,8 +1363,6 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     static RE_INDIRECT_FONT_DICT: OnceLock<Regex> = OnceLock::new();
     let re_indirect_font_dict = RE_INDIRECT_FONT_DICT
         .get_or_init(|| Regex::new(r"/Font\s+(\d+)\s+0\s+R").expect("regex indirect font dict"));
-
-    let obj_by_id: HashMap<usize, &[u8]> = objects.iter().copied().collect();
 
     let parse_font_entries = |dict_str: &str, out: &mut HashMap<String, HashMap<u16, String>>| {
         for cap in re_font_ref.captures_iter(dict_str) {
@@ -1137,7 +1384,7 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
         parse_font_entries(body_str, &mut m);
         for cap in re_indirect_font_dict.captures_iter(body_str) {
             if let Some(font_dict_id) = cap.get(1).and_then(|x| x.as_str().parse::<usize>().ok())
-                && let Some(&font_dict_bytes) = obj_by_id.get(&font_dict_id)
+                && let Some(font_dict_bytes) = obj_by_id.get(&font_dict_id)
             {
                 let font_dict_str: String = font_dict_bytes.iter().map(|&b| b as char).collect();
                 parse_font_entries(&font_dict_str, &mut m);
@@ -1149,7 +1396,7 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     let mut font_map_by_res_obj: HashMap<usize, HashMap<String, HashMap<u16, String>>> =
         HashMap::new();
     let mut global_fallback_fonts: HashMap<String, HashMap<u16, String>> = HashMap::new();
-    for &(obj_id, body) in &objects {
+    for (obj_id, body) in objects {
         let body_str: String = body.iter().map(|&b| b as char).collect();
         let f_map = parse_font_map(&body_str);
         if !f_map.is_empty() {
@@ -1158,7 +1405,7 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
                     .entry(k.clone())
                     .or_insert_with(|| v.clone());
             }
-            font_map_by_res_obj.insert(obj_id, f_map);
+            font_map_by_res_obj.insert(*obj_id, f_map);
         }
     }
 
@@ -1182,13 +1429,12 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     let mut full_text = String::new();
     let mut processed_content_objs: HashSet<usize> = HashSet::new();
 
-    for &(obj_id, body) in &objects {
+    for (obj_id, body) in objects {
         let body_str: String = body.iter().map(|&b| b as char).collect();
         if !re_is_page.is_match(&body_str) {
             continue;
         }
 
-        // Résout la table de polices spécifique à cette page (référence `/Resources N 0 R` ou inline)
         let page_fonts: &HashMap<String, HashMap<u16, String>> = if let Some(res_id) = re_res_ref
             .captures(&body_str)
             .and_then(|c| c.get(1))
@@ -1196,7 +1442,7 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
             && let Some(fm) = font_map_by_res_obj.get(&res_id)
         {
             fm
-        } else if let Some(fm) = font_map_by_res_obj.get(&obj_id) {
+        } else if let Some(fm) = font_map_by_res_obj.get(obj_id) {
             fm
         } else {
             &global_fallback_fonts
@@ -1208,7 +1454,25 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
             .and_then(|c| c.get(1))
             .and_then(|m| m.as_str().parse::<usize>().ok())
         {
-            content_ids.push(cid);
+            // Gère aussi un objet indirect contenant un tableau `[N 0 R M 0 R]`
+            if let Some(target_body) = obj_by_id.get(&cid)
+                && find_subslice(target_body, b"stream").is_none()
+            {
+                let t_str: String = target_body.iter().map(|&b| b as char).collect();
+                if t_str.trim_start().starts_with('[') {
+                    for r in re_obj_ref.captures_iter(&t_str) {
+                        if let Some(sub_id) =
+                            r.get(1).and_then(|m| m.as_str().parse::<usize>().ok())
+                        {
+                            content_ids.push(sub_id);
+                        }
+                    }
+                } else {
+                    content_ids.push(cid);
+                }
+            } else {
+                content_ids.push(cid);
+            }
         } else if let Some(arr) = re_contents_array.captures(&body_str).and_then(|c| c.get(1)) {
             for r in re_obj_ref.captures_iter(arr.as_str()) {
                 if let Some(cid) = r.get(1).and_then(|m| m.as_str().parse::<usize>().ok()) {
@@ -1219,12 +1483,13 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
 
         for cid in content_ids {
             processed_content_objs.insert(cid);
-            if let Some(&c_body) = obj_by_id.get(&cid)
-                && let Some(stream) = extract_stream_bytes(c_body)
+            if let Some(c_body) = obj_by_id.get(&cid)
+                && let Some(stream) = extract_stream_bytes(c_body, obj_by_id)
                 && find_subslice(&stream, b"BT").is_some()
                 && find_subslice(&stream, b"ET").is_some()
             {
-                let chunk = extract_text_from_content_stream(&stream, page_fonts);
+                let chunk =
+                    extract_text_from_content_stream(&stream, page_fonts, &global_fallback_fonts);
                 if !chunk.trim().is_empty() {
                     if !full_text.is_empty() {
                         full_text.push('\n');
@@ -1236,15 +1501,19 @@ pub fn extract_pdf_text(raw: &[u8]) -> String {
     }
 
     // 5. Repli pour tout flux de contenu `BT ... ET` non référencé par un objet `/Page`
-    for &(obj_id, body) in &objects {
-        if processed_content_objs.contains(&obj_id) {
+    for (obj_id, body) in objects {
+        if processed_content_objs.contains(obj_id) {
             continue;
         }
-        if let Some(stream) = extract_stream_bytes(body)
+        if let Some(stream) = extract_stream_bytes(body, obj_by_id)
             && find_subslice(&stream, b"BT").is_some()
             && find_subslice(&stream, b"ET").is_some()
         {
-            let chunk = extract_text_from_content_stream(&stream, &global_fallback_fonts);
+            let chunk = extract_text_from_content_stream(
+                &stream,
+                &global_fallback_fonts,
+                &global_fallback_fonts,
+            );
             if !chunk.trim().is_empty() {
                 if !full_text.is_empty() {
                     full_text.push('\n');
@@ -1292,7 +1561,19 @@ pub fn inspect_pdf_file_with_groups(
     }
 
     let raw_latin1: String = raw.iter().map(|&b| b as char).collect();
-    let page_count = count_pdf_pages(&raw_latin1);
+    let mut page_count = count_pdf_pages(&raw_latin1);
+    if page_count == 0 {
+        // Repli si `/Pages` ou `/Page` se trouvent dans un flux compressé `/ObjStm`
+        let parsed = index_pdf_objects(&raw);
+        let mut combined = String::new();
+        for (_, body) in &parsed.objects {
+            if find_subslice(body, b"stream").is_none() {
+                combined.push('\n');
+                combined.extend(body.iter().map(|&b| b as char));
+            }
+        }
+        page_count = count_pdf_pages(&combined);
+    }
     if page_count == 0 {
         return Err("PDF invalide : aucune page détectée (0 page).".to_string());
     }
@@ -1309,6 +1590,13 @@ pub fn inspect_pdf_file_with_groups(
         .filter(|c| !c.is_whitespace())
         .count();
     if non_ws_chars < min_text_chars {
+        eprintln!(
+            "[cv_validator] Diagnostic extraction ATS insuffisante ({} < {} car.) sur {} : {}",
+            non_ws_chars,
+            min_text_chars,
+            path.display(),
+            diagnose_pdf_structure(&raw)
+        );
         return Err(format!(
             "Lisibilité ATS insuffisante : seulement {} caractère(s) extractible(s) (< {} minimum).",
             non_ws_chars, min_text_chars
@@ -1923,5 +2211,162 @@ endcmap";
             find_ai_slop_cliches("J'ai analysé les journaux SIEM et durci Active Directory.")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn letter_75_flate_trailing_eol_objstm_contents_array_and_typst_extract_cleanly() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        // 1. Trouve une charge utile BT..ET dont le flux zlib compressé se termine réellement
+        //    par 0x0A ('\n') — cas exact qui provoquait `0 caractère(s) extractible(s)` quand
+        //    un `while ends_with(\n|\r)` tronquait la somme Adler-32.
+        let mut chosen_zlib: Option<Vec<u8>> = None;
+        for pad in 0..300usize {
+            let suffix = "a".repeat(pad);
+            let content = format!(
+                "BT /F1 11 Tf [(Objet : Administrateur Reseaux - Fed IT) -12 ( )] TJ \
+                 <50 72 65 6E 6F 6D 20 4E 6F 6D> Tj (Gestion Windows 10/11 et Active Directory.) ' \
+                 0 0 (Disponible pour entretien. {}) \" ET",
+                suffix
+            );
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(content.as_bytes()).expect("zlib content");
+            let z = enc.finish().expect("finish zlib");
+            if z.ends_with(b"\n") {
+                chosen_zlib = Some(z);
+                break;
+            }
+        }
+        let z_part1 = chosen_zlib.expect("flux zlib terminant par 0x0A trouvé");
+
+        let part2_plain =
+            b"BT /F1 11 Tf (Suite du flux multi-contents sur reseaux LAN/WAN et securite.) Tj ET";
+        let mut enc2 = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(part2_plain).expect("zlib part2");
+        let z_part2 = enc2.finish().expect("finish part2");
+
+        // Place `/Page` (obj 3) avec `/Contents [5 0 R 6 0 R]` dans un `/ObjStm` compressé (obj 4)
+        let page_body = b"<< /Type /Page /Parent 2 0 R /Contents [5 0 R 6 0 R] >>";
+        let objstm_index = b"3 0 ";
+        let mut objstm_plain = Vec::new();
+        objstm_plain.extend_from_slice(objstm_index);
+        objstm_plain.extend_from_slice(page_body);
+        let mut enc_stm = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc_stm.write_all(&objstm_plain).expect("zlib objstm");
+        let z_objstm = enc_stm.finish().expect("finish objstm");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(
+            b"%PDF-1.5\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /ObjStm /N 1 /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+                objstm_index.len(),
+                z_objstm.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&z_objstm);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                z_part1.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&z_part1);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                z_part2.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&z_part2);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let syn_path = temp_pdf_path("letter75_synthetic");
+        fs::write(&syn_path, &pdf).expect("écriture pdf lettre 75");
+        let insp = inspect_pdf_file(&syn_path, 100, 1, 80, &["Objet", "Prenom Nom"]).expect(
+            "le flux zlib terminant par 0x0A + ObjStm + Contents array doit extraire tout le texte",
+        );
+        assert_eq!(insp.page_count, 1);
+        assert!(insp.extracted_text.contains("Fed IT"));
+        assert!(insp.extracted_text.contains("LAN/WAN"));
+        let _ = fs::remove_file(&syn_path);
+
+        // 2. Compile réellement `templates/lettre.typ` pour l'offre #75 (Administrateur Réseaux — Fed IT)
+        let typst_ok = Command::new("typst")
+            .arg("--version")
+            .creation_flags(0x08000000)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !typst_ok {
+            return;
+        }
+
+        let master = load_example_master();
+        let letter = LettreData {
+            langue: "fr".to_string(),
+            identite: master.identite.clone(),
+            date: "14/12/2026".to_string(),
+            destinataire: "Équipe de recrutement".to_string(),
+            entreprise: "Fed IT".to_string(),
+            lieu_entreprise: "Montréal, QC".to_string(),
+            objet: "Candidature au poste d'Administrateur Réseaux".to_string(),
+            salutation: "Madame, Monsieur,".to_string(),
+            paragraphes: vec![
+                "Je soumets ma candidature pour le poste d'Administrateur Réseaux chez Fed IT.".to_string(),
+                "Lors de mes expériences en environnement TI, j'ai administré Windows 10/11, Active Directory et les réseaux d'entreprise tout en assurant le triage d'incidents.".to_string(),
+                "Je reste disponible pour échanger en entrevue sur ma contribution au sein de votre équipe.".to_string(),
+            ],
+            formule_politesse: "Cordialement,".to_string(),
+        };
+
+        let job_agent_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output_dir = job_agent_dir.join("output");
+        fs::create_dir_all(&output_dir).expect("création output");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("horloge valide")
+            .as_nanos();
+        let temp_json_name = format!("_test_letter_75_{}.json", nanos);
+        let temp_json_path = output_dir.join(&temp_json_name);
+        let out_pdf = temp_pdf_path("typst_letter_75");
+
+        fs::write(
+            &temp_json_path,
+            serde_json::to_string_pretty(&letter).expect("sérialisation lettre 75"),
+        )
+        .expect("écriture json lettre 75");
+
+        let status = Command::new("typst")
+            .args([
+                "compile",
+                "--root",
+                &job_agent_dir.to_string_lossy(),
+                "--input",
+                &format!("data=/output/{}", temp_json_name),
+                &job_agent_dir.join("templates/lettre.typ").to_string_lossy(),
+                &out_pdf.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000)
+            .status()
+            .expect("lancement typst lettre 75");
+        let _ = fs::remove_file(&temp_json_path);
+        assert!(status.success(), "typst compile lettre #75 doit réussir");
+
+        let insp_real = inspect_pdf_file(&out_pdf, 12_000, 1, 80, &["Objet", &master.identite.nom])
+            .expect("la lettre Typst #75 doit passer l'inspection ATS complète");
+        assert_eq!(insp_real.page_count, 1);
+        assert!(insp_real.extracted_text.contains("Fed IT"));
+        let _ = fs::remove_file(&out_pdf);
     }
 }
