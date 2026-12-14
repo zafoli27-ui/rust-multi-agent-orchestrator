@@ -6,4 +6,5 @@ members = [
     "job_agent",
     "chat_bot",
     "watchdog_bot",
+    "spontaneous_mail_agent",
 ]

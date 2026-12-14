@@ -6,8 +6,8 @@
 //! d'historique, confirmations explicites en deux temps avant les actions sensibles).
 //! Fournit le suivi des performances système (CPU via `sysinfo`, RAM, disque, GPU via
 //! `nvidia-smi` avec repli compteurs Windows, statut HTTP d'Ollama configuré via `OLLAMA_URL`)
-//! et le contrôle des processus `chat_bot.exe` et `job_agent.exe` (Démarrer, Arrêter,
-//! Redémarrer, Statut + PID) ainsi que le push GitHub avec timeout explicite (60 s).
+//! et le contrôle des processus `chat_bot.exe`, `job_agent.exe` et `spontaneous_mail_agent.exe`
+//! (Démarrer, Arrêter, Redémarrer, Statut + PID) ainsi que le push GitHub avec timeout explicite (60 s).
 //!
 //! ## Variables `.env` requises
 //! - `TELEGRAM_WATCH_TOKEN` (repli sur `TELEGRAM_BOT_TOKEN`) : jeton du bot Telegram Watchdog.
@@ -364,6 +364,10 @@ async fn get_performance_stats(workspace_dir: &Path) -> String {
     let primary_status = format_ollama_node_status(&primary_health, &ollama_cfg.primary_model);
     let fallback_status = format_ollama_node_status(&fallback_health, &ollama_cfg.fallback_model);
 
+    let chat_st = format_process_status("chat_bot.exe");
+    let job_st = format_process_status("job_agent.exe");
+    let mail_st = format_process_status("spontaneous_mail_agent.exe");
+
     format!(
         "📊 Statistiques du Système (Watchdog)\n\n\
          🖥️ CPU : {:.1} %\n\
@@ -372,6 +376,9 @@ async fn get_performance_stats(workspace_dir: &Path) -> String {
          🎮 {}\n\
          🤖 Ollama primaire (Tour RX 7900 XT) : {}\n\
          💻 Ollama repli local (ROG) : {}\n\n\
+         🤖 chat_bot : {}\n\
+         💼 job_agent : {}\n\
+         ✉️ spontaneous_mail_agent : {}\n\n\
          🕒 Mis à jour : {}",
         cpu_usage,
         used_ram,
@@ -381,6 +388,9 @@ async fn get_performance_stats(workspace_dir: &Path) -> String {
         gpu_info,
         primary_status,
         fallback_status,
+        chat_st,
+        job_st,
+        mail_st,
         now_hms()
     )
 }
@@ -388,14 +398,17 @@ async fn get_performance_stats(workspace_dir: &Path) -> String {
 fn build_main_menu_text() -> String {
     let chat_st = format_process_status("chat_bot.exe");
     let job_st = format_process_status("job_agent.exe");
+    let mail_st = format_process_status("spontaneous_mail_agent.exe");
     format!(
         "🛡️ Watchdog Bot — Panneau de Contrôle\n\n\
          🤖 chat_bot : {}\n\
-         💼 job_agent : {}\n\n\
+         💼 job_agent : {}\n\
+         ✉️ spontaneous_mail_agent : {}\n\n\
          Sélectionne une option ci-dessous :\n\
          🕒 Mis à jour : {}",
         chat_st,
         job_st,
+        mail_st,
         now_hms()
     )
 }
@@ -479,6 +492,7 @@ fn get_main_menu() -> Value {
             [{"text": "📊 Performances", "callback_data": "menu_perf"}],
             [{"text": "🤖 Gérer chat_bot", "callback_data": "menu_chat"}],
             [{"text": "💼 Gérer job_agent", "callback_data": "menu_job"}],
+            [{"text": "✉️ Gérer spontaneous_mail_agent", "callback_data": "menu_mail"}],
             [{"text": "☁️ Push GitHub", "callback_data": "confirm_push_github"}],
             [
                 {"text": "🔄 Actualiser", "callback_data": "menu_main"},
@@ -749,7 +763,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some(text) = msg["text"].as_str().map(str::trim) {
                         match text {
-                            "/start" | "/menu" => {
+                            "/start" | "/menu" | "/status" => {
                                 let body = build_main_menu_text();
                                 send_message(
                                     &client,
@@ -933,6 +947,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                         }
+                        "menu_mail" | "action_status_mail" => {
+                            let body = build_bot_panel_text(
+                                "✉️",
+                                "spontaneous_mail_agent",
+                                "spontaneous_mail_agent.exe",
+                                None,
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("mail")),
+                            )
+                            .await;
+                        }
                         "confirm_stop_chat" => {
                             let body = format!(
                                 "⚠️ Confirmation requise : arrêter chat_bot.exe ?\n\nStatut réel : {}\n🕒 {}",
@@ -1009,6 +1040,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "✅ Confirmer le redémarrage de job_agent",
                                     "action_restart_job",
                                     "menu_job",
+                                )),
+                            )
+                            .await;
+                        }
+                        "confirm_stop_mail" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : arrêter spontaneous_mail_agent.exe ?\n\nStatut réel : {}\n🕒 {}",
+                                format_process_status("spontaneous_mail_agent.exe"),
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer l'arrêt de spontaneous_mail_agent",
+                                    "action_stop_mail",
+                                    "menu_mail",
+                                )),
+                            )
+                            .await;
+                        }
+                        "confirm_restart_mail" => {
+                            let body = format!(
+                                "⚠️ Confirmation requise : redémarrer spontaneous_mail_agent.exe ?\n\nStatut réel : {}\n🕒 {}",
+                                format_process_status("spontaneous_mail_agent.exe"),
+                                now_hms()
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_confirm_menu(
+                                    "✅ Confirmer le redémarrage de spontaneous_mail_agent",
+                                    "action_restart_mail",
+                                    "menu_mail",
                                 )),
                             )
                             .await;
@@ -1124,6 +1195,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 message_id,
                                 &body,
                                 Some(get_bot_menu("job")),
+                            )
+                            .await;
+                        }
+                        "action_start_mail" => {
+                            let note = start_process(&workspace_dir, "spontaneous_mail_agent.exe")
+                                .unwrap_or_else(|e| e);
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let body = build_bot_panel_text(
+                                "✉️",
+                                "spontaneous_mail_agent",
+                                "spontaneous_mail_agent.exe",
+                                Some(&note),
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("mail")),
+                            )
+                            .await;
+                        }
+                        "action_stop_mail" => {
+                            let note =
+                                stop_process("spontaneous_mail_agent.exe").unwrap_or_else(|e| e);
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let body = build_bot_panel_text(
+                                "✉️",
+                                "spontaneous_mail_agent",
+                                "spontaneous_mail_agent.exe",
+                                Some(&note),
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("mail")),
+                            )
+                            .await;
+                        }
+                        "action_restart_mail" => {
+                            let _ = stop_process("spontaneous_mail_agent.exe");
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let note =
+                                match start_process(&workspace_dir, "spontaneous_mail_agent.exe") {
+                                    Ok(m) => format!("🔄 Redémarrage effectué : {}", m),
+                                    Err(e) => e,
+                                };
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let body = build_bot_panel_text(
+                                "✉️",
+                                "spontaneous_mail_agent",
+                                "spontaneous_mail_agent.exe",
+                                Some(&note),
+                            );
+                            edit_message(
+                                &client,
+                                &tg_url,
+                                allowed_chat_id,
+                                message_id,
+                                &body,
+                                Some(get_bot_menu("mail")),
                             )
                             .await;
                         }

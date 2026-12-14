@@ -21,6 +21,7 @@ job_agent/contexte/*
 **/contexte/cv_base*.pdf
 job_agent/memoire/
 job_agent/output/
+spontaneous_mail_agent/data/
 **/output/*.pdf
 *.pdf
 *.docx

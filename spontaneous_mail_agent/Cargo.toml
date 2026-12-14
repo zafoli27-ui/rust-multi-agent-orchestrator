@@ -1,0 +1,24 @@
+[package]
+name = "spontaneous_mail_agent"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+chrono = "0.4"
+dotenvy = "0.15.7"
+futures-util = "0.3"
+hickory-resolver = "0.25"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+mail-parser = "0.11"
+ollama_client = { path = "../ollama_client" }
+regex = "1.11"
+reqwest = { version = "0.13.5", features = ["json", "query"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+rustls-pki-types = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = "0.26"
+webpki-roots = "1.0"

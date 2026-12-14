@@ -9,8 +9,8 @@ This document describes the implemented architecture, data flows, and security t
 The system is intentionally split into two physical/network roles:
 
 1. **Control Node (24/7 — ASUS ROG Laptop, Windows 11):**
-   - Hosts all Rust agent binaries (`watchdog_bot.exe`, `job_agent.exe`, `chat_bot.exe`) compiled from a single workspace (`Cargo.toml`, `resolver = "2"`).
-   - Stores local operational state (`job_agent/memoire/jobs.db`), private context files (`job_agent/contexte/*`), and generated drafts (`job_agent/output/*.pdf`), all excluded from Git.
+   - Hosts all Rust agent binaries (`watchdog_bot.exe`, `job_agent.exe`, `chat_bot.exe`, `spontaneous_mail_agent.exe`) compiled from a single workspace (`Cargo.toml`, `resolver = "2"`), using pure-Rust TLS (`rustls`, zero OpenSSL).
+   - Stores local operational state (`job_agent/memoire/jobs.db`, `spontaneous_mail_agent/data/spontaneous.db`), private context files (`job_agent/contexte/*`), and generated drafts (`job_agent/output/*.pdf`), all excluded from Git.
    - Runs `typst` locally as a detached child process (`CREATE_NO_WINDOW`) to compile ATS-friendly PDFs.
    - Reads local host telemetry (`sysinfo` for CPU/RAM/disk, `nvidia-smi` for RTX 2070 GPU metrics with Windows counter fallback or `indisponible`).
    - Optionally serves a local 8B Ollama model (`huihui_ai/qwen3-abliterated:8b`) as inference fallback.
