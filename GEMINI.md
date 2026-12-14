@@ -70,6 +70,10 @@ Le projet est organisé en un workspace Cargo unique (`C:\Agents\Cargo.toml`, `r
 - **Portabilité et hygiène Git** :
   - Le dépôt doit rester réutilisable par n'importe quel utilisateur après un simple `git clone` (aucun secret, CV, profil personnel ou chemin/nom en dur dans les fichiers versionnés).
   - Les fichiers sensibles et personnels (`.env`, `job_agent/contexte/*` hors `*.example.*`, PDF/DOCX, `/target/`) doivent rester exclus via `.gitignore` ; fournir à la place des modèles versionnés (`.env.example`, `*.example.md`).
+- **Répartition multi-machines & discipline Git (`main`)** :
+  - **Windows (ROG)** ne modifie que les crates/bots Rust et les fichiers de la racine (ne pas éditer `rx-node/`).
+  - **Ubuntu (Tour RX)** ne modifie que `rx-node/`.
+  - Les deux machines exécutent toujours `git pull --rebase origin main` avant de commencer un travail et avant de pousser ; **interdiction stricte du `force-push`**.
 - **Convention d'interface Telegram (agents opérationnels uniquement — hors `chat_bot`)** :
   - Tous les agents opérationnels (`watchdog_bot`, `job_agent` et futurs agents de supervision/automatisation, **à l'exclusion explicite de `chat_bot`** qui reste un bot conversationnel libre) doivent respecter ces 3 règles :
     1. **Ne jamais supprimer l'historique de discussion** : interdiction d'appeler `deleteMessage` pour nettoyer le chat ; conserver les messages, logs et fichiers PDF précédents.
