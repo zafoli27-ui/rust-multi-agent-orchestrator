@@ -1,6 +1,7 @@
 //! Persistance SQLite dédiée dans `spontaneous_mail_agent/data/spontaneous.db` :
-//! - `prospects` (déduplication stricte `UNIQUE` sur `domain`)
-//! - `spontaneous_settings` (`auto_send_enabled`, `daily_limit`, `min_delay_mins`, `max_delay_mins`)
+//! - `prospects` (déduplication stricte `UNIQUE` sur `domain`, contexte entreprise & `portal_only`)
+//! - `spontaneous_settings` (`auto_send_enabled`, `daily_limit`, `min_delay_mins`, `max_delay_mins`,
+//!   `auto_hunt_enabled`, `auto_hunt_sector_idx`, `auto_hunt_last_date`)
 //! - `send_log` (suivi des envois par date `YYYY-MM-DD` pour le plafond quotidien et le warm-up)
 //! - `imap_seen_uids` (suivi des UID IMAP déjà traités)
 
@@ -18,13 +19,18 @@ pub const STATUS_SENT: &str = "sent";
 pub const STATUS_REPLIED: &str = "replied";
 pub const STATUS_BOUNCED: &str = "bounced";
 pub const STATUS_IGNORED: &str = "ignored";
+pub const STATUS_PORTAL_ONLY: &str = "portal_only";
 
 pub const DEFAULT_AUTO_SEND_ENABLED: bool = false;
+pub const DEFAULT_AUTO_HUNT_ENABLED: bool = false;
 pub const DEFAULT_DAILY_LIMIT: i32 = 5;
 pub const DEFAULT_MIN_DELAY_MINS: i32 = 8;
 pub const DEFAULT_MAX_DELAY_MINS: i32 = 20;
 pub const MIN_DAILY_LIMIT: i32 = 1;
 pub const MAX_DAILY_LIMIT: i32 = 30;
+
+const PROSPECT_SELECT_COLS: &str = "id, company, domain, email, sector, language, source, status, \
+                                    subject, body, careers_url, company_context, created_at, sent_at";
 
 #[derive(Debug, Clone)]
 pub struct Prospect {
@@ -38,6 +44,8 @@ pub struct Prospect {
     pub status: String,
     pub subject: String,
     pub body: String,
+    pub careers_url: String,
+    pub company_context: String,
     #[allow(dead_code)]
     pub created_at: String,
     #[allow(dead_code)]
@@ -50,6 +58,9 @@ pub struct SpontaneousSettings {
     pub daily_limit: i32,
     pub min_delay_mins: i32,
     pub max_delay_mins: i32,
+    pub auto_hunt_enabled: bool,
+    pub auto_hunt_sector_idx: usize,
+    pub auto_hunt_last_date: String,
 }
 
 impl Default for SpontaneousSettings {
@@ -59,6 +70,9 @@ impl Default for SpontaneousSettings {
             daily_limit: DEFAULT_DAILY_LIMIT,
             min_delay_mins: DEFAULT_MIN_DELAY_MINS,
             max_delay_mins: DEFAULT_MAX_DELAY_MINS,
+            auto_hunt_enabled: DEFAULT_AUTO_HUNT_ENABLED,
+            auto_hunt_sector_idx: 0,
+            auto_hunt_last_date: String::new(),
         }
     }
 }
@@ -73,6 +87,7 @@ pub struct DbStats {
     pub replied: i64,
     pub bounced: i64,
     pub ignored: i64,
+    pub portal_only: i64,
 }
 
 pub struct SpontaneousDb {
@@ -118,6 +133,8 @@ impl SpontaneousDb {
                 status TEXT NOT NULL DEFAULT 'discovered',
                 subject TEXT NOT NULL DEFAULT '',
                 body TEXT NOT NULL DEFAULT '',
+                careers_url TEXT NOT NULL DEFAULT '',
+                company_context TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 sent_at TEXT
             );
@@ -146,9 +163,32 @@ impl SpontaneousDb {
             );",
         )?;
 
+        Self::migrate_prospects_columns(&conn)?;
+
         let db = Self { conn, db_path };
         db.seed_default_settings()?;
         Ok(db)
+    }
+
+    fn migrate_prospects_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+        let mut stmt = conn.prepare("PRAGMA table_info(prospects)")?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        if !existing.contains("careers_url") {
+            conn.execute(
+                "ALTER TABLE prospects ADD COLUMN careers_url TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !existing.contains("company_context") {
+            conn.execute(
+                "ALTER TABLE prospects ADD COLUMN company_context TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     fn seed_default_settings(&self) -> Result<(), rusqlite::Error> {
@@ -172,6 +212,17 @@ impl SpontaneousDb {
             ("daily_limit", env_daily_limit.to_string()),
             ("min_delay_mins", DEFAULT_MIN_DELAY_MINS.to_string()),
             ("max_delay_mins", DEFAULT_MAX_DELAY_MINS.to_string()),
+            (
+                "auto_hunt_enabled",
+                if DEFAULT_AUTO_HUNT_ENABLED {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ),
+            ("auto_hunt_sector_idx", "0".to_string()),
+            ("auto_hunt_last_date", String::new()),
         ];
 
         for (k, v) in defaults {
@@ -227,12 +278,26 @@ impl SpontaneousDb {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map(|v| v.clamp(min_delay_mins, 180))
             .unwrap_or(DEFAULT_MAX_DELAY_MINS.max(min_delay_mins));
+        let auto_hunt_enabled = self
+            .get_setting_raw("auto_hunt_enabled")?
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "on"))
+            .unwrap_or(DEFAULT_AUTO_HUNT_ENABLED);
+        let auto_hunt_sector_idx = self
+            .get_setting_raw("auto_hunt_sector_idx")?
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let auto_hunt_last_date = self
+            .get_setting_raw("auto_hunt_last_date")?
+            .unwrap_or_default();
 
         Ok(SpontaneousSettings {
             auto_send_enabled,
             daily_limit,
             min_delay_mins,
             max_delay_mins,
+            auto_hunt_enabled,
+            auto_hunt_sector_idx,
+            auto_hunt_last_date,
         })
     }
 
@@ -242,6 +307,26 @@ impl SpontaneousDb {
     ) -> Result<SpontaneousSettings, rusqlite::Error> {
         self.set_setting_raw("auto_send_enabled", if enabled { "true" } else { "false" })?;
         self.get_settings()
+    }
+
+    pub fn set_auto_hunt_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<SpontaneousSettings, rusqlite::Error> {
+        self.set_setting_raw("auto_hunt_enabled", if enabled { "true" } else { "false" })?;
+        self.get_settings()
+    }
+
+    pub fn advance_hunt_sector(&self, sector_count: usize) -> Result<usize, rusqlite::Error> {
+        let count = sector_count.max(1);
+        let cur = self.get_settings()?.auto_hunt_sector_idx;
+        let next = (cur + 1) % count;
+        self.set_setting_raw("auto_hunt_sector_idx", &next.to_string())?;
+        Ok(next)
+    }
+
+    pub fn set_auto_hunt_last_date(&self, date_ymd: &str) -> Result<(), rusqlite::Error> {
+        self.set_setting_raw("auto_hunt_last_date", date_ymd.trim())
     }
 
     pub fn set_daily_limit(&self, limit: i32) -> Result<SpontaneousSettings, rusqlite::Error> {
@@ -256,6 +341,7 @@ impl SpontaneousDb {
     }
 
     /// Vérifie si un domaine existe déjà dans `prospects` (garantie 1 envoi max par domaine).
+    #[allow(dead_code)]
     pub fn domain_exists(&self, domain: &str) -> Result<bool, rusqlite::Error> {
         let norm = normalize_domain(domain);
         let found: Option<i64> = self
@@ -269,8 +355,21 @@ impl SpontaneousDb {
         Ok(found.is_some())
     }
 
-    /// Insère un nouveau prospect. Retourne `Ok(Some(id))` si inséré, `Ok(None)` si le domaine existait déjà.
-    pub fn insert_prospect(
+    /// Retourne l'ensemble de tous les domaines déjà connus dans `spontaneous.db`.
+    pub fn list_existing_domains(&self) -> Result<HashSet<String>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare("SELECT domain FROM prospects")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .map(|d| normalize_domain(&d))
+            .collect();
+        Ok(rows)
+    }
+
+    /// Insère un nouveau prospect avec tous ses champs (`careers_url`, `company_context`, `status`).
+    /// Retourne `Ok(Some(id))` si inséré, `Ok(None)` si le domaine existait déjà.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_prospect_full(
         &self,
         company: &str,
         domain: &str,
@@ -278,6 +377,9 @@ impl SpontaneousDb {
         sector: &str,
         language: &str,
         source: &str,
+        status: &str,
+        careers_url: &str,
+        company_context: &str,
     ) -> Result<Option<i64>, rusqlite::Error> {
         let norm_domain = normalize_domain(domain);
         let lang = if language.eq_ignore_ascii_case("en") {
@@ -288,8 +390,9 @@ impl SpontaneousDb {
         let now = Utc::now().to_rfc3339();
         let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO prospects (
-                company, domain, email, sector, language, source, status, subject, body, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', ?8)",
+                company, domain, email, sector, language, source, status,
+                subject, body, careers_url, company_context, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', ?8, ?9, ?10)",
             params![
                 company.trim(),
                 norm_domain,
@@ -297,7 +400,9 @@ impl SpontaneousDb {
                 sector.trim(),
                 lang,
                 source.trim(),
-                STATUS_DISCOVERED,
+                status,
+                careers_url.trim(),
+                company_context.trim(),
                 now
             ],
         )?;
@@ -305,6 +410,55 @@ impl SpontaneousDb {
             return Ok(None);
         }
         Ok(Some(self.conn.last_insert_rowid()))
+    }
+
+    /// Insère un nouveau prospect standard (`status = discovered`).
+    #[allow(dead_code)]
+    pub fn insert_prospect(
+        &self,
+        company: &str,
+        domain: &str,
+        email: &str,
+        sector: &str,
+        language: &str,
+        source: &str,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        self.insert_prospect_full(
+            company,
+            domain,
+            email,
+            sector,
+            language,
+            source,
+            STATUS_DISCOVERED,
+            "",
+            "",
+        )
+    }
+
+    /// Insère une entreprise sans courriel public mais disposant d'un portail carrières/ATS (`portal_only`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_portal_only_prospect(
+        &self,
+        company: &str,
+        domain: &str,
+        sector: &str,
+        language: &str,
+        source: &str,
+        careers_url: &str,
+        company_context: &str,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        self.insert_prospect_full(
+            company,
+            domain,
+            "",
+            sector,
+            language,
+            source,
+            STATUS_PORTAL_ONLY,
+            careers_url,
+            company_context,
+        )
     }
 
     fn row_to_prospect(row: &rusqlite::Row<'_>) -> Result<Prospect, rusqlite::Error> {
@@ -319,20 +473,20 @@ impl SpontaneousDb {
             status: row.get(7)?,
             subject: row.get(8)?,
             body: row.get(9)?,
-            created_at: row.get(10)?,
-            sent_at: row.get(11)?,
+            careers_url: row.get(10)?,
+            company_context: row.get(11)?,
+            created_at: row.get(12)?,
+            sent_at: row.get(13)?,
         })
     }
 
     pub fn get_prospect(&self, id: i64) -> Result<Option<Prospect>, rusqlite::Error> {
+        let sql = format!(
+            "SELECT {} FROM prospects WHERE id = ?1",
+            PROSPECT_SELECT_COLS
+        );
         self.conn
-            .query_row(
-                "SELECT id, company, domain, email, sector, language, source, status,
-                        subject, body, created_at, sent_at
-                 FROM prospects WHERE id = ?1",
-                params![id],
-                Self::row_to_prospect,
-            )
+            .query_row(&sql, params![id], Self::row_to_prospect)
             .optional()
     }
 
@@ -342,6 +496,47 @@ impl SpontaneousDb {
             params![subject.trim(), body.trim(), STATUS_DRAFTED, id],
         )?;
         Ok(rows > 0)
+    }
+
+    pub fn update_language(&self, id: i64, language: &str) -> Result<bool, rusqlite::Error> {
+        let lang = if language.eq_ignore_ascii_case("en") {
+            "en"
+        } else {
+            "fr"
+        };
+        let rows = self.conn.execute(
+            "UPDATE prospects SET language = ?1 WHERE id = ?2",
+            params![lang, id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Place un prospect valide (avec adresse courriel non vide) en statut `approved`
+    /// pour l'envoi progressif en arrière-plan.
+    pub fn approve_prospect(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        let rows = self.conn.execute(
+            "UPDATE prospects
+             SET status = ?1
+             WHERE id = ?2
+               AND TRIM(email) != ''
+               AND status IN ('discovered', 'drafted', 'approved')",
+            params![STATUS_APPROVED, id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Retourne le plus ancien prospect `approved` prêt à être expédié (FIFO).
+    pub fn next_approved_prospect(&self) -> Result<Option<Prospect>, rusqlite::Error> {
+        let sql = format!(
+            "SELECT {} FROM prospects
+             WHERE status = ?1 AND TRIM(email) != ''
+             ORDER BY id ASC
+             LIMIT 1",
+            PROSPECT_SELECT_COLS
+        );
+        self.conn
+            .query_row(&sql, params![STATUS_APPROVED], Self::row_to_prospect)
+            .optional()
     }
 
     pub fn update_status(&self, id: i64, status: &str) -> Result<bool, rusqlite::Error> {
@@ -394,26 +589,43 @@ impl SpontaneousDb {
 
     /// Liste la file d'attente active (`discovered`, `drafted`, `approved`).
     pub fn list_queue(&self, limit: usize) -> Result<Vec<Prospect>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, company, domain, email, sector, language, source, status,
-                    subject, body, created_at, sent_at
-             FROM prospects
+        let sql = format!(
+            "SELECT {} FROM prospects
              WHERE status IN ('discovered', 'drafted', 'approved')
-             ORDER BY id DESC
+             ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'drafted' THEN 1 ELSE 2 END, id DESC
              LIMIT ?1",
-        )?;
+            PROSPECT_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], Self::row_to_prospect)?;
+        rows.collect()
+    }
+
+    /// Liste les entreprises classées `portal_only` (portail carrières/ATS sans courriel public).
+    #[allow(dead_code)]
+    pub fn list_portal_only(&self, limit: usize) -> Result<Vec<Prospect>, rusqlite::Error> {
+        let sql = format!(
+            "SELECT {} FROM prospects
+             WHERE status = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+            PROSPECT_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![STATUS_PORTAL_ONLY, limit as i64],
+            Self::row_to_prospect,
+        )?;
         rows.collect()
     }
 
     /// Retourne les domaines déjà contactés (`sent` ou `replied`) pour le suivi IMAP.
     pub fn list_sent_domains(&self) -> Result<Vec<Prospect>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, company, domain, email, sector, language, source, status,
-                    subject, body, created_at, sent_at
-             FROM prospects
-             WHERE status IN ('sent', 'replied')",
-        )?;
+        let sql = format!(
+            "SELECT {} FROM prospects WHERE status IN ('sent', 'replied')",
+            PROSPECT_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], Self::row_to_prospect)?;
         rows.collect()
     }
@@ -470,6 +682,7 @@ impl SpontaneousDb {
             replied: count_status(STATUS_REPLIED)?,
             bounced: count_status(STATUS_BOUNCED)?,
             ignored: count_status(STATUS_IGNORED)?,
+            portal_only: count_status(STATUS_PORTAL_ONLY)?,
         })
     }
 }
@@ -571,19 +784,110 @@ mod tests {
             let db = SpontaneousDb::open(&dir).expect("open");
             let def = db.get_settings().unwrap();
             assert!(!def.auto_send_enabled);
+            assert!(!def.auto_hunt_enabled);
+            assert_eq!(def.auto_hunt_sector_idx, 0);
             assert_eq!(def.min_delay_mins, 8);
             assert_eq!(def.max_delay_mins, 20);
 
             db.set_auto_send_enabled(true).unwrap();
+            db.set_auto_hunt_enabled(true).unwrap();
+            db.advance_hunt_sector(8).unwrap();
+            db.set_auto_hunt_last_date("2026-12-14").unwrap();
             db.set_daily_limit(7).unwrap();
             db.adjust_daily_limit(-2).unwrap();
         }
         let reopened = SpontaneousDb::open(&dir).expect("reopen");
         let loaded = reopened.get_settings().unwrap();
         assert!(loaded.auto_send_enabled);
+        assert!(loaded.auto_hunt_enabled);
+        assert_eq!(loaded.auto_hunt_sector_idx, 1);
+        assert_eq!(loaded.auto_hunt_last_date, "2026-12-14");
         assert_eq!(loaded.daily_limit, 5);
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approved_queue_is_fifo_and_portal_only_cannot_be_approved() {
+        let dir = temp_agent_dir("approved_portal");
+        let db = SpontaneousDb::open(&dir).expect("open db");
+
+        let portal_id = db
+            .insert_portal_only_prospect(
+                "MegaAir",
+                "megaair.example",
+                "Aviation",
+                "en",
+                "hunt",
+                "https://megaair.myworkdayjobs.com/careers",
+                "Compagnie aérienne basée à Montréal.",
+            )
+            .unwrap()
+            .unwrap();
+        let portal = db.get_prospect(portal_id).unwrap().unwrap();
+        assert_eq!(portal.status, STATUS_PORTAL_ONLY);
+        assert_eq!(
+            portal.careers_url,
+            "https://megaair.myworkdayjobs.com/careers"
+        );
+        assert!(
+            !db.approve_prospect(portal_id).unwrap(),
+            "un prospect portal_only sans courriel ne doit jamais passer en approved"
+        );
+
+        let id_a = db
+            .insert_prospect_full(
+                "AlphaSec",
+                "alphasec.example",
+                "rh@alphasec.example",
+                "MSSP",
+                "fr",
+                "hunt",
+                STATUS_DRAFTED,
+                "https://alphasec.example/carrieres",
+                "MSSP spécialisé SOC à Montréal.",
+            )
+            .unwrap()
+            .unwrap();
+        let id_b = db
+            .insert_prospect_full(
+                "BetaSec",
+                "betasec.example",
+                "careers@betasec.example",
+                "SaaS",
+                "en",
+                "hunt",
+                STATUS_DRAFTED,
+                "",
+                "Éditeur SaaS cloud.",
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(db.approve_prospect(id_a).unwrap());
+        assert!(db.approve_prospect(id_b).unwrap());
+
+        // FIFO : id_a sort en premier
+        let first = db.next_approved_prospect().unwrap().unwrap();
+        assert_eq!(first.id, id_a);
+        db.mark_sent(&first, "2026-12-14").unwrap();
+
+        // Puis id_b
+        let second = db.next_approved_prospect().unwrap().unwrap();
+        assert_eq!(second.id, id_b);
+
+        // Changement de langue persisté
+        assert!(db.update_language(id_b, "fr").unwrap());
+        assert_eq!(db.get_prospect(id_b).unwrap().unwrap().language, "fr");
+
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats.portal_only, 1);
+        assert_eq!(stats.approved, 1);
+        assert_eq!(stats.sent, 1);
+        assert_eq!(db.list_existing_domains().unwrap().len(), 3);
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

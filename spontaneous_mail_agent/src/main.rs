@@ -1,11 +1,13 @@
 //! # spontaneous_mail_agent
 //!
 //! 4e agent 100 % Rust du workspace `C:\Agents` dédié aux candidatures spontanées par courriel
-//! via Gmail SMTP/IMAP (`rustls` uniquement — zéro OpenSSL), rédaction « Zéro AI Slop » via
+//! via Gmail SMTP/IMAP (`rustls` uniquement — zéro OpenSSL), prospection autonome Montréal/Québec
+//! (`/hunt` + veille planifiée), fouille web SSRF-safe avec redirections (<= 4 sauts),
+//! détection automatique FR/EN, classement `portal_only` (ATS), rédaction « Zéro AI Slop » via
 //! `ollama_client` (`qwen4-agent:stable` RX 7900 XT + repli local ROG), validation DNS MX réelle
-//! (`hickory-resolver`), base SQLite dédiée (`spontaneous_mail_agent/data/spontaneous.db`) et
-//! contrôle complet sur Telegram (clavier inline `editMessageText` + `answerCallbackQuery`,
-//! sans jamais supprimer l'historique).
+//! (`hickory-resolver`), file d'envoi progressive (`approved`) respectant warm-up et quota quotidien,
+//! base SQLite dédiée (`spontaneous_mail_agent/data/spontaneous.db`) et contrôle complet sur
+//! Telegram (`editMessageText` + `answerCallbackQuery`, sans jamais supprimer l'historique).
 //!
 //! ## Variables `.env` requises
 //! - `SPONTANEOUS_BOT_TOKEN` *(repli `TELEGRAM_SPONTANEOUS_TOKEN`)* : jeton du bot Telegram.
@@ -21,7 +23,7 @@
 //! ## Règles de sécurité
 //! - Validation numérique stricte (`i64`) sur `chat.id` et `from.id` (messages et `callback_query`).
 //! - Interdiction stricte d'afficher ou logger les secrets `.env` (tokens, mots de passe, URLs Telegram).
-//! - Garde-fou SSRF bloquant localhost, RFC1918 et métadonnées cloud lors de `/add` et `/discover`.
+//! - Garde-fou SSRF bloquant localhost, RFC1918, CGNAT et métadonnées cloud à chaque saut HTTP.
 //! - Encapsulation `<untrusted_external_data>` de tout courriel entrant IMAP (zéro exécution d'action).
 
 mod db;
@@ -29,10 +31,12 @@ mod discovery;
 mod drafting;
 mod mail;
 
-use chrono::Local;
+use chrono::{Local, Timelike};
 use db::{
-    Prospect, STATUS_BOUNCED, STATUS_IGNORED, STATUS_REPLIED, SpontaneousDb, SpontaneousSettings,
+    Prospect, STATUS_BOUNCED, STATUS_DISCOVERED, STATUS_DRAFTED, STATUS_IGNORED, STATUS_REPLIED,
+    SpontaneousDb, SpontaneousSettings,
 };
+use discovery::{AUTOPILOT_SECTORS, DomainInspectionOutcome, HuntReport};
 use mail::{EmailCategory, MailConfig};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -42,6 +46,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const IMAP_POLL_INTERVAL_SECS: u64 = 300;
+const APPROVED_QUEUE_POLL_SECS: u64 = 60;
+const AUTO_HUNT_CHECK_INTERVAL_SECS: u64 = 1800;
+const DEFAULT_HUNT_COUNT: usize = 5;
 
 fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
@@ -194,6 +201,14 @@ async fn edit_tg_message(
     }
 }
 
+fn lang_badge(lang: &str) -> &'static str {
+    if lang.eq_ignore_ascii_case("en") {
+        "🇬🇧 EN"
+    } else {
+        "🇫🇷 FR"
+    }
+}
+
 fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
     let stats = db.get_stats().unwrap_or_default();
     let settings = db.get_settings().unwrap_or_default();
@@ -203,21 +218,29 @@ fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
     } else {
         "🔴 OFF (validation manuelle)"
     };
+    let hunt_badge = if settings.auto_hunt_enabled {
+        "🟢 ON (1/jour)"
+    } else {
+        "🔴 OFF"
+    };
 
     let text = format!(
         "✉️ spontaneous_mail_agent — Menu principal\n\n\
-         📊 Prospects SQLite : {} total | 📝 {} brouillon(s) | 📤 {} envoyé(s)\n\
-         💬 Réponses : {} | ⚠️ Bounces : {} | 🗑️ Ignorés : {}\n\
-         ⚙️ Auto-Envoi : {} | Quota du jour : {}/{}\n\n\
-         Commandes : /start, /options, /add, /discover, /queue, /check_mail, /test_mail, /stats\n\
+         📊 Prospects SQLite : {} total | 📝 {} brouillon(s) | ✅ {} en file auto | 📤 {} envoyé(s)\n\
+         🌐 Portails ATS (portal_only) : {} | 💬 Réponses : {} | ⚠️ Bounces : {} | 🗑️ Ignorés : {}\n\
+         ⚙️ Auto-Envoi : {} | Veille autonome : {} | Quota : {}/{}\n\n\
+         Commandes : /hunt [N], /discover, /add, /queue, /options, /check_mail, /test_mail, /stats\n\
          🕒 Mis à jour : {}",
         stats.total,
         stats.drafted,
+        stats.approved,
         stats.sent,
+        stats.portal_only,
         stats.replied,
         stats.bounced,
         stats.ignored,
         auto_badge,
+        hunt_badge,
         sent_today,
         settings.daily_limit,
         now_hms()
@@ -226,15 +249,18 @@ fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
     let markup = json!({
         "inline_keyboard": [
             [
-                { "text": "📬 File d'attente (/queue)", "callback_data": "menu:queue" },
-                { "text": "⚙️ Options", "callback_data": "menu:options" }
+                { "text": "🎯 Lancer une chasse (/hunt)", "callback_data": "menu:hunt" },
+                { "text": "📬 File d'attente", "callback_data": "menu:queue" }
             ],
             [
-                { "text": "📥 Vérifier IMAP", "callback_data": "menu:check_mail" },
-                { "text": "📊 Statistiques", "callback_data": "menu:stats" }
+                { "text": "⚙️ Options", "callback_data": "menu:options" },
+                { "text": "📥 Vérifier IMAP", "callback_data": "menu:check_mail" }
             ],
             [
-                { "text": "🧪 Test SMTP/IMAP", "callback_data": "menu:test_mail" },
+                { "text": "📊 Statistiques", "callback_data": "menu:stats" },
+                { "text": "🧪 Test SMTP/IMAP", "callback_data": "menu:test_mail" }
+            ],
+            [
                 { "text": "🔄 Actualiser", "callback_data": "menu:main" }
             ]
         ]
@@ -256,26 +282,57 @@ fn build_options_view(db: &SpontaneousDb, workspace_dir: &Path) -> (String, Valu
     } else {
         "🔴 Auto-Envoi : OFF (Passer ON)"
     };
+    let hunt_badge = if settings.auto_hunt_enabled {
+        "🟢 ON (1 session autonome / jour)"
+    } else {
+        "🔴 OFF"
+    };
+    let hunt_toggle_label = if settings.auto_hunt_enabled {
+        "🟢 Veille autonome planifiée : ON (Passer OFF)"
+    } else {
+        "🔴 Veille autonome planifiée : OFF (Passer ON)"
+    };
+    let next_sector = AUTOPILOT_SECTORS[settings.auto_hunt_sector_idx % AUTOPILOT_SECTORS.len()];
+    let last_hunt = if settings.auto_hunt_last_date.is_empty() {
+        "jamais".to_string()
+    } else {
+        settings.auto_hunt_last_date.clone()
+    };
     let cv_label = match mail::resolve_cv_attachment(workspace_dir) {
         Ok(cv) => format!("{} ({} Ko)", cv.attachment_filename, cv.size_bytes / 1024),
         Err(_) => "Aucun CV PDF détecté".to_string(),
+    };
+    let highlights_label = if drafting::load_profile_highlights(workspace_dir).is_some() {
+        "✅ profile_highlights.json actif"
+    } else {
+        "ℹ️ cv_master.json uniquement"
     };
 
     let text = format!(
         "⚙️ spontaneous_mail_agent — Options (SQLite)\n\n\
          • Auto-Envoi : {}\n\
+         • Veille autonome planifiée : {}\n\
+         • Prochain secteur /hunt : {}\n\
+         • Dernière chasse auto : {}\n\
          • Plafond quotidien : {}/{} aujourd'hui\n\
          • Warm-Up délai : {}–{} min entre 2 envois\n\
-         • Pièce jointe CV : {}\n\n\
-         Mode OFF = aperçu complet + confirmation manuelle avant envoi.\n\
-         Mode ON = envoi automatique dans la limite quotidienne + résumé Telegram.\n\n\
+         • Pièce jointe CV : {}\n\
+         • Profil rédactionnel : {}\n\n\
+         Mode Auto-Envoi OFF = aperçu complet + bouton [Approuver & Mettre en file].\n\
+         Mode Auto-Envoi ON = mise en file progressive automatique (délai {}–{} min).\n\n\
          🕒 Mis à jour : {}",
         auto_badge,
+        hunt_badge,
+        next_sector,
+        last_hunt,
         sent_today,
         settings.daily_limit,
         settings.min_delay_mins,
         settings.max_delay_mins,
         cv_label,
+        highlights_label,
+        settings.min_delay_mins,
+        settings.max_delay_mins,
         now_hms()
     );
 
@@ -283,6 +340,9 @@ fn build_options_view(db: &SpontaneousDb, workspace_dir: &Path) -> (String, Valu
         "inline_keyboard": [
             [
                 { "text": toggle_label, "callback_data": "opt:toggle_auto" }
+            ],
+            [
+                { "text": hunt_toggle_label, "callback_data": "opt:toggle_hunt" }
             ],
             [
                 { "text": "➖ Limite -1", "callback_data": "opt:limit:-1" },
@@ -309,7 +369,8 @@ fn build_stats_view(db: &SpontaneousDb) -> (String, Value) {
          • Total prospects : {}\n\
          • Découverts : {}\n\
          • Brouillons prêts : {}\n\
-         • Approuvés : {}\n\
+         • Approuvés (file d'envoi progressive) : {}\n\
+         • Portails carrières uniquement (portal_only) : {}\n\
          • Envoyés : {} (aujourd'hui : {}/{})\n\
          • Réponses reçues : {}\n\
          • Bounces : {}\n\
@@ -319,6 +380,7 @@ fn build_stats_view(db: &SpontaneousDb) -> (String, Value) {
         s.discovered,
         s.drafted,
         s.approved,
+        s.portal_only,
         s.sent,
         sent_today,
         settings.daily_limit,
@@ -337,17 +399,22 @@ fn build_stats_view(db: &SpontaneousDb) -> (String, Value) {
 }
 
 fn build_queue_view(db: &SpontaneousDb) -> (String, Value) {
-    let items = db.list_queue(8).unwrap_or_default();
+    let items = db.list_queue(10).unwrap_or_default();
     if items.is_empty() {
         let text = format!(
-            "📬 File d'attente vide.\n\nUtilise `/add <domaine_ou_email> [secteur] [fr|en]` ou `/discover <mots_cles>` pour ajouter des prospects.\n\n🕒 Mis à jour : {}",
+            "📬 File d'attente vide.\n\nUtilise `/hunt`, `/discover <mots_cles>` ou `/add <domaine_ou_email>` pour alimenter la file.\n\n🕒 Mis à jour : {}",
             now_hms()
         );
         let markup = json!({
-            "inline_keyboard": [[
-                { "text": "🔄 Actualiser", "callback_data": "menu:queue" },
-                { "text": "🏠 Menu principal", "callback_data": "menu:main" }
-            ]]
+            "inline_keyboard": [
+                [
+                    { "text": "🎯 Lancer /hunt", "callback_data": "menu:hunt" }
+                ],
+                [
+                    { "text": "🔄 Actualiser", "callback_data": "menu:queue" },
+                    { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                ]
+            ]
         });
         return (text, markup);
     }
@@ -355,11 +422,17 @@ fn build_queue_view(db: &SpontaneousDb) -> (String, Value) {
     let mut rows = Vec::new();
     for p in &items {
         let icon = match p.status.as_str() {
+            "approved" => "⏳",
             "drafted" => "📝",
-            "approved" => "✅",
             _ => "🆕",
         };
-        let label = format!("{} #{} {} ({})", icon, p.id, p.company, p.domain);
+        let label = format!(
+            "{} #{} {} [{}]",
+            icon,
+            p.id,
+            p.company,
+            p.language.to_uppercase()
+        );
         let short: String = label.chars().take(48).collect();
         rows.push(json!([{ "text": short, "callback_data": format!("prospect:open:{}", p.id) }]));
     }
@@ -369,7 +442,7 @@ fn build_queue_view(db: &SpontaneousDb) -> (String, Value) {
     ]));
 
     let text = format!(
-        "📬 File d'attente ({} prospect(s))\nSélectionne un prospect pour voir l'aperçu, envoyer ou régénérer :\n\n🕒 Mis à jour : {}",
+        "📬 File d'attente ({} prospect(s))\n⏳ = Approuvé (envoi progressif auto) | 📝 = Brouillon prêt\nSélectionne un prospect pour aperçu, approbation ou changement FR/EN :\n\n🕒 Mis à jour : {}",
         items.len(),
         now_hms()
     );
@@ -377,26 +450,44 @@ fn build_queue_view(db: &SpontaneousDb) -> (String, Value) {
 }
 
 fn build_draft_preview(prospect: &Prospect, cv_filename: &str, mx_note: &str) -> (String, Value) {
+    let alt_lang = if prospect.language.eq_ignore_ascii_case("en") {
+        "FR"
+    } else {
+        "EN"
+    };
+    let context_line = if prospect.company_context.trim().is_empty() {
+        String::new()
+    } else {
+        let short: String = prospect.company_context.chars().take(160).collect();
+        format!("\n• Contexte site : {}", short)
+    };
+    let careers_line = if prospect.careers_url.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n• Page carrières : {}", prospect.careers_url.trim())
+    };
     let text = format!(
         "✉️ Aperçu candidature spontanée (#{} — {})\n\n\
-         • Destinataire : {}\n\
          • Entreprise : {} ({})\n\
-         • Secteur / Langue / Source : {} | {} | {}\n\
+         • Destinataire : {}\n\
+         • Langue : {} | Secteur : {} | Source : {}\n\
          • DNS MX : {}\n\
-         • Pièce jointe : {}\n\n\
+         • Pièce jointe : {}{}{}\n\n\
          📌 Objet : {}\n\n\
          {}\n\n\
          🕒 Mis à jour : {}",
         prospect.id,
         prospect.status,
-        prospect.email,
         prospect.company,
         prospect.domain,
+        prospect.email,
+        lang_badge(&prospect.language),
         prospect.sector,
-        prospect.language.to_uppercase(),
         prospect.source,
         mx_note,
         cv_filename,
+        context_line,
+        careers_line,
         prospect.subject,
         prospect.body,
         now_hms()
@@ -404,7 +495,10 @@ fn build_draft_preview(prospect: &Prospect, cv_filename: &str, mx_note: &str) ->
     let markup = json!({
         "inline_keyboard": [
             [
-                { "text": "✅ Envoyer", "callback_data": format!("prospect:send:{}", prospect.id) },
+                { "text": "✅ Approuver & Mettre en file", "callback_data": format!("prospect:approve:{}", prospect.id) }
+            ],
+            [
+                { "text": format!("🌐 Changer -> {}", alt_lang), "callback_data": format!("prospect:toggle_lang:{}", prospect.id) },
                 { "text": "🔄 Régénérer", "callback_data": format!("prospect:regen:{}", prospect.id) }
             ],
             [
@@ -417,6 +511,330 @@ fn build_draft_preview(prospect: &Prospect, cv_filename: &str, mx_note: &str) ->
         ]
     });
     (text, markup)
+}
+
+/// Formate le résumé clair d'une fournée `/hunt` ou `/discover` (prêts avec courriel + langue + MX,
+/// entreprises `portal_only` avec lien carrières, et télémétrie rapide).
+fn format_hunt_batch_summary(
+    title: &str,
+    report: &HuntReport,
+    inserted_ready_ids: &[(i64, &discovery::DiscoveredProspect)],
+    auto_send_enabled: bool,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("🎯 {} — {}", title, report.sector));
+    lines.push(format!(
+        "📊 Télémétrie : {} analysé(s) | ✅ {} courriel(s) valide(s) | 🌐 {} portail(s) ATS | ⏭️ {} écarté(s)",
+        report.analyzed,
+        inserted_ready_ids.len(),
+        report.portal_only.len(),
+        report.skipped.len()
+    ));
+
+    if !inserted_ready_ids.is_empty() {
+        lines.push("\n✅ Entreprises prêtes avec courriel public (MX OK) :".to_string());
+        for (pid, p) in inserted_ready_ids {
+            let generic_tag = if p.email_is_generic_fallback {
+                " [repli PME]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "• #{} {} — {} ({}, MX OK{})",
+                pid,
+                p.company,
+                p.email,
+                p.language.to_uppercase(),
+                generic_tag
+            ));
+        }
+        if auto_send_enabled {
+            lines.push(
+                "\n🚀 Auto-Envoi ON : les brouillons validés sont placés en file progressive (`approved`, délai 8–20 min)."
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "\n📝 Les aperçus complets suivent ci-dessous pour approbation manuelle."
+                    .to_string(),
+            );
+        }
+    } else {
+        lines.push(
+            "\nℹ️ Aucune nouvelle entreprise avec courriel public + MX valide sur cette fournée."
+                .to_string(),
+        );
+    }
+
+    if !report.portal_only.is_empty() {
+        lines.push(
+            "\n🌐 Portails carrières uniquement (`portal_only`, zéro courriel inventé) :"
+                .to_string(),
+        );
+        for p in &report.portal_only {
+            lines.push(format!(
+                "• {} ({}) — {}",
+                p.company,
+                p.language.to_uppercase(),
+                p.careers_url
+            ));
+        }
+    }
+
+    lines.push(format!("\n🕒 {}", now_hms()));
+    lines.join("\n")
+}
+
+/// Décide si la tâche de fond peut expédier maintenant le prochain prospect `approved`.
+fn should_dispatch_approved_now(
+    next_allowed_at: Option<Instant>,
+    now: Instant,
+    used_today: i32,
+    daily_limit: i32,
+) -> bool {
+    if used_today >= daily_limit {
+        return false;
+    }
+    match next_allowed_at {
+        Some(target) => now >= target,
+        None => true,
+    }
+}
+
+/// Persiste les résultats d'un `HuntReport` (prêts + `portal_only`), génère les brouillons LLM
+/// vérifiés, poste le résumé de la fournée puis envoie les aperçus interactifs sur Telegram.
+async fn process_and_notify_hunt_report(
+    title: &str,
+    report: HuntReport,
+    db: &Arc<Mutex<SpontaneousDb>>,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: i64,
+    workspace_dir: &Path,
+) {
+    let auto_send_enabled = {
+        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_settings()
+            .map(|s| s.auto_send_enabled)
+            .unwrap_or(false)
+    };
+
+    // 1. Insère les `portal_only` en SQLite (déduplication par domaine)
+    for po in &report.portal_only {
+        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = guard.insert_portal_only_prospect(
+            &po.company,
+            &po.domain,
+            &po.sector,
+            &po.language,
+            &po.source,
+            &po.careers_url,
+            &po.company_context,
+        );
+    }
+
+    // 2. Insère les prospects prêts avec courriel valide
+    let mut inserted_ready: Vec<(i64, usize)> = Vec::new();
+    for (idx, p) in report.ready.iter().enumerate() {
+        let inserted_id = {
+            let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .insert_prospect_full(
+                    &p.company,
+                    &p.domain,
+                    &p.email,
+                    &p.sector,
+                    &p.language,
+                    &p.source,
+                    STATUS_DISCOVERED,
+                    &p.careers_url,
+                    &p.company_context,
+                )
+                .ok()
+                .flatten()
+        };
+        if let Some(pid) = inserted_id {
+            inserted_ready.push((pid, idx));
+        }
+    }
+
+    // 3. Envoie immédiatement le résumé clair de la fournée sur Telegram
+    let summary_pairs: Vec<(i64, &discovery::DiscoveredProspect)> = inserted_ready
+        .iter()
+        .map(|(pid, idx)| (*pid, &report.ready[*idx]))
+        .collect();
+    let summary_text = format_hunt_batch_summary(title, &report, &summary_pairs, auto_send_enabled);
+    send_tg_message(
+        tg_client,
+        tg_url,
+        chat_id,
+        &summary_text,
+        Some(json!({
+            "inline_keyboard": [[
+                { "text": "📬 File d'attente", "callback_data": "menu:queue" },
+                { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+            ]]
+        })),
+    )
+    .await;
+
+    // 4. Pour chaque prospect prêt : rédige le brouillon et envoie l'aperçu (ou met en file auto)
+    let cv_name = mail::resolve_cv_attachment(workspace_dir)
+        .map(|c| c.attachment_filename)
+        .unwrap_or_else(|_| "CV introuvable".to_string());
+
+    for (pid, idx) in inserted_ready {
+        let discovered = &report.ready[idx];
+        let prospect_opt = {
+            let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_prospect(pid).ok().flatten()
+        };
+        let Some(mut prospect) = prospect_opt else {
+            continue;
+        };
+
+        match drafting::draft_outreach_email(workspace_dir, &prospect).await {
+            Ok(draft) => {
+                println!(
+                    "[drafting] Brouillon #{} généré par {} (repli={}).",
+                    prospect.id, draft.model_used, draft.used_fallback
+                );
+                prospect.subject = draft.subject.clone();
+                prospect.body = draft.body.clone();
+                prospect.status = STATUS_DRAFTED.to_string();
+                {
+                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.save_draft(prospect.id, &draft.subject, &draft.body);
+                    if auto_send_enabled {
+                        let _ = guard.approve_prospect(prospect.id);
+                        prospect.status = db::STATUS_APPROVED.to_string();
+                    }
+                }
+
+                let mx_note = format!(
+                    "OK ({})",
+                    discovered
+                        .mx_hosts
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("valide")
+                );
+                if auto_send_enabled {
+                    send_tg_message(
+                        tg_client,
+                        tg_url,
+                        chat_id,
+                        &format!(
+                            "⏳ #{} {} ({}) ajouté à la file d'envoi progressive (`approved`).\n• Destinataire : {}\n• Objet : {}\n🕒 {}",
+                            prospect.id,
+                            prospect.company,
+                            prospect.language.to_uppercase(),
+                            prospect.email,
+                            prospect.subject,
+                            now_hms()
+                        ),
+                        None,
+                    )
+                    .await;
+                } else {
+                    let (preview, kb) = build_draft_preview(&prospect, &cv_name, &mx_note);
+                    send_tg_message(tg_client, tg_url, chat_id, &preview, Some(kb)).await;
+                }
+            }
+            Err(e) => {
+                send_tg_message(
+                    tg_client,
+                    tg_url,
+                    chat_id,
+                    &format!(
+                        "⚠️ Brouillon non validé pour #{} {} : {}\n(Tu peux réessayer depuis /queue.)",
+                        prospect.id, prospect.company, e
+                    ),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Lance une session `/hunt` autonome (protégée contre les exécutions concurrentes).
+#[allow(clippy::too_many_arguments)]
+async fn run_hunt_session(
+    title: &str,
+    target_count: usize,
+    hunt_lock: &Arc<tokio::sync::Mutex<()>>,
+    db: &Arc<Mutex<SpontaneousDb>>,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: i64,
+    workspace_dir: &Path,
+) {
+    let Ok(_guard_lock) = hunt_lock.try_lock() else {
+        send_tg_message(
+            tg_client,
+            tg_url,
+            chat_id,
+            "⏳ Une session de chasse est déjà en cours. Patiente jusqu'à sa fin.",
+            None,
+        )
+        .await;
+        return;
+    };
+
+    let (sector, existing_domains) = {
+        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = guard.get_settings().unwrap_or_default();
+        let sector = AUTOPILOT_SECTORS[settings.auto_hunt_sector_idx % AUTOPILOT_SECTORS.len()];
+        let _ = guard.advance_hunt_sector(AUTOPILOT_SECTORS.len());
+        let existing = guard.list_existing_domains().unwrap_or_default();
+        (sector, existing)
+    };
+
+    send_tg_message(
+        tg_client,
+        tg_url,
+        chat_id,
+        &format!(
+            "🎯 {} lancée !\n• Secteur : {}\n• Objectif : {} nouvelle(s) cible(s) avec courriel + MX OK\n• Domaines déjà en base ignorés : {}\n⏳ Fouille SSRF-safe + détection FR/EN + rédaction en cours...",
+            title,
+            sector,
+            target_count,
+            existing_domains.len()
+        ),
+        None,
+    )
+    .await;
+
+    match discovery::run_autonomous_hunt_batch(sector, &existing_domains, target_count).await {
+        Ok(report) => {
+            process_and_notify_hunt_report(
+                title,
+                report,
+                db,
+                tg_client,
+                tg_url,
+                chat_id,
+                workspace_dir,
+            )
+            .await;
+        }
+        Err(e) => {
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!(
+                    "❌ Erreur lors de la chasse autonome : {}\n🕒 {}",
+                    e,
+                    now_hms()
+                ),
+                None,
+            )
+            .await;
+        }
+    }
 }
 
 async fn execute_imap_check(
@@ -505,16 +923,15 @@ async fn execute_imap_check(
     ))
 }
 
-/// Applique le plafond quotidien et le délai de warm-up avant d'envoyer un prospect via SMTP.
+/// Expédie un prospect via SMTP en vérifiant quota, syntaxe email, MX et conformité anti-AI slop.
 async fn send_prospect_with_guards(
     db: &Arc<Mutex<SpontaneousDb>>,
-    last_send_at: &Arc<Mutex<Option<Instant>>>,
+    next_allowed_send_at: &Arc<Mutex<Option<Instant>>>,
     workspace_dir: &Path,
     prospect: &Prospect,
-    enforce_warmup: bool,
 ) -> Result<String, String> {
     let today = today_ymd();
-    let settings: SpontaneousSettings = {
+    let (settings, used_before): (SpontaneousSettings, i32) = {
         let guard = db.lock().unwrap_or_else(|e| e.into_inner());
         let (allowed, used, limit) = guard
             .can_send_on_date(&today)
@@ -525,28 +942,10 @@ async fn send_prospect_with_guards(
                 used, limit
             ));
         }
-        guard.get_settings().unwrap_or_default()
+        (guard.get_settings().unwrap_or_default(), used)
     };
 
-    if enforce_warmup {
-        let wait_opt = {
-            let guard = last_send_at.lock().unwrap_or_else(|e| e.into_inner());
-            guard.map(|prev| {
-                let target_secs = mail::compute_warmup_delay_secs(
-                    settings.min_delay_mins,
-                    settings.max_delay_mins,
-                );
-                Duration::from_secs(target_secs).saturating_sub(prev.elapsed())
-            })
-        };
-        if let Some(wait) = wait_opt
-            && !wait.is_zero()
-        {
-            tokio::time::sleep(wait).await;
-        }
-    }
-
-    // Re-vérifie la validité email + MX avant tout envoi SMTP
+    // Re-vérifie la validité email + MX + brouillon avant tout envoi SMTP
     let _ = discovery::validate_email_address(&prospect.email)?;
     let _ = discovery::verify_domain_mx(&prospect.domain).await?;
     drafting::verify_outreach_draft(&prospect.subject, &prospect.body)
@@ -559,26 +958,146 @@ async fn send_prospect_with_guards(
         let guard = db.lock().unwrap_or_else(|e| e.into_inner());
         let _ = guard.mark_sent(prospect, &today);
     }
+
+    // Calcule le prochain créneau autorisé (warm-up aléatoire 8–20 min)
+    let delay_secs =
+        mail::compute_warmup_delay_secs(settings.min_delay_mins, settings.max_delay_mins);
     {
-        let mut last = last_send_at.lock().unwrap_or_else(|e| e.into_inner());
-        *last = Some(Instant::now());
+        let mut next = next_allowed_send_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *next = Some(Instant::now() + Duration::from_secs(delay_secs));
     }
 
     Ok(format!(
         "📤 Candidature envoyée !\n\n\
          • Entreprise : {} ({})\n\
          • Destinataire : {}\n\
+         • Langue : {}\n\
          • Objet : {}\n\
          • Pièce jointe : {} ({} Ko)\n\
+         • Quota du jour : {}/{}\n\
+         • Prochain envoi possible dans ~{} min\n\
          🕒 {}",
         prospect.company,
         prospect.domain,
         prospect.email,
+        prospect.language.to_uppercase(),
         prospect.subject,
         cv.attachment_filename,
         cv.size_bytes / 1024,
+        used_before + 1,
+        settings.daily_limit,
+        delay_secs / 60,
         now_hms()
     ))
+}
+
+/// Traite un cycle de la file d'envoi progressive (`status = 'approved'`).
+async fn tick_approved_sender_queue(
+    db: &Arc<Mutex<SpontaneousDb>>,
+    next_allowed_send_at: &Arc<Mutex<Option<Instant>>>,
+    workspace_dir: &Path,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: i64,
+) {
+    let today = today_ymd();
+    let (used, limit, next_prospect) = {
+        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        let (_allowed, used, limit) = match guard.can_send_on_date(&today) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let next_p = guard.next_approved_prospect().ok().flatten();
+        (used, limit, next_p)
+    };
+
+    let Some(mut prospect) = next_prospect else {
+        return;
+    };
+
+    let allowed_at = {
+        let guard = next_allowed_send_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    };
+    if !should_dispatch_approved_now(allowed_at, Instant::now(), used, limit) {
+        return;
+    }
+
+    load_env_files(workspace_dir);
+
+    // Si le brouillon est vide, tente de le générer avant envoi
+    if prospect.body.trim().is_empty() || prospect.subject.trim().is_empty() {
+        match drafting::draft_outreach_email(workspace_dir, &prospect).await {
+            Ok(draft) => {
+                println!(
+                    "[drafting] Brouillon #{} généré par {} (repli={}).",
+                    prospect.id, draft.model_used, draft.used_fallback
+                );
+                prospect.subject = draft.subject.clone();
+                prospect.body = draft.body.clone();
+                let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.save_draft(prospect.id, &draft.subject, &draft.body);
+                let _ = guard.approve_prospect(prospect.id);
+            }
+            Err(e) => {
+                {
+                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.update_status(prospect.id, STATUS_DRAFTED);
+                }
+                send_tg_message(
+                    tg_client,
+                    tg_url,
+                    chat_id,
+                    &format!(
+                        "⚠️ Envoi auto annulé pour #{} {} (rédaction impossible : {}). Remis en brouillon.",
+                        prospect.id, prospect.company, e
+                    ),
+                    None,
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    match send_prospect_with_guards(db, next_allowed_send_at, workspace_dir, &prospect).await {
+        Ok(confirmation) => {
+            send_tg_message(tg_client, tg_url, chat_id, &confirmation, None).await;
+        }
+        Err(e) => {
+            // Remet en `drafted` si le brouillon/MX/email est invalide pour éviter une boucle infinie
+            if e.contains("Brouillon rejeté")
+                || e.contains("MX")
+                || e.contains("syntaxe")
+                || e.contains("automatisée")
+            {
+                let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.update_status(prospect.id, STATUS_DRAFTED);
+            }
+            eprintln!(
+                "[approved-sender] Envoi différé/bloqué pour #{} : {}",
+                prospect.id, e
+            );
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!(
+                    "⚠️ File d'envoi progressive — #{} {} différé/bloqué : {}\n🕒 {}",
+                    prospect.id,
+                    prospect.company,
+                    e,
+                    now_hms()
+                ),
+                None,
+            )
+            .await;
+        }
+    }
 }
 
 #[tokio::main]
@@ -593,7 +1112,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opened_db = SpontaneousDb::open(&agent_dir)?;
     let db_path_display = opened_db.db_path.display().to_string();
     let db = Arc::new(Mutex::new(opened_db));
-    let last_send_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let next_allowed_send_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let hunt_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     let token = env::var("SPONTANEOUS_BOT_TOKEN")
         .or_else(|_| env::var("TELEGRAM_SPONTANEOUS_TOKEN"))
@@ -616,13 +1136,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tg_url = format!("https://api.telegram.org/bot{}", token);
 
     println!(
-        "spontaneous_mail_agent actif sur Telegram (SQLite : {}, filtre user_id : {}, veille IMAP : {}s).",
+        "spontaneous_mail_agent actif sur Telegram (SQLite : {}, filtre user_id : {}, IMAP : {}s, file approved : {}s).",
         db_path_display,
         allowed_user_id.is_some(),
-        IMAP_POLL_INTERVAL_SECS
+        IMAP_POLL_INTERVAL_SECS,
+        APPROVED_QUEUE_POLL_SECS
     );
 
-    // Tâche de fond IMAP toutes les 5 minutes
+    // 1. Tâche de fond IMAP toutes les 5 minutes
     {
         let db_bg = Arc::clone(&db);
         let client_bg = tg_client.clone();
@@ -630,7 +1151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ws_bg = workspace_dir.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(IMAP_POLL_INTERVAL_SECS));
-            interval.tick().await; // évite un poll immédiat avant la stabilisation réseau
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 load_env_files(&ws_bg);
@@ -638,6 +1159,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     execute_imap_check(&db_bg, &client_bg, &tg_url_bg, allowed_chat_id).await
                 {
                     eprintln!("[imap-bg] Veille IMAP en erreur ({}).", e);
+                }
+            }
+        });
+    }
+
+    // 2. Tâche de fond : file d'envoi progressive (`approved`) avec warm-up 8–20 min + plafond quotidien
+    {
+        let db_bg = Arc::clone(&db);
+        let next_send_bg = Arc::clone(&next_allowed_send_at);
+        let client_bg = tg_client.clone();
+        let tg_url_bg = tg_url.clone();
+        let ws_bg = workspace_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(APPROVED_QUEUE_POLL_SECS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                tick_approved_sender_queue(
+                    &db_bg,
+                    &next_send_bg,
+                    &ws_bg,
+                    &client_bg,
+                    &tg_url_bg,
+                    allowed_chat_id,
+                )
+                .await;
+            }
+        });
+    }
+
+    // 3. Tâche de fond : veille autonome planifiée (1 chasse / jour à partir de 09h00 locale si activée)
+    {
+        let db_bg = Arc::clone(&db);
+        let hunt_lock_bg = Arc::clone(&hunt_lock);
+        let client_bg = tg_client.clone();
+        let tg_url_bg = tg_url.clone();
+        let ws_bg = workspace_dir.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(AUTO_HUNT_CHECK_INTERVAL_SECS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let today = today_ymd();
+                let should_run = {
+                    let guard = db_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.get_settings() {
+                        Ok(s) => {
+                            s.auto_hunt_enabled
+                                && Local::now().hour() >= 9
+                                && s.auto_hunt_last_date != today
+                        }
+                        Err(_) => false,
+                    }
+                };
+                if should_run {
+                    {
+                        let guard = db_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = guard.set_auto_hunt_last_date(&today);
+                    }
+                    load_env_files(&ws_bg);
+                    run_hunt_session(
+                        "Veille autonome planifiée",
+                        DEFAULT_HUNT_COUNT,
+                        &hunt_lock_bg,
+                        &db_bg,
+                        &client_bg,
+                        &tg_url_bg,
+                        allowed_chat_id,
+                        &ws_bg,
+                    )
+                    .await;
                 }
             }
         });
@@ -741,6 +1334,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    if text == "/hunt" || text.starts_with("/hunt ") {
+                        let requested = text
+                            .strip_prefix("/hunt")
+                            .unwrap_or("")
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap_or(DEFAULT_HUNT_COUNT)
+                            .clamp(1, 12);
+                        let hunt_lock_c = Arc::clone(&hunt_lock);
+                        let db_c = Arc::clone(&db);
+                        let client_c = tg_client.clone();
+                        let tg_url_c = tg_url.clone();
+                        let ws_c = workspace_dir.clone();
+                        tokio::spawn(async move {
+                            load_env_files(&ws_c);
+                            run_hunt_session(
+                                "Chasse autonome (/hunt)",
+                                requested,
+                                &hunt_lock_c,
+                                &db_c,
+                                &client_c,
+                                &tg_url_c,
+                                allowed_chat_id,
+                                &ws_c,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
+
                     if text == "/check_mail" {
                         send_tg_message(
                             &tg_client,
@@ -815,7 +1438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &tg_client,
                                 &tg_url,
                                 allowed_chat_id,
-                                "Usage : /add <domaine_ou_email> [secteur] [fr|en]\nExemple : /add rh@entreprise.ca MSSP fr",
+                                "Usage : /add <domaine_ou_email> [secteur] [fr|en]\nExemple : /add entreprise.ca MSSP",
                                 None,
                             )
                             .await;
@@ -848,7 +1471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &tg_url,
                             allowed_chat_id,
                             &format!(
-                                "🔎 Validation syntaxique + DNS MX en cours pour `{}`...",
+                                "🔎 Inspection SSRF-safe + détection FR/EN + DNS MX pour `{}`...",
                                 target
                             ),
                             None,
@@ -862,16 +1485,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .await
                         {
-                            Ok(found) => {
+                            Ok(DomainInspectionOutcome::ReadyEmail(found)) => {
                                 let insert_res = {
                                     let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.insert_prospect(
+                                    guard.insert_prospect_full(
                                         &found.company,
                                         &found.domain,
                                         &found.email,
                                         &found.sector,
                                         &found.language,
                                         &found.source,
+                                        STATUS_DISCOVERED,
+                                        &found.careers_url,
+                                        &found.company_context,
                                     )
                                 };
                                 match insert_res {
@@ -887,8 +1513,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 &tg_url,
                                                 allowed_chat_id,
                                                 &format!(
-                                                    "✅ Prospect #{} validé (MX OK : {}) — rédaction du brouillon via Ollama...",
+                                                    "✅ Prospect #{} validé ({}, MX OK : {}) — rédaction via Ollama...",
                                                     p.id,
+                                                    p.language.to_uppercase(),
                                                     found.mx_hosts.first().map(String::as_str).unwrap_or("OK")
                                                 ),
                                                 None,
@@ -899,13 +1526,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 .await
                                             {
                                                 Ok(draft) => {
-                                                    println!(
-                                                        "[drafting] Brouillon #{} généré par {} (repli={}).",
-                                                        p.id, draft.model_used, draft.used_fallback
-                                                    );
                                                     p.subject = draft.subject.clone();
                                                     p.body = draft.body.clone();
-                                                    p.status = db::STATUS_DRAFTED.to_string();
+                                                    p.status = STATUS_DRAFTED.to_string();
                                                     let auto_on = {
                                                         let guard = db
                                                             .lock()
@@ -915,33 +1538,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             &draft.subject,
                                                             &draft.body,
                                                         );
-                                                        guard
+                                                        let on = guard
                                                             .get_settings()
                                                             .map(|s| s.auto_send_enabled)
-                                                            .unwrap_or(false)
+                                                            .unwrap_or(false);
+                                                        if on {
+                                                            let _ = guard.approve_prospect(p.id);
+                                                        }
+                                                        on
                                                     };
 
                                                     if auto_on {
-                                                        let res = send_prospect_with_guards(
-                                                            &db,
-                                                            &last_send_at,
-                                                            &workspace_dir,
-                                                            &p,
-                                                            true,
-                                                        )
-                                                        .await;
-                                                        let msg = match res {
-                                                            Ok(ok) => ok,
-                                                            Err(e) => format!(
-                                                                "⚠️ Auto-envoi différé/bloqué : {}",
-                                                                e
-                                                            ),
-                                                        };
                                                         send_tg_message(
                                                             &tg_client,
                                                             &tg_url,
                                                             allowed_chat_id,
-                                                            &msg,
+                                                            &format!(
+                                                                "⏳ Auto-Envoi ON : #{} {} ajouté à la file progressive (`approved`, warm-up 8–20 min).\n• Objet : {}\n🕒 {}",
+                                                                p.id,
+                                                                p.company,
+                                                                p.subject,
+                                                                now_hms()
+                                                            ),
                                                             None,
                                                         )
                                                         .await;
@@ -1012,6 +1630,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             }
+                            Ok(DomainInspectionOutcome::PortalOnly(po)) => {
+                                {
+                                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = guard.insert_portal_only_prospect(
+                                        &po.company,
+                                        &po.domain,
+                                        &po.sector,
+                                        &po.language,
+                                        &po.source,
+                                        &po.careers_url,
+                                        &po.company_context,
+                                    );
+                                }
+                                send_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    allowed_chat_id,
+                                    &format!(
+                                        "🌐 {} ({}) classée `portal_only` : aucun courriel public exposé (zéro adresse inventée).\n• Langue détectée : {}\n• Portail carrières : {}",
+                                        po.company,
+                                        po.domain,
+                                        po.language.to_uppercase(),
+                                        po.careers_url
+                                    ),
+                                    None,
+                                )
+                                .await;
+                            }
+                            Ok(DomainInspectionOutcome::Skipped { domain, reason }) => {
+                                send_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    allowed_chat_id,
+                                    &format!("⚠️ Domaine `{}` écarté : {}", domain, reason),
+                                    None,
+                                )
+                                .await;
+                            }
                             Err(e) => {
                                 send_tg_message(
                                     &tg_client,
@@ -1027,7 +1683,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     if let Some(rest) = text.strip_prefix("/discover") {
-                        let kws = rest.trim();
+                        let kws = rest.trim().to_string();
                         if kws.is_empty() {
                             send_tg_message(
                                 &tg_client,
@@ -1039,82 +1695,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await;
                             continue;
                         }
-                        send_tg_message(
-                            &tg_client,
-                            &tg_url,
-                            allowed_chat_id,
-                            &format!("🔎 Prospection assistée en cours pour `{}` (SSRF-hardened + MX)...", kws),
-                            None,
-                        )
-                        .await;
-                        match discovery::discover_prospects(kws, 5).await {
-                            Ok(found) if found.is_empty() => {
-                                send_tg_message(
-                                    &tg_client,
-                                    &tg_url,
-                                    allowed_chat_id,
-                                    "ℹ️ Aucune nouvelle entreprise avec adresse publique RH/carrières et MX valide trouvée pour ces mots-clés.",
-                                    None,
-                                )
-                                .await;
-                            }
-                            Ok(found) => {
-                                let mut added_lines = Vec::new();
-                                for item in found {
-                                    let inserted = {
-                                        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-                                        if guard.domain_exists(&item.domain).unwrap_or(false) {
-                                            None
-                                        } else {
-                                            guard
-                                                .insert_prospect(
-                                                    &item.company,
-                                                    &item.domain,
-                                                    &item.email,
-                                                    &item.sector,
-                                                    &item.language,
-                                                    &item.source,
-                                                )
-                                                .ok()
-                                                .flatten()
-                                        }
-                                    };
-                                    if let Some(pid) = inserted {
-                                        added_lines.push(format!(
-                                            "• #{} {} — {} (MX OK)",
-                                            pid, item.company, item.email
-                                        ));
-                                    }
-                                }
-                                let summary = if added_lines.is_empty() {
-                                    "ℹ️ Tous les domaines trouvés figuraient déjà dans spontaneous.db.".to_string()
-                                } else {
-                                    format!(
-                                        "✅ {} nouveau(x) prospect(s) ajouté(s) dans la file (/queue) :\n{}",
-                                        added_lines.len(),
-                                        added_lines.join("\n")
+                        let db_c = Arc::clone(&db);
+                        let client_c = tg_client.clone();
+                        let tg_url_c = tg_url.clone();
+                        let ws_c = workspace_dir.clone();
+                        tokio::spawn(async move {
+                            send_tg_message(
+                                &client_c,
+                                &tg_url_c,
+                                allowed_chat_id,
+                                &format!(
+                                    "🔎 Prospection assistée en cours pour `{}` (SSRF-safe + redirections + FR/EN + MX)...",
+                                    kws
+                                ),
+                                None,
+                            )
+                            .await;
+                            let existing = {
+                                let guard = db_c.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.list_existing_domains().unwrap_or_default()
+                            };
+                            match discovery::discover_prospects(&kws, &existing, 5).await {
+                                Ok(report) => {
+                                    process_and_notify_hunt_report(
+                                        "Prospection (/discover)",
+                                        report,
+                                        &db_c,
+                                        &client_c,
+                                        &tg_url_c,
+                                        allowed_chat_id,
+                                        &ws_c,
                                     )
-                                };
-                                send_tg_message(
-                                    &tg_client,
-                                    &tg_url,
-                                    allowed_chat_id,
-                                    &summary,
-                                    None,
-                                )
-                                .await;
+                                    .await;
+                                }
+                                Err(e) => {
+                                    send_tg_message(
+                                        &client_c,
+                                        &tg_url_c,
+                                        allowed_chat_id,
+                                        &format!("❌ Erreur prospection : {}", e),
+                                        None,
+                                    )
+                                    .await;
+                                }
                             }
-                            Err(e) => {
-                                send_tg_message(
-                                    &tg_client,
-                                    &tg_url,
-                                    allowed_chat_id,
-                                    &format!("❌ Erreur prospection : {}", e),
-                                    None,
-                                )
-                                .await;
-                            }
-                        }
+                        });
                         continue;
                     }
                 }
@@ -1154,6 +1779,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Some(markup),
                         )
                         .await;
+                        continue;
+                    }
+
+                    if data == "menu:hunt" {
+                        let hunt_lock_c = Arc::clone(&hunt_lock);
+                        let db_c = Arc::clone(&db);
+                        let client_c = tg_client.clone();
+                        let tg_url_c = tg_url.clone();
+                        let ws_c = workspace_dir.clone();
+                        tokio::spawn(async move {
+                            load_env_files(&ws_c);
+                            run_hunt_session(
+                                "Chasse autonome (/hunt)",
+                                DEFAULT_HUNT_COUNT,
+                                &hunt_lock_c,
+                                &db_c,
+                                &client_c,
+                                &tg_url_c,
+                                allowed_chat_id,
+                                &ws_c,
+                            )
+                            .await;
+                        });
                         continue;
                     }
 
@@ -1198,6 +1846,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "opt:toggle_auto" => {
                                     let cur = guard.get_settings().unwrap_or_default();
                                     let _ = guard.set_auto_send_enabled(!cur.auto_send_enabled);
+                                }
+                                "opt:toggle_hunt" => {
+                                    let cur = guard.get_settings().unwrap_or_default();
+                                    let _ = guard.set_auto_hunt_enabled(!cur.auto_hunt_enabled);
                                 }
                                 "opt:limit:-1" => {
                                     let _ = guard.adjust_daily_limit(-1);
@@ -1314,15 +1966,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
 
                         match action {
-                            "open" | "regen" => {
-                                if action == "regen" || prospect.body.trim().is_empty() {
+                            "open" | "regen" | "toggle_lang" => {
+                                if action == "toggle_lang" {
+                                    let new_lang = if prospect.language.eq_ignore_ascii_case("en") {
+                                        "fr"
+                                    } else {
+                                        "en"
+                                    };
+                                    prospect.language = new_lang.to_string();
+                                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = guard.update_language(prospect.id, new_lang);
+                                }
+
+                                if action == "regen"
+                                    || action == "toggle_lang"
+                                    || prospect.body.trim().is_empty()
+                                {
                                     edit_tg_message(
                                         &tg_client,
                                         &tg_url,
                                         allowed_chat_id,
                                         message_id,
                                         &format!(
-                                            "⏳ Rédaction « Zéro AI Slop » en cours pour {} ({})...\n🕒 {}",
+                                            "⏳ Rédaction « Zéro AI Slop » ({}) en cours pour {} ({})...\n🕒 {}",
+                                            prospect.language.to_uppercase(),
                                             prospect.company,
                                             prospect.domain,
                                             now_hms()
@@ -1337,7 +2004,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         Ok(draft) => {
                                             prospect.subject = draft.subject.clone();
                                             prospect.body = draft.body.clone();
-                                            prospect.status = db::STATUS_DRAFTED.to_string();
+                                            prospect.status = STATUS_DRAFTED.to_string();
                                             let guard =
                                                 db.lock().unwrap_or_else(|e| e.into_inner());
                                             let _ = guard.save_draft(
@@ -1394,6 +2061,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 )
                                 .await;
                             }
+                            "approve" => {
+                                let (approved_ok, used, limit, min_d, max_d) = {
+                                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                                    let ok = guard.approve_prospect(prospect.id).unwrap_or(false);
+                                    let s = guard.get_settings().unwrap_or_default();
+                                    let used = guard.count_sent_on_date(&today_ymd()).unwrap_or(0);
+                                    (ok, used, s.daily_limit, s.min_delay_mins, s.max_delay_mins)
+                                };
+                                let reply = if approved_ok {
+                                    format!(
+                                        "✅ Prospect #{} ({}) approuvé et placé en file d'envoi progressive !\n\n\
+                                         • Destinataire : {}\n\
+                                         • Langue : {}\n\
+                                         • Quota du jour : {}/{}\n\
+                                         • Délai warm-up entre envois : {}–{} min\n\
+                                         Une confirmation Telegram sera envoyée dès l'expédition réelle.\n\n\
+                                         🕒 {}",
+                                        prospect.id,
+                                        prospect.company,
+                                        prospect.email,
+                                        prospect.language.to_uppercase(),
+                                        used,
+                                        limit,
+                                        min_d,
+                                        max_d,
+                                        now_hms()
+                                    )
+                                } else {
+                                    format!(
+                                        "⚠️ Impossible d'approuver #{} ({}) : statut actuel `{}` ou adresse manquante.\n🕒 {}",
+                                        prospect.id,
+                                        prospect.company,
+                                        prospect.status,
+                                        now_hms()
+                                    )
+                                };
+                                edit_tg_message(
+                                    &tg_client,
+                                    &tg_url,
+                                    allowed_chat_id,
+                                    message_id,
+                                    &reply,
+                                    Some(json!({
+                                        "inline_keyboard": [[
+                                            { "text": "📬 File d'attente", "callback_data": "menu:queue" },
+                                            { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                                        ]]
+                                    })),
+                                )
+                                .await;
+                            }
                             "send" => {
                                 edit_tg_message(
                                     &tg_client,
@@ -1412,10 +2130,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                 let res = send_prospect_with_guards(
                                     &db,
-                                    &last_send_at,
+                                    &next_allowed_send_at,
                                     &workspace_dir,
                                     &prospect,
-                                    false,
                                 )
                                 .await;
                                 let body = match res {
@@ -1495,5 +2212,62 @@ mod tests {
         });
         assert!(is_authorized_callback(&cb, 12345, Some(67890)));
         assert!(!is_authorized_callback(&cb, 12345, Some(11111)));
+    }
+
+    #[test]
+    fn approved_queue_dispatch_guard_respects_daily_limit_and_warmup() {
+        let now = Instant::now();
+        // Quota atteint -> bloqué
+        assert!(!should_dispatch_approved_now(None, now, 5, 5));
+        // Quota libre et aucun délai en cours -> autorisé
+        assert!(should_dispatch_approved_now(None, now, 2, 5));
+        // Warm-up encore dans le futur -> bloqué
+        assert!(!should_dispatch_approved_now(
+            Some(now + Duration::from_secs(600)),
+            now,
+            2,
+            5
+        ));
+        // Warm-up écoulé -> autorisé
+        assert!(should_dispatch_approved_now(Some(now), now, 2, 5));
+    }
+
+    #[test]
+    fn hunt_batch_summary_lists_ready_and_portal_only_with_telemetry() {
+        let ready = discovery::DiscoveredProspect {
+            company: "NordSecure".to_string(),
+            domain: "nordsecure.ca".to_string(),
+            email: "rh@nordsecure.ca".to_string(),
+            email_is_generic_fallback: false,
+            sector: "MSSP".to_string(),
+            language: "fr".to_string(),
+            source: "hunt".to_string(),
+            mx_hosts: vec!["mail.nordsecure.ca".to_string()],
+            careers_url: String::new(),
+            company_context: "MSSP SOC Montréal".to_string(),
+        };
+        let portal = discovery::PortalOnlyProspect {
+            company: "MegaAir".to_string(),
+            domain: "megaair.example".to_string(),
+            sector: "Aviation".to_string(),
+            language: "en".to_string(),
+            source: "hunt".to_string(),
+            careers_url: "https://megaair.myworkdayjobs.com/careers".to_string(),
+            company_context: "Aviation".to_string(),
+        };
+        let report = HuntReport {
+            sector: "MSSP & Cybersécurité".to_string(),
+            analyzed: 4,
+            ready: vec![ready.clone()],
+            portal_only: vec![portal],
+            skipped: vec![("bad.example".to_string(), "aucun MX".to_string())],
+        };
+        let summary = format_hunt_batch_summary("Chasse autonome", &report, &[(7, &ready)], false);
+        assert!(summary.contains("4 analysé(s)"));
+        assert!(summary.contains("NordSecure"));
+        assert!(summary.contains("rh@nordsecure.ca"));
+        assert!(summary.contains("FR, MX OK"));
+        assert!(summary.contains("MegaAir"));
+        assert!(summary.contains("https://megaair.myworkdayjobs.com/careers"));
     }
 }

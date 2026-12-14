@@ -6,6 +6,21 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Prospection Autonome, Fouille SSRF-Safe & File Progressive (`spontaneous_mail_agent`)
+- **Fouille web durcie & correction de `/discover` (`spontaneous_mail_agent/src/discovery.rs`)** :
+  - Remplacement du blocage total des redirections par un suiveur manuel SSRF-safe (<= 4 sauts max) vérifiant le schéma (`http`/`https`), l'hôte et la résolution DNS publique (blocage localhost, RFC1918, CGNAT, métadonnées cloud `169.254.169.254`) à **chaque saut** (corrige `domaine.ca -> www.domaine.ca`).
+  - Décodage des liens DuckDuckGo `uddg=` percent-encodés et fouille multi-pages officielle (`/`, `/carrieres`, `/careers`, `/contact`, `/nous-joindre`, `/about`, `/a-propos`, `/.well-known/security.txt`, liens internes découverts + repli `site:<domaine>`), extraction `mailto:` + texte, blocage strict `noreply`/`support`/`webmaster`/`privacy`, et identification des replis PME (`info@`/`contact@`).
+  - **Zéro adresse inventée (`portal_only`)** : détection automatique des portails carrières/ATS (Workday, Greenhouse, Lever, Taleo, iCIMS, SmartRecruiters, BambooHR, Dayforce, etc.) enregistrés en SQLite avec le statut `portal_only` et leur URL carrières, ainsi qu'extraction d'un `company_context` factuel (2–3 lignes + signaux TI/cybersécurité).
+  - **Détection automatique FR/EN** (`detect_page_language`) via `<html lang>`, ratio de vocabulaire FR/EN et chemins d'URL avec arbitrage contextuel Québec/Montréal.
+- **Mode Prospection Autonome (`/hunt [N]` + veille quotidienne planifiée)** :
+  - Rotation sur 8 secteurs Montréal/Québec (MSSP & cybersécurité, Tech/SaaS, Aviation & Aérospatiale, Finance/Assurance, Télécoms, Firmes-conseil TI, Secteur public/parapublic, Industrie/Énergie) via `ollama_client` (`qwen4-agent:stable` + repli local ROG), déduplication stricte contre `spontaneous.db`, puis fouille + MX + FR/EN + rédaction automatiques.
+  - Bouton `Veille autonome planifiée : ON / OFF` dans `/options` et commande `/hunt [N]` (défaut 5 cibles).
+- **Rédaction ciblée & points forts locaux (`spontaneous_mail_agent/src/drafting.rs`, `profile_highlights.example.json`)** :
+  - Support du fichier local optionnel `spontaneous_mail_agent/profile_highlights.json` (exclu de Git et bloqué par `scripts/push_github.ps1`, modèle générique versionné `profile_highlights.example.json`) et injection du `company_context` réel dans les prompts FR/EN en conservant le vérificateur déterministe anti-AI slop (`80–160` mots, 0 `!`, max 1 `—`).
+- **Validation fluide Telegram & file d'envoi progressive (`spontaneous_mail_agent/src/db.rs`, `main.rs`)** :
+  - Résumé de fournée clair (télémétrie, prêtes avec courriel + `FR`/`EN` + `MX OK`, et liste `portal_only`), aperçus complets avec boutons `[✅ Approuver & Mettre en file]`, `[🌐 Changer -> FR/EN]`, `[🔄 Régénérer]`, `[❌ Ignorer]`, et tâche de fond expédiant les prospects `approved` en FIFO selon le plafond quotidien et le délai warm-up aléatoire (`8–20 min`) avec confirmation Telegram après chaque envoi réel.
+  - Ajout de 7 nouveaux tests unitaires (60/60 tests passés sur le workspace, `cargo clippy -D warnings` et `cargo audit --deny warnings` propres).
+
 ### Correctifs Sécurité RustSec (`Cargo.lock`, `spontaneous_mail_agent`, `.cargo/audit.toml`)
 - **Résolution des 17 avis RustSec `hickory-proto` / `hickory-resolver`** : mise à jour de `hickory-resolver` (`0.25.2 -> 0.26.4`, `hickory-proto 0.26.4`) et d'`async-imap` (`0.11.3 -> 0.12.0`) dans `spontaneous_mail_agent/Cargo.toml` et `Cargo.lock` (zéro vulnérabilité `cargo audit`).
 - **Avis `unmaintained` transitif documenté (`.cargo/audit.toml`)** : documentation de `RUSTSEC-2026-0441` (`pin-utils 0.1.1`, dépendance transitive d'`async-imap 0.12.0` sans CVE ni correctif amont).

@@ -1,0 +1,15 @@
+{
+  "education_highlight": "Étudiant en fin de baccalauréat en cybersécurité / informatique (diplomation prévue dans moins d'un an).",
+  "personal_projects": [
+    "Conception d'un orchestrateur multi-agents local en Rust (supervision, validation déterministe, automatisation sécurisée).",
+    "Outils personnels d'analyse de journaux, triage d'alertes et automatisation de tâches SOC / IAM."
+  ],
+  "field_experience": "Expérience pratique en soutien TI, administration Active Directory / Microsoft Entra ID et traitement de premier niveau d'incidents.",
+  "target_roles": [
+    "Analyste SOC / Blue Team junior",
+    "Analyste cybersécurité junior",
+    "Spécialiste IAM / Active Directory",
+    "Stage ou poste temps plein cybersécurité & automatisation"
+  ],
+  "availability": "Disponible dans la région du Grand Montréal / Québec (hybride, présentiel ou télétravail)."
+}

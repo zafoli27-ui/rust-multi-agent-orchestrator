@@ -84,6 +84,7 @@ $forbiddenPatterns = @(
     'contexte(/|\\)instructions\.md$',
     'contexte(/|\\)cv_master\.json$',
     'contexte(/|\\)cv_base.*\.pdf$',
+    'spontaneous_mail_agent(/|\\)profile_highlights\.json$',
     '\.(db|db-wal|db-shm|sqlite|sqlite3)$',
     'output(/|\\).*\.pdf$'
 )

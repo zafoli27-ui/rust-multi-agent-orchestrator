@@ -116,6 +116,20 @@ pub struct ProjItem {
     pub puces: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ProfileHighlights {
+    #[serde(default)]
+    pub education_highlight: String,
+    #[serde(default)]
+    pub personal_projects: Vec<String>,
+    #[serde(default)]
+    pub field_experience: String,
+    #[serde(default)]
+    pub target_roles: Vec<String>,
+    #[serde(default)]
+    pub availability: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct OutreachDraft {
     pub subject: String,
@@ -165,6 +179,64 @@ pub fn load_candidate_master(workspace_dir: &Path) -> Result<CandidateMaster, St
         )
     })?;
     serde_json::from_str(&raw).map_err(|e| format!("cv_master.json invalide : {}", e))
+}
+
+/// Charge le fichier local optionnel `spontaneous_mail_agent/profile_highlights.json`
+/// (exclu de Git) complétant `cv_master.json` (fin de bac < 1 an, projets cybersécurité/IA, terrain TI).
+pub fn load_profile_highlights(workspace_dir: &Path) -> Option<ProfileHighlights> {
+    let path = workspace_dir
+        .join("spontaneous_mail_agent")
+        .join("profile_highlights.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<ProfileHighlights>(&raw).ok()
+}
+
+/// Formate les points forts vérifiés du profil pour injection dans le prompt LLM.
+pub fn format_highlights_block(highlights: &ProfileHighlights) -> String {
+    let mut lines = Vec::new();
+    if !highlights.education_highlight.trim().is_empty() {
+        lines.push(format!(
+            "Formation (fin < 1 an) : {}",
+            highlights.education_highlight.trim()
+        ));
+    }
+    if !highlights.field_experience.trim().is_empty() {
+        lines.push(format!(
+            "Expérience terrain TI : {}",
+            highlights.field_experience.trim()
+        ));
+    }
+    if !highlights.personal_projects.is_empty() {
+        lines.push(format!(
+            "Projets personnels cybersécurité & IA : {}",
+            highlights
+                .personal_projects
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ; ")
+        ));
+    }
+    if !highlights.target_roles.is_empty() {
+        lines.push(format!(
+            "Postes visés : {}",
+            highlights
+                .target_roles
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !highlights.availability.trim().is_empty() {
+        lines.push(format!(
+            "Disponibilité : {}",
+            highlights.availability.trim()
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Charge les directives de `rx-node/skills/outreach-email/SKILL.md` (ou repli intégré si absent).
@@ -363,25 +435,42 @@ pub fn build_signature_block(id: &CandidateIdentity) -> String {
     lines.join("\n")
 }
 
-/// Génère un brouillon de candidature spontanée vérifié (Zéro AI Slop) via `ollama_client`.
+/// Génère un brouillon de candidature spontanée vérifié (Zéro AI Slop) via `ollama_client`,
+/// ancré dans `cv_master.json`, le fichier optionnel `profile_highlights.json` et le contexte
+/// réel de l'entreprise (`prospect.company_context`), en FR ou EN selon `prospect.language`.
 pub async fn draft_outreach_email(
     workspace_dir: &Path,
     prospect: &Prospect,
 ) -> Result<OutreachDraft, String> {
     let master = load_candidate_master(workspace_dir)?;
+    let highlights_block = load_profile_highlights(workspace_dir)
+        .map(|h| format_highlights_block(&h))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
     let skill_rules = load_outreach_skill_rules(workspace_dir);
     let facts = summarize_master_facts(&master);
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
 
-    let lang_label = if prospect.language.eq_ignore_ascii_case("en") {
-        "anglais"
+    let is_en = prospect.language.eq_ignore_ascii_case("en");
+    let lang_label = if is_en { "anglais" } else { "français" };
+    let angle_guidance = if is_en {
+        "Write in natural, concise Canadian/North American professional English. \
+         Anchor the opening in the target company's actual activity/IT context (without flattery), \
+         highlight that the candidate is finishing a Cybersecurity bachelor's degree (< 1 year left), \
+         mention concrete personal cybersecurity & AI engineering projects plus hands-on IT support / \
+         Active Directory / Entra ID / L1 incident experience, and close with a simple, direct call to action."
     } else {
-        "français"
+        "Rédige en français professionnel naturel (Québec/Canada), sobre et direct. \
+         Ancre l'accroche dans l'activité réelle et le contexte TI/cybersécurité de l'entreprise (sans flatterie), \
+         mets factuellement de l'avant la fin imminente du baccalauréat en cybersécurité (< 1 an), \
+         les projets personnels concrets en cybersécurité et IA ainsi que l'expérience terrain en soutien TI / \
+         Active Directory / Entra ID / premier niveau d'incidents, et termine par une proposition d'échange simple."
     };
 
     let sys_prompt = format!(
         "Tu rédiges un courriel de candidature spontanée professionnel, sobre, naturel et factuel en {lang_label}.\n\
         HIÉRARCHIE : 1. Sécurité et honnêteté factuelle > 2. Format JSON strict > 3. Style sobre sans AI slop.\n\
+        ANGLE RÉDACTIONNEL :\n{angle_guidance}\n\
         CONTRAINTES NON NÉGOCIABLES :\n\
         - Date du jour : {today}. Utilise le PASSÉ pour toute expérience terminée avant cette date.\n\
         - Corps (`body`) strictement entre {MIN_BODY_WORDS} et {MAX_BODY_WORDS} mots (hors signature — NE METS PAS de bloc signature à la fin, la signature est ajoutée séparément).\n\
@@ -393,16 +482,38 @@ pub async fn draft_outreach_email(
         Réponds UNIQUEMENT par un objet JSON valide : {{\"subject\": \"...\", \"body\": \"...\"}}."
     );
 
+    let company_context_display = if prospect.company_context.trim().is_empty() {
+        format!("{} — secteur {}", prospect.company, prospect.sector)
+    } else {
+        prospect.company_context.trim().to_string()
+    };
+
+    let highlights_section = if highlights_block.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n=== POINTS FORTS VÉRIFIÉS (profile_highlights.json) ===\n{}",
+            highlights_block
+        )
+    };
+
     let cfg = OllamaConfig::from_env();
     let opts = ChatRequestOptions::structured_reasoning(cfg.num_ctx, ThinkLevel::Medium);
     let mut feedback = String::new();
 
     for attempt in 1..=2 {
         let user_prompt = format!(
-            "=== FAITS VÉRIFIÉS DU CANDIDAT (cv_master.json) ===\n{}\n\n\
-            === ENTREPRISE CIBLE ===\nEntreprise : {}\nDomaine : {}\nSecteur : {}\nLangue cible : {}\n{}\n\n\
+            "=== FAITS VÉRIFIÉS DU CANDIDAT (cv_master.json) ===\n{}{}\n\n\
+            === ENTREPRISE CIBLE ===\nEntreprise : {}\nDomaine : {}\nSecteur : {}\nContexte réel extrait du site : {}\nLangue cible : {}\n{}\n\n\
             Produis uniquement l'objet JSON {{\"subject\": \"...\", \"body\": \"...\"}} (le corps doit faire entre 95 et 145 mots, sobre et direct, sans signature finale).",
-            facts, prospect.company, prospect.domain, prospect.sector, lang_label, feedback
+            facts,
+            highlights_section,
+            prospect.company,
+            prospect.domain,
+            prospect.sector,
+            company_context_display,
+            lang_label,
+            feedback
         );
 
         let messages = vec![
@@ -505,5 +616,20 @@ mod tests {
         let short_errs =
             verify_outreach_draft("Candidature SOC", "Bonjour, voici mon CV.").unwrap_err();
         assert!(short_errs.iter().any(|e| e.contains("hors plage")));
+    }
+
+    #[test]
+    fn profile_highlights_formatter_includes_graduation_projects_and_field_experience() {
+        let h = ProfileHighlights {
+            education_highlight: "Baccalauréat cybersécurité (fin < 1 an)".to_string(),
+            personal_projects: vec!["Orchestrateur multi-agents local en Rust".to_string()],
+            field_experience: "Soutien TI, Active Directory / Entra ID".to_string(),
+            target_roles: vec!["Analyste SOC junior".to_string()],
+            availability: "Grand Montréal".to_string(),
+        };
+        let block = format_highlights_block(&h);
+        assert!(block.contains("fin < 1 an"));
+        assert!(block.contains("Orchestrateur multi-agents local en Rust"));
+        assert!(block.contains("Active Directory / Entra ID"));
     }
 }

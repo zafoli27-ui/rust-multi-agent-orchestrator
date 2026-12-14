@@ -22,6 +22,7 @@ job_agent/contexte/*
 job_agent/memoire/
 job_agent/output/
 spontaneous_mail_agent/data/
+spontaneous_mail_agent/profile_highlights.json
 **/output/*.pdf
 *.pdf
 *.docx
