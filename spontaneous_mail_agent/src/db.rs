@@ -30,7 +30,8 @@ pub const MIN_DAILY_LIMIT: i32 = 1;
 pub const MAX_DAILY_LIMIT: i32 = 30;
 
 const PROSPECT_SELECT_COLS: &str = "id, company, domain, email, sector, language, source, status, \
-                                    subject, body, careers_url, company_context, created_at, sent_at";
+                                    subject, body, careers_url, company_context, recruiter_name, \
+                                    source_url, created_at, sent_at";
 
 #[derive(Debug, Clone)]
 pub struct Prospect {
@@ -46,10 +47,28 @@ pub struct Prospect {
     pub body: String,
     pub careers_url: String,
     pub company_context: String,
+    pub recruiter_name: String,
+    pub source_url: String,
     #[allow(dead_code)]
     pub created_at: String,
     #[allow(dead_code)]
     pub sent_at: Option<String>,
+}
+
+/// Données d'insertion structurées pour un nouveau prospect (évite les signatures à 11 paramètres).
+#[derive(Debug, Clone)]
+pub struct NewProspect<'a> {
+    pub company: &'a str,
+    pub domain: &'a str,
+    pub email: &'a str,
+    pub sector: &'a str,
+    pub language: &'a str,
+    pub source: &'a str,
+    pub status: &'a str,
+    pub careers_url: &'a str,
+    pub company_context: &'a str,
+    pub recruiter_name: &'a str,
+    pub source_url: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +154,8 @@ impl SpontaneousDb {
                 body TEXT NOT NULL DEFAULT '',
                 careers_url TEXT NOT NULL DEFAULT '',
                 company_context TEXT NOT NULL DEFAULT '',
+                recruiter_name TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 sent_at TEXT
             );
@@ -185,6 +206,18 @@ impl SpontaneousDb {
         if !existing.contains("company_context") {
             conn.execute(
                 "ALTER TABLE prospects ADD COLUMN company_context TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !existing.contains("recruiter_name") {
+            conn.execute(
+                "ALTER TABLE prospects ADD COLUMN recruiter_name TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !existing.contains("source_url") {
+            conn.execute(
+                "ALTER TABLE prospects ADD COLUMN source_url TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -366,8 +399,81 @@ impl SpontaneousDb {
         Ok(rows)
     }
 
-    /// Insère un nouveau prospect avec tous ses champs (`careers_url`, `company_context`, `status`).
-    /// Retourne `Ok(Some(id))` si inséré, `Ok(None)` si le domaine existait déjà.
+    /// Retourne l'ensemble de toutes les adresses courriel non vides déjà présentes en base.
+    pub fn list_existing_emails(&self) -> Result<HashSet<String>, rusqlite::Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT email FROM prospects WHERE TRIM(email) != ''")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .map(|e| e.trim().to_lowercase())
+            .collect();
+        Ok(rows)
+    }
+
+    /// Vérifie si une adresse courriel existe déjà dans `prospects`.
+    pub fn email_exists(&self, email: &str) -> Result<bool, rusqlite::Error> {
+        let norm = email.trim().to_lowercase();
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM prospects WHERE LOWER(TRIM(email)) = ?1",
+                params![norm],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Insère un nouveau prospect complet (incluant `recruiter_name` et `source_url`) avec
+    /// déduplication stricte par `email` ET `domain`.
+    pub fn insert_prospect_detailed(
+        &self,
+        input: &NewProspect<'_>,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        let norm_domain = normalize_domain(input.domain);
+        let norm_email = input.email.trim().to_lowercase();
+        if !norm_email.is_empty() && self.email_exists(&norm_email)? {
+            return Ok(None);
+        }
+        let lang = if input.language.eq_ignore_ascii_case("en") {
+            "en"
+        } else {
+            "fr"
+        };
+        let now = Utc::now().to_rfc3339();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO prospects (
+                company, domain, email, sector, language, source, status,
+                subject, body, careers_url, company_context, recruiter_name, source_url, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', ?8, ?9, ?10, ?11, ?12)",
+            params![
+                input.company.trim(),
+                norm_domain,
+                norm_email,
+                input.sector.trim(),
+                lang,
+                input.source.trim(),
+                input.status,
+                input.careers_url.trim(),
+                input.company_context.trim(),
+                input.recruiter_name.trim(),
+                input.source_url.trim(),
+                now
+            ],
+        )?;
+        if inserted == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.conn.last_insert_rowid()))
+    }
+
+    /// Insère un nouveau prospect avec ses champs standard (`careers_url`, `company_context`, `status`).
+    /// Retourne `Ok(Some(id))` si inséré, `Ok(None)` si le domaine ou l'email existait déjà.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_prospect_full(
         &self,
@@ -381,35 +487,19 @@ impl SpontaneousDb {
         careers_url: &str,
         company_context: &str,
     ) -> Result<Option<i64>, rusqlite::Error> {
-        let norm_domain = normalize_domain(domain);
-        let lang = if language.eq_ignore_ascii_case("en") {
-            "en"
-        } else {
-            "fr"
-        };
-        let now = Utc::now().to_rfc3339();
-        let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO prospects (
-                company, domain, email, sector, language, source, status,
-                subject, body, careers_url, company_context, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', ?8, ?9, ?10)",
-            params![
-                company.trim(),
-                norm_domain,
-                email.trim().to_lowercase(),
-                sector.trim(),
-                lang,
-                source.trim(),
-                status,
-                careers_url.trim(),
-                company_context.trim(),
-                now
-            ],
-        )?;
-        if inserted == 0 {
-            return Ok(None);
-        }
-        Ok(Some(self.conn.last_insert_rowid()))
+        self.insert_prospect_detailed(&NewProspect {
+            company,
+            domain,
+            email,
+            sector,
+            language,
+            source,
+            status,
+            careers_url,
+            company_context,
+            recruiter_name: "",
+            source_url: "",
+        })
     }
 
     /// Insère un nouveau prospect standard (`status = discovered`).
@@ -475,8 +565,10 @@ impl SpontaneousDb {
             body: row.get(9)?,
             careers_url: row.get(10)?,
             company_context: row.get(11)?,
-            created_at: row.get(12)?,
-            sent_at: row.get(13)?,
+            recruiter_name: row.get(12)?,
+            source_url: row.get(13)?,
+            created_at: row.get(14)?,
+            sent_at: row.get(15)?,
         })
     }
 
@@ -886,6 +978,89 @@ mod tests {
         assert_eq!(stats.approved, 1);
         assert_eq!(stats.sent, 1);
         assert_eq!(db.list_existing_domains().unwrap().len(), 3);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_migration_adds_recruiter_name_and_source_url_and_deduplicates_email() {
+        let dir = temp_agent_dir("migrate_recruiter");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("spontaneous.db");
+
+        // Simule une ancienne base SQLite sans `recruiter_name` ni `source_url`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE prospects (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company TEXT NOT NULL,
+                    domain TEXT NOT NULL UNIQUE,
+                    email TEXT NOT NULL,
+                    sector TEXT NOT NULL,
+                    language TEXT NOT NULL DEFAULT 'fr',
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'discovered',
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    sent_at TEXT
+                );",
+            )
+            .unwrap();
+        }
+
+        // L'ouverture via SpontaneousDb::open doit migrer les colonnes automatiquement
+        let db = SpontaneousDb::open(&dir).expect("open & migrate legacy db");
+        let id = db
+            .insert_prospect_detailed(&NewProspect {
+                company: "NordSecure",
+                domain: "nordsecure.ca",
+                email: "marc.tremblay@nordsecure.ca",
+                sector: "Cybersécurité",
+                language: "fr",
+                source: "linkedin_post",
+                status: STATUS_DISCOVERED,
+                careers_url: "",
+                company_context: "Poste analyste SOC junior à Montréal.",
+                recruiter_name: "Marc Tremblay",
+                source_url: "https://www.linkedin.com/posts/marc-tremblay_soc-montreal-activity-123",
+            })
+            .unwrap()
+            .expect("insert linkedin prospect");
+
+        let loaded = db.get_prospect(id).unwrap().unwrap();
+        assert_eq!(loaded.recruiter_name, "Marc Tremblay");
+        assert_eq!(
+            loaded.source_url,
+            "https://www.linkedin.com/posts/marc-tremblay_soc-montreal-activity-123"
+        );
+        assert_eq!(loaded.source, "linkedin_post");
+
+        // Déduplication par courriel même si un autre sous-domaine est soumis
+        let dup_email = db
+            .insert_prospect_detailed(&NewProspect {
+                company: "NordSecure Alt",
+                domain: "autre-domaine.ca",
+                email: "MARC.TREMBLAY@nordsecure.ca",
+                sector: "Cybersécurité",
+                language: "fr",
+                source: "linkedin_post",
+                status: STATUS_DISCOVERED,
+                careers_url: "",
+                company_context: "Doublon email",
+                recruiter_name: "Marc",
+                source_url: "https://www.linkedin.com/posts/dup",
+            })
+            .unwrap();
+        assert!(dup_email.is_none());
+        assert!(
+            db.list_existing_emails()
+                .unwrap()
+                .contains("marc.tremblay@nordsecure.ca")
+        );
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

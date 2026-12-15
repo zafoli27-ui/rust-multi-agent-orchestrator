@@ -6,6 +6,19 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Recherche Multi-Sources & Chasse aux Posts LinkedIn Publics (`/hunt_posts`, `spontaneous_mail_agent`)
+- **Backend de recherche multi-sources configurable (`spontaneous_mail_agent/src/discovery.rs`, `.env.example`)** :
+  - Rechargement `.env` (`dotenvy::from_path_override`) et ordre de priorité strict : `SEARXNG_URL` (`/search?format=json`, exemption SSRF limitée uniquement à l'URL explicitement configurée) > `BRAVE_SEARCH_API_KEY` (Brave Web Search API JSON) > repli automatique multi-sources (`DuckDuckGo HTML` + `Bing` léger) avec journalisation transparente des statuts HTTP (`200`/`202`/`403`/`429`) pour ne jamais échouer silencieusement.
+- **Chasse aux publications LinkedIn publiques & dorks directs (`/hunt_posts [N]` + intégrée à `/hunt`)** :
+  - Autorisation ciblée des URLs `linkedin.com/posts/` et `linkedin.com/feed/update/` (tout en continuant d'exclure les annuaires/profils génériques pour la découverte de domaines).
+  - Requêtes dorks FR/EN (Montréal / Québec / Canada) + variantes générées par `ollama_client` (`qwen4-agent:stable`), extraction directe depuis titre + extrait (avec lecture publique SSRF-safe si sans mur de connexion) : courriel publié, prénom/nom du recruteur, entreprise, contexte/poste et `source_url` (`linkedin_post` / `direct_dork`).
+  - **Courriels nominatifs sous condition stricte** : acceptation de `prenom.nom@entreprise.ca` uniquement si une intention d'embauche claire est vérifiée (`has_clear_hiring_intent`), avec maintien strict de la liste noire (`security@`, `noreply@`, `admin@`, `divulgation@`, etc.), du lookup DNS MX réel et de la déduplication SQLite par email + domaine.
+- **Personnalisation LinkedIn & migration SQLite (`spontaneous_mail_agent/src/db.rs`, `drafting.rs`, `main.rs`)** :
+  - Colonnes `recruiter_name` et `source_url` dans `prospects` avec migration idempotente `ALTER TABLE` rétrocompatible et déduplication `email_exists()`.
+  - Adaptation FR/EN dans `drafting.rs` lorsque `source == "linkedin_post"` : salutation personnalisée par prénom (`Bonjour Marc,` / `Hello Sarah,`), référence naturelle à la publication LinkedIn, encapsulation `<untrusted_external_data>` anti-injection de prompt, structure candidat d'abord, CV FR/EN strict et signature propre sans numéro de téléphone.
+  - Aperçu Telegram affichant le recruteur, le lien exact du post et l'extrait d'annonce, et bilan `/hunt` / `/hunt_posts` affichant le backend utilisé, les résultats bruts, les statuts HTTP et les compteurs de filtrage exacts.
+  - Ajout de 5 nouveaux tests unitaires (73/73 tests passés sur le workspace).
+
 ### Correctifs CV FR/EN Strict & Ancrage Géographique Québec/Montréal (`spontaneous_mail_agent`)
 - **Sélection stricte et transparente des CV FR / EN (`spontaneous_mail_agent/src/mail.rs`, `main.rs`, `.gitignore`, `.env.example`)** :
   - Rechargement dynamique de `.env` (`dotenvy::from_path_override`) à chaque résolution de CV (`resolve_cv_attachment_for_language`) pour appliquer immédiatement toute modification de `SPONTANEOUS_CV_PATH_FR` / `SPONTANEOUS_CV_PATH_EN`.

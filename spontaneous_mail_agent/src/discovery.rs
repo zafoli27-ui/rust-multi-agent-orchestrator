@@ -12,7 +12,9 @@ use reqwest::{Client, Url, header::LOCATION, redirect};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
+use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -202,6 +204,9 @@ pub struct DiscoveredProspect {
     pub mx_hosts: Vec<String>,
     pub careers_url: String,
     pub company_context: String,
+    pub recruiter_name: String,
+    pub source_url: String,
+    pub post_excerpt: String,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +227,16 @@ pub enum DomainInspectionOutcome {
     Skipped { domain: String, reason: String },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HuntFilterStats {
+    pub no_email_in_snippet: usize,
+    pub no_hiring_intent: usize,
+    pub blocked_email: usize,
+    pub duplicate: usize,
+    pub invalid_mx: usize,
+    pub off_topic_or_geo: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct HuntReport {
     pub sector: String,
@@ -229,6 +244,42 @@ pub struct HuntReport {
     pub ready: Vec<DiscoveredProspect>,
     pub portal_only: Vec<PortalOnlyProspect>,
     pub skipped: Vec<(String, String)>,
+    pub search_backend: String,
+    pub raw_search_hits: usize,
+    pub search_status_notes: Vec<String>,
+    pub filter_stats: HuntFilterStats,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    pub backend_used: String,
+    pub hits: Vec<SearchHit>,
+    pub status_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedPostLead {
+    pub company: String,
+    pub domain: String,
+    pub email: String,
+    pub recruiter_name: String,
+    pub language: String,
+    pub source: String,
+    pub source_url: String,
+    pub post_excerpt: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmQueryBatch {
+    #[serde(default)]
+    queries: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -678,6 +729,7 @@ fn is_ignored_discovery_domain(dom: &str) -> bool {
 
 /// Extrait les domaines d'entreprises depuis le HTML de DuckDuckGo (gère à la fois les
 /// liens encapsulés `uddg=https%3A%2F%2F...` et les URL directes `https://...`).
+#[allow(dead_code)]
 pub fn extract_domains_from_search_html(html: &str, max_domains: usize) -> Vec<String> {
     static RE_UDDG: OnceLock<Regex> = OnceLock::new();
     static RE_URL: OnceLock<Regex> = OnceLock::new();
@@ -1693,6 +1745,9 @@ pub async fn inspect_company_domain_with_options(
             mx_hosts,
             careers_url,
             company_context,
+            recruiter_name: String::new(),
+            source_url: String::new(),
+            post_excerpt: String::new(),
         });
     }
 
@@ -1782,6 +1837,9 @@ pub async fn resolve_manual_prospect(
             mx_hosts,
             careers_url: String::new(),
             company_context: context,
+            recruiter_name: String::new(),
+            source_url: String::new(),
+            post_excerpt: String::new(),
         }));
     }
 
@@ -1806,24 +1864,32 @@ pub async fn resolve_manual_prospect(
     Ok(outcome)
 }
 
-/// Prospection assistée `/discover <mots_cles>` : décode les résultats DuckDuckGo (`uddg=` + URL
-/// directes), filtre les annuaires/réseaux sociaux, effectue la fouille approfondie SSRF-safe
-/// de chaque entreprise et retourne un `HuntReport` (prêts avec courriel + `portal_only` + stats).
-pub async fn discover_prospects(
-    keywords: &str,
-    existing_domains: &HashSet<String>,
-    max_results: usize,
-) -> Result<HuntReport, String> {
-    let q = keywords.trim();
-    if q.is_empty() {
-        return Err("Usage : /discover <mots_cles> (ex. /discover MSSP SOC Montreal)".to_string());
+/// Recharge `.env` (`from_path_override`) avant d'interroger `SEARXNG_URL` / `BRAVE_SEARCH_API_KEY`.
+fn reload_search_env(workspace_dir: &Path) {
+    let candidates = [
+        workspace_dir.join(".env"),
+        PathBuf::from(".env"),
+        PathBuf::from("C:/Agents/.env"),
+        PathBuf::from("../.env"),
+    ];
+    for path in candidates {
+        if path.exists() && dotenvy::from_path_override(&path).is_ok() {
+            return;
+        }
     }
+}
 
-    let client = build_safe_http_client()?;
-    let encoded_q: String = q
-        .bytes()
+/// Indique si une URL correspond à une publication LinkedIn publique (`/posts/` ou `/feed/update/`).
+pub fn is_linkedin_post_url(url: &str) -> bool {
+    let low = url.trim().to_lowercase();
+    (low.contains("linkedin.com/posts/") || low.contains("linkedin.com/feed/update/"))
+        && (low.starts_with("https://") || low.starts_with("http://"))
+}
+
+fn url_encode_query(q: &str) -> String {
+    q.bytes()
         .map(|b| {
-            if b.is_ascii_alphanumeric() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
                 (b as char).to_string()
             } else if b == b' ' {
                 "+".to_string()
@@ -1831,34 +1897,853 @@ pub async fn discover_prospects(
                 format!("%{:02X}", b)
             }
         })
+        .collect()
+}
+
+/// Neutralise les balises d'injection de prompt et nettoie un texte externe avant extraction/LLM.
+fn neutralize_untrusted_text(raw: &str) -> String {
+    static RE_DELIM: OnceLock<Regex> = OnceLock::new();
+    let re = RE_DELIM.get_or_init(|| {
+        Regex::new(r"(?i)<\s*/?\s*(?:untrusted_external_data|offre_externe_non_fiable)\s*>")
+            .expect("regex delim")
+    });
+    let decoded = decode_html_entities(raw);
+    let cleaned = re.replace_all(&decoded, "[BALISE_NEUTRALISEE]");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Parse les résultats structurés (`title`, `url`, `snippet`) depuis le HTML de DuckDuckGo.
+pub fn parse_ddg_html_hits(html: &str, max_hits: usize) -> Vec<SearchHit> {
+    static RE_LINK: OnceLock<Regex> = OnceLock::new();
+    static RE_SNIP: OnceLock<Regex> = OnceLock::new();
+    let re_link = RE_LINK.get_or_init(|| {
+        Regex::new(r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#)
+            .expect("regex ddg link")
+    });
+    let re_snip = RE_SNIP.get_or_init(|| {
+        Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#)
+            .expect("regex ddg snip")
+    });
+
+    let snippets: Vec<String> = re_snip
+        .captures_iter(html)
+        .map(|c| strip_html_to_visible_text(c.get(1).map(|m| m.as_str()).unwrap_or("")))
         .collect();
 
-    let queries = [
-        format!(
-            "https://html.duckduckgo.com/html/?q={}+carrieres+OR+careers+OR+contact",
-            encoded_q
-        ),
-        format!(
-            "https://html.duckduckgo.com/html/?q={}+quebec+OR+montreal",
-            encoded_q
-        ),
-    ];
+    let mut hits = Vec::new();
+    let mut seen_urls = HashSet::new();
 
-    let mut candidate_domains: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = existing_domains.clone();
+    for (idx, cap) in re_link.captures_iter(html).enumerate() {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let raw_href = decode_html_entities(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+        let resolved_url = if let Some(pos) = raw_href.find("uddg=") {
+            let enc = raw_href[pos + 5..].split('&').next().unwrap_or("");
+            percent_decode_url(enc)
+        } else if raw_href.starts_with("//") {
+            format!("https:{}", raw_href)
+        } else {
+            raw_href
+        };
+        if !resolved_url.starts_with("http://") && !resolved_url.starts_with("https://") {
+            continue;
+        }
+        if !seen_urls.insert(resolved_url.clone()) {
+            continue;
+        }
+        let title = strip_html_to_visible_text(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
+        let snippet = snippets.get(idx).cloned().unwrap_or_default();
+        hits.push(SearchHit {
+            title,
+            url: resolved_url,
+            snippet,
+        });
+    }
+    hits
+}
 
-    for search_url in queries {
-        if let Ok((_url, html)) = fetch_public_page_ssrf_safe(&client, &search_url).await {
-            for dom in extract_domains_from_search_html(&html, 16) {
-                if seen.insert(dom.clone()) {
-                    candidate_domains.push(dom);
+/// Parse les résultats structurés (`title`, `url`, `snippet`) depuis le HTML léger de Bing.
+pub fn parse_bing_html_hits(html: &str, max_hits: usize) -> Vec<SearchHit> {
+    static RE_ALGO: OnceLock<Regex> = OnceLock::new();
+    static RE_H2_A: OnceLock<Regex> = OnceLock::new();
+    static RE_P: OnceLock<Regex> = OnceLock::new();
+    let re_algo = RE_ALGO.get_or_init(|| {
+        Regex::new(r#"(?is)<li\b[^>]*class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>"#)
+            .expect("regex bing algo")
+    });
+    let re_h2_a = RE_H2_A.get_or_init(|| {
+        Regex::new(r#"(?is)<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#)
+            .expect("regex bing h2")
+    });
+    let re_p = RE_P.get_or_init(|| Regex::new(r#"(?is)<p[^>]*>(.*?)</p>"#).expect("regex bing p"));
+
+    let mut hits = Vec::new();
+    let mut seen_urls = HashSet::new();
+
+    for cap in re_algo.captures_iter(html) {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let block = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let Some(link_cap) = re_h2_a.captures(block) else {
+            continue;
+        };
+        let url = decode_html_entities(link_cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        if !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        let title = strip_html_to_visible_text(link_cap.get(2).map(|m| m.as_str()).unwrap_or(""));
+        let snippet = re_p
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_to_visible_text(m.as_str()))
+            .unwrap_or_default();
+        hits.push(SearchHit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    hits
+}
+
+/// Backend prioritaire : SearXNG JSON (`SEARXNG_URL/search?q=...&format=json`).
+///
+/// L'exemption SSRF s'applique UNIQUEMENT à l'URL explicitement configurée dans `SEARXNG_URL`.
+async fn search_via_searxng(
+    client: &Client,
+    base_url: &str,
+    query: &str,
+    max_hits: usize,
+) -> Result<(Vec<SearchHit>, String), String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|_| "SEARXNG_URL invalide".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("SEARXNG_URL doit utiliser http:// ou https://".to_string());
+    }
+    let endpoint = format!(
+        "{}/search?q={}&format=json&language=auto",
+        trimmed,
+        url_encode_query(query)
+    );
+    let resp = client
+        .get(&endpoint)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("SearXNG erreur réseau ({})", sanitize_http_err(&e)))?;
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(format!("SearXNG HTTP {}", code));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "SearXNG JSON illisible".to_string())?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val["results"].as_array() {
+        for item in arr.iter().take(max_hits) {
+            let url = item["url"].as_str().unwrap_or("").trim().to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let title = neutralize_untrusted_text(item["title"].as_str().unwrap_or(""));
+            let snippet = neutralize_untrusted_text(item["content"].as_str().unwrap_or(""));
+            hits.push(SearchHit {
+                title,
+                url,
+                snippet,
+            });
+        }
+    }
+    let note = format!("SearXNG HTTP {} ({} résultat(s))", code, hits.len());
+    Ok((hits, note))
+}
+
+/// 2. Backend secondaire : Brave Web Search API (`BRAVE_SEARCH_API_KEY`).
+async fn search_via_brave(
+    client: &Client,
+    api_key: &str,
+    query: &str,
+    max_hits: usize,
+) -> Result<(Vec<SearchHit>, String), String> {
+    let count = max_hits.clamp(1, 20);
+    let endpoint = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count={}",
+        url_encode_query(query),
+        count
+    );
+    let resp = client
+        .get(&endpoint)
+        .header("Accept", "application/json")
+        .header("X-Subscription-Token", api_key.trim())
+        .send()
+        .await
+        .map_err(|e| format!("Brave erreur réseau ({})", sanitize_http_err(&e)))?;
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(format!("Brave HTTP {}", code));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "Brave JSON illisible".to_string())?;
+    let mut hits = Vec::new();
+    if let Some(arr) = val["web"]["results"].as_array() {
+        for item in arr.iter().take(max_hits) {
+            let url = item["url"].as_str().unwrap_or("").trim().to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let title = neutralize_untrusted_text(item["title"].as_str().unwrap_or(""));
+            let snippet = neutralize_untrusted_text(item["description"].as_str().unwrap_or(""));
+            hits.push(SearchHit {
+                title,
+                url,
+                snippet,
+            });
+        }
+    }
+    let note = format!("Brave HTTP {} ({} résultat(s))", code, hits.len());
+    Ok((hits, note))
+}
+
+/// Effectue une requête HTTP SSRF-safe en retournant le statut HTTP exact même en cas de 202/403/429.
+async fn fetch_search_engine_page_with_status(
+    client: &Client,
+    url_str: &str,
+) -> Result<(u16, String), String> {
+    let parsed = Url::parse(url_str).map_err(|_| "URL moteur de recherche invalide".to_string())?;
+    verify_url_dns_ssrf_safe(&parsed).await?;
+    let mut resp = client
+        .get(parsed)
+        .header("Accept-Language", "fr-CA,fr;q=0.9,en-CA;q=0.8,en;q=0.7")
+        .send()
+        .await
+        .map_err(|e| sanitize_http_err(&e))?;
+    let code = resp.status().as_u16();
+    let mut buf = Vec::with_capacity(32 * 1024);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| sanitize_http_err(&e))? {
+        let rem = MAX_HTTP_BODY_BYTES.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    }
+    Ok((code, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Client de recherche multi-sources configurable via `.env` (ordre de priorité strict) :
+/// 1. `SEARXNG_URL` (`/search?format=json`)
+/// 2. `BRAVE_SEARCH_API_KEY` (Brave Web Search API JSON)
+/// 3. Repli automatique multi-sources (DuckDuckGo HTML + Bing web léger) avec journalisation
+///    exacte des codes HTTP (`202`/`403`/`429`) pour ne jamais échouer silencieusement.
+pub async fn search_web_multi_source(
+    workspace_dir: &Path,
+    query: &str,
+    max_hits: usize,
+) -> SearchOutcome {
+    reload_search_env(workspace_dir);
+    let mut outcome = SearchOutcome::default();
+    let client = match build_safe_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            outcome.backend_used = "erreur".to_string();
+            outcome.status_notes.push(e);
+            return outcome;
+        }
+    };
+
+    // 1. SearXNG (prioritaire si configuré dans .env)
+    if let Ok(searx_url) = env::var("SEARXNG_URL")
+        && !searx_url.trim().is_empty()
+    {
+        match search_via_searxng(&client, &searx_url, query, max_hits).await {
+            Ok((hits, note)) => {
+                outcome.status_notes.push(note);
+                if !hits.is_empty() {
+                    outcome.backend_used = "SearXNG".to_string();
+                    outcome.hits = hits;
+                    return outcome;
+                }
+            }
+            Err(e) => {
+                outcome.status_notes.push(e);
+            }
+        }
+    }
+
+    // 2. Brave Search API (si BRAVE_SEARCH_API_KEY est configurée)
+    if let Ok(brave_key) = env::var("BRAVE_SEARCH_API_KEY")
+        && !brave_key.trim().is_empty()
+    {
+        match search_via_brave(&client, &brave_key, query, max_hits).await {
+            Ok((hits, note)) => {
+                outcome.status_notes.push(note);
+                if !hits.is_empty() {
+                    outcome.backend_used = "Brave".to_string();
+                    outcome.hits = hits;
+                    return outcome;
+                }
+            }
+            Err(e) => {
+                outcome.status_notes.push(e);
+            }
+        }
+    }
+
+    // 3. Repli automatique multi-sources : DuckDuckGo HTML + Bing web léger
+    let mut seen_urls = HashSet::new();
+    let mut used_backends: Vec<&str> = Vec::new();
+
+    let ddg_url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        url_encode_query(query)
+    );
+    match fetch_search_engine_page_with_status(&client, &ddg_url).await {
+        Ok((200, html)) => {
+            let parsed = parse_ddg_html_hits(&html, max_hits);
+            outcome
+                .status_notes
+                .push(format!("DDG HTTP 200 ({} résultat(s))", parsed.len()));
+            if !parsed.is_empty() {
+                used_backends.push("DDG");
+                for h in parsed {
+                    if seen_urls.insert(h.url.clone()) {
+                        outcome.hits.push(h);
+                    }
                 }
             }
         }
-        if candidate_domains.len() >= 15 {
-            break;
+        Ok((code, _)) => {
+            outcome
+                .status_notes
+                .push(format!("DDG HTTP {} (anti-bot/rate-limit probable)", code));
+        }
+        Err(e) => {
+            outcome.status_notes.push(format!("DDG erreur ({})", e));
         }
     }
+
+    if outcome.hits.len() < max_hits {
+        let bing_url = format!(
+            "https://www.bing.com/search?q={}&setlang=fr",
+            url_encode_query(query)
+        );
+        match fetch_search_engine_page_with_status(&client, &bing_url).await {
+            Ok((200, html)) => {
+                let parsed = parse_bing_html_hits(&html, max_hits - outcome.hits.len());
+                outcome
+                    .status_notes
+                    .push(format!("Bing HTTP 200 ({} résultat(s))", parsed.len()));
+                if !parsed.is_empty() {
+                    used_backends.push("Bing");
+                    for h in parsed {
+                        if seen_urls.insert(h.url.clone()) {
+                            outcome.hits.push(h);
+                        }
+                    }
+                }
+            }
+            Ok((code, _)) => {
+                outcome.status_notes.push(format!("Bing HTTP {}", code));
+            }
+            Err(e) => {
+                outcome.status_notes.push(format!("Bing erreur ({})", e));
+            }
+        }
+    }
+
+    outcome.backend_used = if used_backends.is_empty() {
+        "DDG/Bing (0 résultat)".to_string()
+    } else {
+        used_backends.join("+")
+    };
+    outcome
+}
+
+/// Vérifie la présence d'une intention d'embauche claire + pertinence cybersécurité/TI dans
+/// un extrait de post LinkedIn ou une page d'offre (condition obligatoire pour accepter un courriel nominatif).
+pub fn has_clear_hiring_intent(text: &str) -> bool {
+    let low = neutralize_untrusted_text(text).to_lowercase();
+    const HIRING_CUES: &[&str] = &[
+        "recrute",
+        "recrutement",
+        "recrutons",
+        "embauche",
+        "embauchons",
+        "nous cherchons",
+        "je cherche",
+        "on cherche",
+        "à la recherche",
+        "a la recherche",
+        "poste",
+        "postes",
+        "candidature",
+        "envoyez votre cv",
+        "envoyer votre cv",
+        "envoyez-moi",
+        "envoyer votre candidature",
+        "faites parvenir",
+        "cv à",
+        "cv a ",
+        "hiring",
+        "we're hiring",
+        "we are hiring",
+        "looking for",
+        "send your resume",
+        "send your cv",
+        "email your resume",
+        "send me your",
+        "apply",
+        "open role",
+        "open position",
+        "job opening",
+        "stage",
+        "opportunité",
+        "opportunity",
+        "rejoignez",
+        "join our team",
+    ];
+    const DOMAIN_CUES: &[&str] = &[
+        "cybersécurité",
+        "cybersecurite",
+        "cybersecurity",
+        "sécurité",
+        "securite",
+        "security",
+        "soc",
+        "iam",
+        "siem",
+        "blue team",
+        "analyste",
+        "analyst",
+        "infosec",
+        "informatique",
+        "ti ",
+        " ti",
+        "it ",
+        "cloud",
+        "réseau",
+        "reseau",
+        "network",
+        "système",
+        "system",
+        "active directory",
+        "entra id",
+        "mssp",
+        "devops",
+        "devsecops",
+    ];
+
+    HIRING_CUES.iter().any(|c| low.contains(c)) && DOMAIN_CUES.iter().any(|d| low.contains(d))
+}
+
+fn capitalize_word(w: &str) -> String {
+    let mut chars = w.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase()),
+        None => String::new(),
+    }
+}
+
+/// Extrait un nom/prénom de recruteur plausible depuis le titre LinkedIn, l'URL `/posts/...` ou
+/// un courriel nominatif `prenom.nom@entreprise.ca` (retourne `""` pour une boîte générique RH).
+pub fn extract_recruiter_name(title: &str, url: &str, email: &str) -> String {
+    static RE_LI_AUTHOR: OnceLock<Regex> = OnceLock::new();
+    let re_li = RE_LI_AUTHOR.get_or_init(|| {
+        Regex::new(r"(?i)^([A-ZÀ-Ÿ][a-zà-ÿ'\-]{1,24}(?:\s+[A-ZÀ-Ÿ][a-zà-ÿ'\-]{1,24}){0,2})\s+(?:on LinkedIn|sur LinkedIn|posted on LinkedIn|a publié)")
+            .expect("regex li author")
+    });
+
+    let clean_title = neutralize_untrusted_text(title);
+    if let Some(cap) = re_li.captures(&clean_title) {
+        let candidate = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let low = candidate.to_lowercase();
+        if !candidate.is_empty()
+            && !matches!(low.as_str(), "linkedin" | "post" | "jobs" | "careers")
+        {
+            return candidate.to_string();
+        }
+    }
+
+    // Tentative via courriel nominatif `prenom.nom@entreprise.ca` (strictement non générique)
+    if let Some((local, _)) = email.split_once('@')
+        && !is_strict_hr_email(email)
+        && !is_generic_fallback_email(email)
+        && local.contains('.')
+    {
+        let parts: Vec<&str> = local
+            .split('.')
+            .filter(|p| p.len() >= 2 && p.chars().all(|c| c.is_ascii_alphabetic()))
+            .collect();
+        if parts.len() == 2 {
+            return format!(
+                "{} {}",
+                capitalize_word(parts[0]),
+                capitalize_word(parts[1])
+            );
+        }
+    }
+
+    // Repli léger via slug LinkedIn `/posts/prenom-nom_...`
+    if is_linkedin_post_url(url)
+        && let Some(pos) = url.to_lowercase().find("/posts/")
+    {
+        let slug = url[pos + 7..].split(['_', '?', '/']).next().unwrap_or("");
+        let parts: Vec<&str> = slug
+            .split('-')
+            .filter(|p| p.len() >= 2 && p.chars().all(|c| c.is_ascii_alphabetic()))
+            .take(2)
+            .collect();
+        if parts.len() == 2 {
+            let candidate = format!(
+                "{} {}",
+                capitalize_word(parts[0]),
+                capitalize_word(parts[1])
+            );
+            if !candidate.to_lowercase().contains("company") {
+                return candidate;
+            }
+        }
+    }
+
+    String::new()
+}
+
+fn is_free_webmail_domain(dom: &str) -> bool {
+    matches!(
+        dom,
+        "gmail.com"
+            | "googlemail.com"
+            | "outlook.com"
+            | "hotmail.com"
+            | "live.com"
+            | "yahoo.com"
+            | "yahoo.ca"
+            | "icloud.com"
+            | "proton.me"
+            | "protonmail.com"
+            | "example.com"
+            | "example.ca"
+            | "domain.com"
+    )
+}
+
+/// Extrait le meilleur courriel public d'un extrait de post de recrutement ou d'offre directe
+/// en appliquant la liste noire complète (`security@`, `noreply@`, `admin@`, `divulgation@`, etc.)
+/// et en autorisant les adresses nominatives (`prenom.nom@entreprise.ca`).
+pub fn extract_recruiter_lead_from_search_hit(
+    hit: &SearchHit,
+) -> Result<ExtractedPostLead, &'static str> {
+    static RE_MAIL: OnceLock<Regex> = OnceLock::new();
+    let re_mail = RE_MAIL.get_or_init(|| {
+        Regex::new(r"(?i)\b([a-z0-9._%+\-]{1,64}@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+)\b")
+            .expect("regex post mail")
+    });
+
+    let clean_title = neutralize_untrusted_text(&hit.title);
+    let clean_snippet = neutralize_untrusted_text(&hit.snippet);
+    let combined = format!("{} — {}", clean_title, clean_snippet);
+
+    let mut raw_emails = Vec::new();
+    for cap in re_mail.captures_iter(&combined) {
+        if let Some(m) = cap.get(1) {
+            raw_emails.push(m.as_str().to_string());
+        }
+    }
+    if raw_emails.is_empty() {
+        return Err("no_email_in_snippet");
+    }
+
+    // Filtre strictement contre la liste noire (`validate_email_address`)
+    let mut valid_candidates: Vec<(i32, String, String)> = Vec::new();
+    for raw in raw_emails {
+        let Ok((email, domain)) = validate_email_address(&raw) else {
+            continue;
+        };
+        if matches!(domain.as_str(), "example.com" | "example.ca" | "domain.com") {
+            continue;
+        }
+        let mut score = if is_free_webmail_domain(&domain) {
+            20
+        } else {
+            80
+        };
+        if is_strict_hr_email(&email) {
+            score += 20;
+        } else if !is_generic_fallback_email(&email) {
+            // Courriel nominatif direct d'un recruteur sur une annonce
+            score += 15;
+        }
+        valid_candidates.push((score, email, domain));
+    }
+
+    if valid_candidates.is_empty() {
+        return Err("blocked_email");
+    }
+
+    if !has_clear_hiring_intent(&combined) {
+        return Err("no_hiring_intent");
+    }
+
+    valid_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let (_score, email, domain) = valid_candidates.remove(0);
+
+    let recruiter_name = extract_recruiter_name(&clean_title, &hit.url, &email);
+    let company = if is_free_webmail_domain(&domain) {
+        clean_title
+            .split(['|', '-', '—', ':'])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Entreprise (annonce LinkedIn)")
+            .chars()
+            .take(50)
+            .collect()
+    } else {
+        company_name_from_domain(&domain)
+    };
+
+    let lang = detect_page_language(
+        &[format!("<html><body>{}</body></html>", combined)],
+        std::slice::from_ref(&hit.url),
+        &domain,
+    );
+    let source = if is_linkedin_post_url(&hit.url) {
+        "linkedin_post".to_string()
+    } else {
+        "direct_dork".to_string()
+    };
+
+    let mut excerpt: String = combined.chars().take(320).collect();
+    if combined.chars().count() > 320 {
+        excerpt.push('…');
+    }
+
+    Ok(ExtractedPostLead {
+        company,
+        domain,
+        email,
+        recruiter_name,
+        language: lang,
+        source,
+        source_url: hit.url.clone(),
+        post_excerpt: excerpt,
+    })
+}
+
+/// Génère 2 à 3 variantes de requêtes de recherche ciblées (LinkedIn posts + dorks directs FR/EN)
+/// via `ollama_client` (`qwen4-agent:stable` + repli local ROG), complétant les requêtes socles.
+async fn build_post_hunt_queries(sector_hint: Option<&str>) -> Vec<String> {
+    let mut queries = vec![
+        "site:linkedin.com/posts (\"cybersécurité\" OR \"cybersecurity\" OR \"SOC\" OR \"sécurité TI\") (\"Montréal\" OR \"Québec\" OR \"Montreal\") (\"@\" OR \"CV\" OR \"resume\")".to_string(),
+        "site:linkedin.com/posts (\"recrute\" OR \"embauche\" OR \"hiring\") (\"cybersécurité\" OR \"IAM\" OR \"analyste sécurité\" OR \"SOC\") (\"Montréal\" OR \"Québec\" OR \"Canada\") \"@\"".to_string(),
+        "(\"rh@\" OR \"recrutement@\" OR \"carrieres@\" OR \"talent@\" OR \"cv@\") (\"cybersécurité\" OR \"sécurité informatique\" OR \"services TI\") (\"Montréal\" OR \"Québec\")".to_string(),
+    ];
+
+    let sector_line = sector_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cybersécurité, SOC, IAM et sécurité TI (Montréal / Québec / Canada remote)");
+
+    let sys_prompt = "Tu génères des requêtes de recherche web concises (dorks) pour trouver des \
+        publications LinkedIn publiques (`site:linkedin.com/posts`) ou des pages d'offres de PME \
+        québécoises où un recruteur publie directement une adresse courriel pour recevoir des CV \
+        en cybersécurité / SOC / IAM / TI à Montréal, au Québec ou en télétravail au Canada. \
+        Réponds UNIQUEMENT en JSON valide : {\"queries\":[\"requete 1\",\"requete 2\"]}.";
+
+    let user_prompt = format!(
+        "Secteur / focus : {}\nPropose exactement 2 variantes originales (1 FR, 1 EN) différentes des requêtes de base, courtes et efficaces pour SearXNG/Brave.",
+        sector_line
+    );
+
+    let cfg = OllamaConfig::from_env();
+    let opts = ChatRequestOptions::structured_reasoning(cfg.num_ctx, ThinkLevel::Off);
+    let messages = vec![
+        json!({ "role": "system", "content": sys_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+
+    if let Ok(resp) = ollama_client::chat_with_fallback(&cfg, &messages, &opts).await
+        && let Some(json_slice) = strip_thinking_and_extract_json(&resp.content)
+        && let Ok(batch) = serde_json::from_str::<LlmQueryBatch>(json_slice)
+    {
+        for q in batch.queries.into_iter().take(2) {
+            let trimmed = q.trim();
+            if trimmed.len() >= 15
+                && trimmed.len() <= 240
+                && !queries.iter().any(|ex| ex.eq_ignore_ascii_case(trimmed))
+            {
+                queries.push(trimmed.to_string());
+            }
+        }
+    }
+
+    queries
+}
+
+/// Chasse dédiée aux publications LinkedIn publiques et dorks directs (`/hunt_posts [N]`),
+/// pilotée par le backend multi-sources (`SearXNG` -> `Brave` -> `DDG+Bing`) et `qwen4-agent:stable`.
+pub async fn run_posts_hunt_batch(
+    workspace_dir: &Path,
+    sector_hint: Option<&str>,
+    existing_domains: &HashSet<String>,
+    existing_emails: &HashSet<String>,
+    target_ready_count: usize,
+) -> HuntReport {
+    let target = target_ready_count.clamp(1, 12);
+    let sector_label = sector_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Posts LinkedIn & Dorks directs (Montréal / Québec)")
+        .to_string();
+
+    let queries = build_post_hunt_queries(sector_hint).await;
+    let client = build_safe_http_client().ok();
+
+    let mut report = HuntReport {
+        sector: sector_label.clone(),
+        analyzed: 0,
+        ready: Vec::new(),
+        portal_only: Vec::new(),
+        skipped: Vec::new(),
+        search_backend: String::new(),
+        raw_search_hits: 0,
+        search_status_notes: Vec::new(),
+        filter_stats: HuntFilterStats::default(),
+    };
+
+    let mut seen_domains = existing_domains.clone();
+    let mut seen_emails = existing_emails.clone();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut backends_seen: Vec<String> = Vec::new();
+
+    for query in queries {
+        if report.ready.len() >= target {
+            break;
+        }
+        let outcome = search_web_multi_source(workspace_dir, &query, 15).await;
+        if !outcome.backend_used.is_empty() && !backends_seen.contains(&outcome.backend_used) {
+            backends_seen.push(outcome.backend_used.clone());
+        }
+        for note in outcome.status_notes {
+            if report.search_status_notes.len() < 8 && !report.search_status_notes.contains(&note) {
+                report.search_status_notes.push(note);
+            }
+        }
+        report.raw_search_hits += outcome.hits.len();
+
+        for mut hit in outcome.hits {
+            if report.ready.len() >= target {
+                break;
+            }
+            if !seen_urls.insert(hit.url.clone()) {
+                continue;
+            }
+            report.analyzed += 1;
+
+            // Tente d'abord l'extraction directement sur titre + extrait (rapide et résistant aux login walls)
+            let mut extracted = extract_recruiter_lead_from_search_hit(&hit);
+
+            // Si aucun courriel dans l'extrait et que la page publique est accessible (non login wall),
+            // on tente une lecture publique SSRF-safe pour enrichir l'extrait
+            if matches!(extracted, Err("no_email_in_snippet"))
+                && let Some(ref http_c) = client
+                && let Ok((_final_url, html)) = fetch_public_page_ssrf_safe(http_c, &hit.url).await
+            {
+                let vis = strip_html_to_visible_text(&html);
+                let low_vis = vis.to_lowercase();
+                if !low_vis.contains("authwall") && !low_vis.contains("sign in to view") {
+                    let extra: String = vis.chars().take(1800).collect();
+                    hit.snippet = format!("{} {}", hit.snippet, extra);
+                    extracted = extract_recruiter_lead_from_search_hit(&hit);
+                }
+            }
+
+            let lead = match extracted {
+                Ok(l) => l,
+                Err("no_email_in_snippet") => {
+                    report.filter_stats.no_email_in_snippet += 1;
+                    continue;
+                }
+                Err("no_hiring_intent") => {
+                    report.filter_stats.no_hiring_intent += 1;
+                    continue;
+                }
+                Err("blocked_email") => {
+                    report.filter_stats.blocked_email += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+
+            if seen_emails.contains(&lead.email) || seen_domains.contains(&lead.domain) {
+                report.filter_stats.duplicate += 1;
+                continue;
+            }
+
+            let mx_hosts = match verify_domain_mx(&lead.domain).await {
+                Ok(h) => h,
+                Err(e) => {
+                    report.filter_stats.invalid_mx += 1;
+                    report.skipped.push((lead.domain, e));
+                    continue;
+                }
+            };
+
+            seen_emails.insert(lead.email.clone());
+            seen_domains.insert(lead.domain.clone());
+
+            report.ready.push(DiscoveredProspect {
+                company: lead.company,
+                domain: lead.domain,
+                email_is_generic_fallback: is_generic_fallback_email(&lead.email),
+                email: lead.email,
+                sector: sector_label.clone(),
+                language: lead.language,
+                source: lead.source,
+                mx_hosts,
+                careers_url: String::new(),
+                company_context: lead.post_excerpt.clone(),
+                recruiter_name: lead.recruiter_name,
+                source_url: lead.source_url,
+                post_excerpt: lead.post_excerpt,
+            });
+        }
+    }
+
+    report.search_backend = if backends_seen.is_empty() {
+        "aucun".to_string()
+    } else {
+        backends_seen.join(" / ")
+    };
+    report
+}
+
+/// Prospection assistée `/discover <mots_cles>` : interroge le backend multi-sources
+/// (`SearXNG` -> `Brave` -> `DDG+Bing`), extrait les posts LinkedIn directs OU les sites officiels
+/// d'entreprises, effectue la fouille SSRF-safe + MX et retourne un `HuntReport` avec télémétrie.
+pub async fn discover_prospects(
+    workspace_dir: &Path,
+    keywords: &str,
+    existing_domains: &HashSet<String>,
+    existing_emails: &HashSet<String>,
+    max_results: usize,
+) -> Result<HuntReport, String> {
+    let q = keywords.trim();
+    if q.is_empty() {
+        return Err("Usage : /discover <mots_cles> (ex. /discover MSSP SOC Montreal)".to_string());
+    }
+
+    let queries = [
+        format!("{} carrieres OR careers OR recrutement", q),
+        format!("{} quebec OR montreal", q),
+    ];
 
     let mut report = HuntReport {
         sector: q.to_string(),
@@ -1866,7 +2751,75 @@ pub async fn discover_prospects(
         ready: Vec::new(),
         portal_only: Vec::new(),
         skipped: Vec::new(),
+        search_backend: String::new(),
+        raw_search_hits: 0,
+        search_status_notes: Vec::new(),
+        filter_stats: HuntFilterStats::default(),
     };
+
+    let mut candidate_domains: Vec<String> = Vec::new();
+    let mut seen_domains: HashSet<String> = existing_domains.clone();
+    let mut seen_emails: HashSet<String> = existing_emails.clone();
+    let mut backends_seen: Vec<String> = Vec::new();
+
+    for query in queries {
+        let outcome = search_web_multi_source(workspace_dir, &query, 15).await;
+        if !outcome.backend_used.is_empty() && !backends_seen.contains(&outcome.backend_used) {
+            backends_seen.push(outcome.backend_used);
+        }
+        for note in outcome.status_notes {
+            if report.search_status_notes.len() < 8 && !report.search_status_notes.contains(&note) {
+                report.search_status_notes.push(note);
+            }
+        }
+        report.raw_search_hits += outcome.hits.len();
+
+        for hit in outcome.hits {
+            // Si le résultat est un post LinkedIn avec courriel direct, on l'exploite aussitôt
+            if is_linkedin_post_url(&hit.url)
+                && let Ok(lead) = extract_recruiter_lead_from_search_hit(&hit)
+                && !seen_emails.contains(&lead.email)
+                && !seen_domains.contains(&lead.domain)
+                && let Ok(mx_hosts) = verify_domain_mx(&lead.domain).await
+            {
+                seen_emails.insert(lead.email.clone());
+                seen_domains.insert(lead.domain.clone());
+                report.analyzed += 1;
+                report.ready.push(DiscoveredProspect {
+                    company: lead.company,
+                    domain: lead.domain,
+                    email_is_generic_fallback: is_generic_fallback_email(&lead.email),
+                    email: lead.email,
+                    sector: q.to_string(),
+                    language: lead.language,
+                    source: lead.source,
+                    mx_hosts,
+                    careers_url: String::new(),
+                    company_context: lead.post_excerpt.clone(),
+                    recruiter_name: lead.recruiter_name,
+                    source_url: lead.source_url,
+                    post_excerpt: lead.post_excerpt,
+                });
+                continue;
+            }
+
+            if let Ok(parsed) = Url::parse(&hit.url)
+                && let Some(host) = parsed.host_str()
+            {
+                let dom = normalize_domain(host);
+                if !dom.is_empty()
+                    && is_host_ssrf_safe(&dom)
+                    && !is_ignored_discovery_domain(&dom)
+                    && seen_domains.insert(dom.clone())
+                {
+                    candidate_domains.push(dom);
+                }
+            }
+        }
+        if candidate_domains.len() >= 15 || report.ready.len() >= max_results {
+            break;
+        }
+    }
 
     for dom in candidate_domains {
         if report.ready.len() >= max_results {
@@ -1874,13 +2827,25 @@ pub async fn discover_prospects(
         }
         report.analyzed += 1;
         match inspect_company_domain(&dom, None, q, &format!("discover:{}", q)).await {
-            DomainInspectionOutcome::ReadyEmail(p) => report.ready.push(p),
+            DomainInspectionOutcome::ReadyEmail(p) => {
+                if seen_emails.insert(p.email.clone()) {
+                    report.ready.push(p);
+                } else {
+                    report.filter_stats.duplicate += 1;
+                }
+            }
             DomainInspectionOutcome::PortalOnly(p) => report.portal_only.push(p),
             DomainInspectionOutcome::Skipped { domain, reason } => {
                 report.skipped.push((domain, reason));
             }
         }
     }
+
+    report.search_backend = if backends_seen.is_empty() {
+        "aucun".to_string()
+    } else {
+        backends_seen.join(" / ")
+    };
 
     Ok(report)
 }
@@ -2070,25 +3035,45 @@ pub async fn propose_sector_companies_via_llm(
 }
 
 /// Lance une fournée de chasse autonome (`/hunt`) sur `sector` :
-/// génération LLM des cibles -> déduplication SQLite -> fouille web SSRF-safe -> pertinence
-/// -> MX -> FR/EN.
+/// 1. Chasse aux publications LinkedIn publiques & dorks directs (courriels recruteurs actifs)
+/// 2. Complément via génération LLM de cibles Montréal/Québec -> fouille web SSRF-safe ->
+///    pertinence métier & géographique -> MX -> FR/EN.
 pub async fn run_autonomous_hunt_batch(
+    workspace_dir: &Path,
     sector: &str,
     existing_domains: &HashSet<String>,
+    existing_emails: &HashSet<String>,
     target_ready_count: usize,
 ) -> Result<HuntReport, String> {
     let target = target_ready_count.clamp(1, 12);
-    let desired_candidates = (target * 3).clamp(10, 22);
-    let candidates =
-        propose_sector_companies_via_llm(sector, existing_domains, desired_candidates).await;
 
-    let mut report = HuntReport {
-        sector: sector.to_string(),
-        analyzed: 0,
-        ready: Vec::new(),
-        portal_only: Vec::new(),
-        skipped: Vec::new(),
-    };
+    // Phase 1 : chasse aux posts LinkedIn publics + dorks directs pour le secteur
+    let mut report = run_posts_hunt_batch(
+        workspace_dir,
+        Some(sector),
+        existing_domains,
+        existing_emails,
+        target,
+    )
+    .await;
+    report.sector = sector.to_string();
+
+    if report.ready.len() >= target {
+        return Ok(report);
+    }
+
+    // Phase 2 : complément via fouille de domaines québécois/montréalais
+    let mut combined_domains = existing_domains.clone();
+    let mut combined_emails = existing_emails.clone();
+    for p in &report.ready {
+        combined_domains.insert(p.domain.clone());
+        combined_emails.insert(p.email.clone());
+    }
+
+    let remaining = target - report.ready.len();
+    let desired_candidates = (remaining * 3).clamp(10, 20);
+    let candidates =
+        propose_sector_companies_via_llm(sector, &combined_domains, desired_candidates).await;
 
     for (company, domain) in candidates {
         if report.ready.len() >= target {
@@ -2098,9 +3083,21 @@ pub async fn run_autonomous_hunt_batch(
         match inspect_company_domain_with_options(&domain, Some(&company), sector, "hunt", true)
             .await
         {
-            DomainInspectionOutcome::ReadyEmail(p) => report.ready.push(p),
+            DomainInspectionOutcome::ReadyEmail(p) => {
+                if combined_emails.insert(p.email.clone()) {
+                    combined_domains.insert(p.domain.clone());
+                    report.ready.push(p);
+                } else {
+                    report.filter_stats.duplicate += 1;
+                }
+            }
             DomainInspectionOutcome::PortalOnly(p) => report.portal_only.push(p),
             DomainInspectionOutcome::Skipped { domain, reason } => {
+                if reason.contains("hors-sujet") || reason.contains("hors-Québec") {
+                    report.filter_stats.off_topic_or_geo += 1;
+                } else if reason.contains("MX") {
+                    report.filter_stats.invalid_mx += 1;
+                }
                 report.skipped.push((domain, reason));
             }
         }
@@ -2340,5 +3337,75 @@ mod tests {
             extract_best_public_email_for_domain(html, "nordsecure.ca").as_deref(),
             Some("carrieres@nordsecure.ca")
         );
+    }
+
+    #[test]
+    fn extracts_nominative_email_recruiter_name_and_company_from_linkedin_post_snippet() {
+        let hit = SearchHit {
+            title: "Marc Tremblay on LinkedIn: Nous recrutons un analyste SOC junior à Montréal"
+                .to_string(),
+            url: "https://www.linkedin.com/posts/marc-tremblay_cybersecurite-montreal-activity-7123456"
+                .to_string(),
+            snippet: "Notre équipe cybersécurité à Montréal embauche un analyste SOC junior (IAM, Entra ID, SIEM). Envoyez votre CV à marc.tremblay@nordsecure.ca dès aujourd'hui."
+                .to_string(),
+        };
+        assert!(is_linkedin_post_url(&hit.url));
+        let lead = extract_recruiter_lead_from_search_hit(&hit)
+            .expect("un post LinkedIn de recrutement avec courriel nominatif doit être extrait");
+        assert_eq!(lead.email, "marc.tremblay@nordsecure.ca");
+        assert_eq!(lead.domain, "nordsecure.ca");
+        assert_eq!(lead.recruiter_name, "Marc Tremblay");
+        assert_eq!(lead.company, "Nordsecure");
+        assert_eq!(lead.source, "linkedin_post");
+        assert_eq!(lead.language, "fr");
+        assert_eq!(lead.source_url, hit.url);
+    }
+
+    #[test]
+    fn linkedin_post_extractor_keeps_blocking_security_and_noreply_emails() {
+        let blocked_sec = SearchHit {
+            title: "Sarah Chen on LinkedIn: Hiring cybersecurity analyst in Montreal".to_string(),
+            url: "https://www.linkedin.com/posts/sarah-chen_hiring-activity-999".to_string(),
+            snippet: "We are hiring a junior SOC analyst in Montreal. Send your resume to security@acme.ca or noreply@acme.ca."
+                .to_string(),
+        };
+        assert_eq!(
+            extract_recruiter_lead_from_search_hit(&blocked_sec).unwrap_err(),
+            "blocked_email"
+        );
+
+        let no_intent = SearchHit {
+            title: "Jean Dupont on LinkedIn: Conférence cybersécurité".to_string(),
+            url: "https://www.linkedin.com/posts/jean-dupont_conf-activity-555".to_string(),
+            snippet: "Super présentation ce matin à Montréal, écrivez à jean.dupont@acme.ca pour les diapositives."
+                .to_string(),
+        };
+        assert_eq!(
+            extract_recruiter_lead_from_search_hit(&no_intent).unwrap_err(),
+            "no_hiring_intent"
+        );
+    }
+
+    #[test]
+    fn ddg_and_bing_html_parsers_extract_search_hits_cleanly() {
+        let ddg_html = r#"
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.linkedin.com%2Fposts%2Fmarc-tremblay_soc-activity-1&rut=9">Marc Tremblay on LinkedIn: Poste SOC</a>
+            <a class="result__snippet">Nous recrutons à Montréal — envoyez votre CV à marc.tremblay@nordsecure.ca</a>
+        "#;
+        let ddg_hits = parse_ddg_html_hits(ddg_html, 5);
+        assert_eq!(ddg_hits.len(), 1);
+        assert!(is_linkedin_post_url(&ddg_hits[0].url));
+        assert!(ddg_hits[0].snippet.contains("marc.tremblay@nordsecure.ca"));
+
+        let bing_html = r#"
+            <li class="b_algo">
+                <h2><a href="https://www.linkedin.com/posts/sarah-chen_cyber-activity-2">Sarah Chen on LinkedIn: Hiring SOC Analyst</a></h2>
+                <p>We are hiring in Montreal. Send your resume to sarah.chen@cloudshield.ca.</p>
+            </li>
+        "#;
+        let bing_hits = parse_bing_html_hits(bing_html, 5);
+        assert_eq!(bing_hits.len(), 1);
+        assert!(is_linkedin_post_url(&bing_hits[0].url));
+        assert!(bing_hits[0].snippet.contains("sarah.chen@cloudshield.ca"));
     }
 }

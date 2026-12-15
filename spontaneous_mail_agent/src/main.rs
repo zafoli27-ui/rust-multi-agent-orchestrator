@@ -18,6 +18,7 @@
 //! - `SMTP_HOST` *(défaut `smtp.gmail.com`)*, `SMTP_PORT` *(défaut `465`)*.
 //! - `IMAP_HOST` *(défaut `imap.gmail.com`)*, `IMAP_PORT` *(défaut `993`)*.
 //! - `SPONTANEOUS_DAILY_LIMIT` *(optionnel, défaut `5`)*, `SPONTANEOUS_CV_PATH_FR`, `SPONTANEOUS_CV_PATH_EN` et `SPONTANEOUS_CV_PATH` *(optionnels)*.
+//! - `SEARXNG_URL` *(optionnel, prioritaire)* et `BRAVE_SEARCH_API_KEY` *(optionnel, secondaire)* pour la recherche multi-sources.
 //! - `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_FALLBACK_URL`, `OLLAMA_FALLBACK_MODEL`, `OLLAMA_NUM_CTX`.
 //!
 //! ## Règles de sécurité
@@ -33,8 +34,8 @@ mod mail;
 
 use chrono::{Local, Timelike};
 use db::{
-    Prospect, STATUS_BOUNCED, STATUS_DISCOVERED, STATUS_DRAFTED, STATUS_IGNORED, STATUS_REPLIED,
-    SpontaneousDb, SpontaneousSettings,
+    NewProspect, Prospect, STATUS_BOUNCED, STATUS_DISCOVERED, STATUS_DRAFTED, STATUS_IGNORED,
+    STATUS_REPLIED, SpontaneousDb, SpontaneousSettings,
 };
 use discovery::{AUTOPILOT_SECTORS, DomainInspectionOutcome, HuntReport};
 use mail::{EmailCategory, MailConfig};
@@ -243,7 +244,7 @@ fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
          📊 Prospects SQLite : {} total | 📝 {} brouillon(s) | ✅ {} en file auto | 📤 {} envoyé(s)\n\
          🌐 Portails ATS (portal_only) : {} | 💬 Réponses : {} | ⚠️ Bounces : {} | 🗑️ Ignorés : {}\n\
          ⚙️ Auto-Envoi : {} | Veille autonome : {} | Quota : {}/{}\n\n\
-         Commandes : /hunt [N], /discover, /add, /queue, /options, /check_mail, /test_mail, /stats\n\
+         Commandes : /hunt [N], /hunt_posts [N], /discover, /add, /queue, /options, /check_mail, /test_mail, /stats\n\
          🕒 Mis à jour : {}",
         stats.total,
         stats.drafted,
@@ -263,18 +264,19 @@ fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
     let markup = json!({
         "inline_keyboard": [
             [
-                { "text": "🎯 Lancer une chasse (/hunt)", "callback_data": "menu:hunt" },
-                { "text": "📬 File d'attente", "callback_data": "menu:queue" }
+                { "text": "🎯 Chasse complète (/hunt)", "callback_data": "menu:hunt" },
+                { "text": "🔍 Posts LinkedIn (/hunt_posts)", "callback_data": "menu:hunt_posts" }
             ],
             [
-                { "text": "⚙️ Options", "callback_data": "menu:options" },
-                { "text": "📥 Vérifier IMAP", "callback_data": "menu:check_mail" }
+                { "text": "📬 File d'attente", "callback_data": "menu:queue" },
+                { "text": "⚙️ Options", "callback_data": "menu:options" }
             ],
             [
-                { "text": "📊 Statistiques", "callback_data": "menu:stats" },
-                { "text": "🧪 Test SMTP/IMAP", "callback_data": "menu:test_mail" }
+                { "text": "📥 Vérifier IMAP", "callback_data": "menu:check_mail" },
+                { "text": "📊 Statistiques", "callback_data": "menu:stats" }
             ],
             [
+                { "text": "🧪 Test SMTP/IMAP", "callback_data": "menu:test_mail" },
                 { "text": "🔄 Actualiser", "callback_data": "menu:main" }
             ]
         ]
@@ -480,11 +482,26 @@ fn build_draft_preview(
     } else {
         "EN"
     };
+    let recruiter_line = if prospect.recruiter_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n• Recruteur : {}", prospect.recruiter_name.trim())
+    };
+    let source_url_line = if prospect.source_url.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n• Source exacte : {}", prospect.source_url.trim())
+    };
     let context_line = if prospect.company_context.trim().is_empty() {
         String::new()
     } else {
-        let short: String = prospect.company_context.chars().take(160).collect();
-        format!("\n• Contexte site : {}", short)
+        let short: String = prospect.company_context.chars().take(240).collect();
+        let label = if prospect.source == "linkedin_post" || prospect.source == "direct_dork" {
+            "Extrait annonce"
+        } else {
+            "Contexte site"
+        };
+        format!("\n• {} : {}", label, short)
     };
     let careers_line = if prospect.careers_url.trim().is_empty() {
         String::new()
@@ -498,12 +515,12 @@ fn build_draft_preview(
         format!("{}\n\n{}", prospect.body.trim(), sig)
     };
     let text = format!(
-        "✉️ Aperçu candidature spontanée (#{} — {})\n\n\
+        "✉️ Aperçu candidature (#{} — {})\n\n\
          • Entreprise : {} ({})\n\
-         • Destinataire : {}\n\
+         • Destinataire : {}{}\n\
          • Langue : {} | Secteur : {} | Source : {}\n\
          • DNS MX : {}\n\
-         • Pièce jointe : {}{}{}\n\n\
+         • Pièce jointe : {}{}{}{}\n\n\
          📌 Objet : {}\n\n\
          {}\n\n\
          🕒 Mis à jour : {}",
@@ -512,11 +529,13 @@ fn build_draft_preview(
         prospect.company,
         prospect.domain,
         prospect.email,
+        recruiter_line,
         lang_badge(&prospect.language),
         prospect.sector,
         prospect.source,
         mx_note,
         cv_filename,
+        source_url_line,
         context_line,
         careers_line,
         prospect.subject,
@@ -544,8 +563,9 @@ fn build_draft_preview(
     (text, markup)
 }
 
-/// Formate le résumé clair d'une fournée `/hunt` ou `/discover` (prêts avec courriel + langue + MX,
-/// entreprises `portal_only` avec lien carrières, et télémétrie rapide).
+/// Formate le résumé clair d'une fournée `/hunt`, `/hunt_posts` ou `/discover` avec
+/// télémétrie transparente du moteur de recherche (`SearXNG` / `Brave` / `DDG+Bing`),
+/// résultats bruts, raisons exactes d'écartement, cibles prêtes et `portal_only`.
 fn format_hunt_batch_summary(
     title: &str,
     report: &HuntReport,
@@ -554,6 +574,21 @@ fn format_hunt_batch_summary(
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!("🎯 {} — {}", title, report.sector));
+    if !report.search_backend.trim().is_empty() {
+        lines.push(format!(
+            "🔎 Recherche : {} | {} résultat(s) brut(s)",
+            report.search_backend, report.raw_search_hits
+        ));
+    }
+    if !report.search_status_notes.is_empty() {
+        let notes: Vec<&str> = report
+            .search_status_notes
+            .iter()
+            .take(4)
+            .map(String::as_str)
+            .collect();
+        lines.push(format!("📡 Statuts HTTP : {}", notes.join(" | ")));
+    }
     lines.push(format!(
         "📊 Télémétrie : {} analysé(s) | ✅ {} courriel(s) valide(s) | 🌐 {} portail(s) ATS | ⏭️ {} écarté(s)",
         report.analyzed,
@@ -562,20 +597,61 @@ fn format_hunt_batch_summary(
         report.skipped.len()
     ));
 
+    let fs = &report.filter_stats;
+    let mut reasons = Vec::new();
+    if fs.no_email_in_snippet > 0 {
+        reasons.push(format!("sans courriel: {}", fs.no_email_in_snippet));
+    }
+    if fs.no_hiring_intent > 0 {
+        reasons.push(format!(
+            "sans intention d'embauche: {}",
+            fs.no_hiring_intent
+        ));
+    }
+    if fs.blocked_email > 0 {
+        reasons.push(format!("courriels bloqués: {}", fs.blocked_email));
+    }
+    if fs.duplicate > 0 {
+        reasons.push(format!("doublons: {}", fs.duplicate));
+    }
+    if fs.invalid_mx > 0 {
+        reasons.push(format!("MX invalide: {}", fs.invalid_mx));
+    }
+    if fs.off_topic_or_geo > 0 {
+        reasons.push(format!("hors-sujet/hors-QC: {}", fs.off_topic_or_geo));
+    }
+    if !reasons.is_empty() {
+        lines.push(format!("🧪 Filtres : {}", reasons.join(" · ")));
+    }
+
     if !inserted_ready_ids.is_empty() {
-        lines.push("\n✅ Entreprises prêtes avec courriel public (MX OK) :".to_string());
+        lines.push("\n✅ Cibles prêtes avec courriel public (MX OK) :".to_string());
         for (pid, p) in inserted_ready_ids {
             let generic_tag = if p.email_is_generic_fallback {
                 " [repli PME]"
             } else {
                 ""
             };
+            let source_tag = if p.source == "linkedin_post" {
+                " [LinkedIn]"
+            } else if p.source == "direct_dork" {
+                " [Dork]"
+            } else {
+                ""
+            };
+            let rec_tag = if !p.recruiter_name.trim().is_empty() {
+                format!(" ({})", p.recruiter_name.trim())
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "• #{} {} — {} ({}, MX OK{})",
+                "• #{} {}{} — {} ({}, MX OK{}{})",
                 pid,
                 p.company,
+                rec_tag,
                 p.email,
                 p.language.to_uppercase(),
+                source_tag,
                 generic_tag
             ));
         }
@@ -592,7 +668,7 @@ fn format_hunt_batch_summary(
         }
     } else {
         lines.push(
-            "\nℹ️ Aucune nouvelle entreprise avec courriel public + MX valide sur cette fournée."
+            "\nℹ️ 0 cible retenue sur cette fournée (voir statuts HTTP et filtres ci-dessus ; configure SEARXNG_URL ou BRAVE_SEARCH_API_KEY dans .env si DDG/Bing limite le trafic)."
                 .to_string(),
         );
     }
@@ -665,23 +741,30 @@ async fn process_and_notify_hunt_report(
         );
     }
 
-    // 2. Insère les prospects prêts avec courriel valide
+    // 2. Insère les prospects prêts avec courriel valide (`recruiter_name` & `source_url` inclus)
     let mut inserted_ready: Vec<(i64, usize)> = Vec::new();
     for (idx, p) in report.ready.iter().enumerate() {
+        let context_to_save = if !p.post_excerpt.trim().is_empty() {
+            p.post_excerpt.as_str()
+        } else {
+            p.company_context.as_str()
+        };
         let inserted_id = {
             let guard = db.lock().unwrap_or_else(|e| e.into_inner());
             guard
-                .insert_prospect_full(
-                    &p.company,
-                    &p.domain,
-                    &p.email,
-                    &p.sector,
-                    &p.language,
-                    &p.source,
-                    STATUS_DISCOVERED,
-                    &p.careers_url,
-                    &p.company_context,
-                )
+                .insert_prospect_detailed(&NewProspect {
+                    company: &p.company,
+                    domain: &p.domain,
+                    email: &p.email,
+                    sector: &p.sector,
+                    language: &p.language,
+                    source: &p.source,
+                    status: STATUS_DISCOVERED,
+                    careers_url: &p.careers_url,
+                    company_context: context_to_save,
+                    recruiter_name: &p.recruiter_name,
+                    source_url: &p.source_url,
+                })
                 .ok()
                 .flatten()
         };
@@ -814,13 +897,14 @@ async fn run_hunt_session(
         return;
     };
 
-    let (sector, existing_domains) = {
+    let (sector, existing_domains, existing_emails) = {
         let guard = db.lock().unwrap_or_else(|e| e.into_inner());
         let settings = guard.get_settings().unwrap_or_default();
         let sector = AUTOPILOT_SECTORS[settings.auto_hunt_sector_idx % AUTOPILOT_SECTORS.len()];
         let _ = guard.advance_hunt_sector(AUTOPILOT_SECTORS.len());
-        let existing = guard.list_existing_domains().unwrap_or_default();
-        (sector, existing)
+        let existing_dom = guard.list_existing_domains().unwrap_or_default();
+        let existing_em = guard.list_existing_emails().unwrap_or_default();
+        (sector, existing_dom, existing_em)
     };
 
     send_tg_message(
@@ -828,17 +912,26 @@ async fn run_hunt_session(
         tg_url,
         chat_id,
         &format!(
-            "🎯 {} lancée !\n• Secteur : {}\n• Objectif : {} nouvelle(s) cible(s) avec courriel + MX OK\n• Domaines déjà en base ignorés : {}\n⏳ Fouille SSRF-safe + détection FR/EN + rédaction en cours...",
+            "🎯 {} lancée !\n• Secteur : {}\n• Objectif : {} nouvelle(s) cible(s) (posts LinkedIn + dorks + sites QC/MTL)\n• Déjà en base ignorés : {} domaine(s), {} courriel(s)\n⏳ Recherche multi-sources + SSRF-safe + MX + rédaction en cours...",
             title,
             sector,
             target_count,
-            existing_domains.len()
+            existing_domains.len(),
+            existing_emails.len()
         ),
         None,
     )
     .await;
 
-    match discovery::run_autonomous_hunt_batch(sector, &existing_domains, target_count).await {
+    match discovery::run_autonomous_hunt_batch(
+        workspace_dir,
+        sector,
+        &existing_domains,
+        &existing_emails,
+        target_count,
+    )
+    .await
+    {
         Ok(report) => {
             process_and_notify_hunt_report(
                 title,
@@ -866,6 +959,63 @@ async fn run_hunt_session(
             .await;
         }
     }
+}
+
+/// Lance une session dédiée `/hunt_posts [N]` (posts LinkedIn publics + dorks directs FR/EN).
+#[allow(clippy::too_many_arguments)]
+async fn run_posts_hunt_session(
+    title: &str,
+    target_count: usize,
+    hunt_lock: &Arc<tokio::sync::Mutex<()>>,
+    db: &Arc<Mutex<SpontaneousDb>>,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: i64,
+    workspace_dir: &Path,
+) {
+    let Ok(_guard_lock) = hunt_lock.try_lock() else {
+        send_tg_message(
+            tg_client,
+            tg_url,
+            chat_id,
+            "⏳ Une session de chasse est déjà en cours. Patiente jusqu'à sa fin.",
+            None,
+        )
+        .await;
+        return;
+    };
+
+    let (existing_domains, existing_emails) = {
+        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.list_existing_domains().unwrap_or_default(),
+            guard.list_existing_emails().unwrap_or_default(),
+        )
+    };
+
+    send_tg_message(
+        tg_client,
+        tg_url,
+        chat_id,
+        &format!(
+            "🔍 {} lancée !\n• Cible : publications LinkedIn publiques & dorks directs (cybersécurité / SOC / IAM — Montréal / Québec / Canada)\n• Objectif : {} courriel(s) recruteur(s) validé(s) (MX OK)\n⏳ Recherche multi-sources (SearXNG / Brave / DDG+Bing) en cours...",
+            title, target_count
+        ),
+        None,
+    )
+    .await;
+
+    let report = discovery::run_posts_hunt_batch(
+        workspace_dir,
+        None,
+        &existing_domains,
+        &existing_emails,
+        target_count,
+    )
+    .await;
+
+    process_and_notify_hunt_report(title, report, db, tg_client, tg_url, chat_id, workspace_dir)
+        .await;
 }
 
 async fn execute_imap_check(
@@ -1368,6 +1518,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    if text == "/hunt_posts" || text.starts_with("/hunt_posts ") {
+                        let requested = text
+                            .strip_prefix("/hunt_posts")
+                            .unwrap_or("")
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap_or(DEFAULT_HUNT_COUNT)
+                            .clamp(1, 12);
+                        let hunt_lock_c = Arc::clone(&hunt_lock);
+                        let db_c = Arc::clone(&db);
+                        let client_c = tg_client.clone();
+                        let tg_url_c = tg_url.clone();
+                        let ws_c = workspace_dir.clone();
+                        tokio::spawn(async move {
+                            load_env_files(&ws_c);
+                            run_posts_hunt_session(
+                                "Chasse Posts LinkedIn (/hunt_posts)",
+                                requested,
+                                &hunt_lock_c,
+                                &db_c,
+                                &client_c,
+                                &tg_url_c,
+                                allowed_chat_id,
+                                &ws_c,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
+
                     if text == "/hunt" || text.starts_with("/hunt ") {
                         let requested = text
                             .strip_prefix("/hunt")
@@ -1746,11 +1926,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 None,
                             )
                             .await;
-                            let existing = {
+                            let (existing_domains, existing_emails) = {
                                 let guard = db_c.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.list_existing_domains().unwrap_or_default()
+                                (
+                                    guard.list_existing_domains().unwrap_or_default(),
+                                    guard.list_existing_emails().unwrap_or_default(),
+                                )
                             };
-                            match discovery::discover_prospects(&kws, &existing, 5).await {
+                            match discovery::discover_prospects(
+                                &ws_c,
+                                &kws,
+                                &existing_domains,
+                                &existing_emails,
+                                5,
+                            )
+                            .await
+                            {
                                 Ok(report) => {
                                     process_and_notify_hunt_report(
                                         "Prospection (/discover)",
@@ -1814,6 +2005,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Some(markup),
                         )
                         .await;
+                        continue;
+                    }
+
+                    if data == "menu:hunt_posts" {
+                        let hunt_lock_c = Arc::clone(&hunt_lock);
+                        let db_c = Arc::clone(&db);
+                        let client_c = tg_client.clone();
+                        let tg_url_c = tg_url.clone();
+                        let ws_c = workspace_dir.clone();
+                        tokio::spawn(async move {
+                            load_env_files(&ws_c);
+                            run_posts_hunt_session(
+                                "Chasse Posts LinkedIn (/hunt_posts)",
+                                DEFAULT_HUNT_COUNT,
+                                &hunt_lock_c,
+                                &db_c,
+                                &client_c,
+                                &tg_url_c,
+                                allowed_chat_id,
+                                &ws_c,
+                            )
+                            .await;
+                        });
                         continue;
                     }
 
@@ -2279,14 +2493,17 @@ mod tests {
         let ready = discovery::DiscoveredProspect {
             company: "NordSecure".to_string(),
             domain: "nordsecure.ca".to_string(),
-            email: "rh@nordsecure.ca".to_string(),
+            email: "marc.tremblay@nordsecure.ca".to_string(),
             email_is_generic_fallback: false,
             sector: "MSSP".to_string(),
             language: "fr".to_string(),
-            source: "hunt".to_string(),
+            source: "linkedin_post".to_string(),
             mx_hosts: vec!["mail.nordsecure.ca".to_string()],
             careers_url: String::new(),
-            company_context: "MSSP SOC Montréal".to_string(),
+            company_context: "Poste SOC junior Montréal".to_string(),
+            recruiter_name: "Marc Tremblay".to_string(),
+            source_url: "https://www.linkedin.com/posts/marc-tremblay_soc-activity-1".to_string(),
+            post_excerpt: "Poste SOC junior Montréal".to_string(),
         };
         let portal = discovery::PortalOnlyProspect {
             company: "MegaAir".to_string(),
@@ -2303,12 +2520,22 @@ mod tests {
             ready: vec![ready.clone()],
             portal_only: vec![portal],
             skipped: vec![("bad.example".to_string(), "aucun MX".to_string())],
+            search_backend: "Brave".to_string(),
+            raw_search_hits: 14,
+            search_status_notes: vec!["Brave HTTP 200 (14 résultat(s))".to_string()],
+            filter_stats: discovery::HuntFilterStats {
+                no_email_in_snippet: 2,
+                duplicate: 1,
+                ..Default::default()
+            },
         };
         let summary = format_hunt_batch_summary("Chasse autonome", &report, &[(7, &ready)], false);
+        assert!(summary.contains("Brave"));
+        assert!(summary.contains("14 résultat(s) brut(s)"));
         assert!(summary.contains("4 analysé(s)"));
-        assert!(summary.contains("NordSecure"));
-        assert!(summary.contains("rh@nordsecure.ca"));
-        assert!(summary.contains("FR, MX OK"));
+        assert!(summary.contains("NordSecure (Marc Tremblay)"));
+        assert!(summary.contains("marc.tremblay@nordsecure.ca"));
+        assert!(summary.contains("[LinkedIn]"));
         assert!(summary.contains("MegaAir"));
         assert!(summary.contains("https://megaair.myworkdayjobs.com/careers"));
     }
