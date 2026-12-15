@@ -1,30 +1,65 @@
 {
   "name": "outreach-email",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "mode": "email",
   "languages": ["fr", "en"],
   "word_count_target": {
-    "min": 75,
+    "min": 85,
     "ideal_max": 160,
-    "hard_max": 200
+    "hard_max": 175
   },
   "max_em_dashes": 1,
   "max_exclamations": 0,
+  "policy": {
+    "candidate_first_opening": true,
+    "forbid_company_first_opening": true,
+    "linkedin_post_personalization": {
+      "use_recruiter_name": true,
+      "natural_post_reference": true
+    },
+    "cv_already_attached": true,
+    "email_reply_closing": true,
+    "forbid_phone_numbers": true,
+    "geographic_anchor": ["Montréal", "Québec", "Canada remote"]
+  },
+  "banned_attachment_contradictions": [
+    "i can send my resume",
+    "i can send you my resume",
+    "i can send my cv",
+    "i can send you my cv",
+    "i can share my resume",
+    "i can share my cv",
+    "happy to send my resume",
+    "happy to send you my resume",
+    "can send over my resume",
+    "send my resume upon request",
+    "je peux vous envoyer mon cv",
+    "je peux vous transmettre mon cv",
+    "je pourrai vous envoyer mon cv",
+    "je pourrais vous envoyer mon cv",
+    "je serais ravi de vous envoyer mon cv",
+    "mon cv sur demande"
+  ],
   "criteria": [
     {
       "id": "naturalness",
       "label": "Naturel & zéro AI slop",
-      "weight": 0.4
+      "weight": 0.35
     },
     {
       "id": "clarity_concision",
-      "label": "Clarté & concision",
-      "weight": 0.3
+      "label": "Clarté, concision & présentation candidat en premier",
+      "weight": 0.30
     },
     {
       "id": "target_relevance",
-      "label": "Pertinence opérationnelle pour la cible",
-      "weight": 0.3
+      "label": "Pertinence cible, ancrage QC/Montréal & personnalisation LinkedIn",
+      "weight": 0.20
+    },
+    {
+      "id": "policy_compliance",
+      "label": "Conformité pièce jointe, zéro téléphone & clôture courriel",
+      "weight": 0.15
     }
   ]
 }

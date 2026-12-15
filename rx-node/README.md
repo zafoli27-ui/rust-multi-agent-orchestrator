@@ -59,13 +59,28 @@ sudo ./scripts/enable_ollama_lan_rog.sh --client-ip <TRUSTED_CLIENT_IPV4>
 
 From the trusted workstation (e.g. a Rust multi-agent orchestrator), point your Ollama client to `http://<TOWER_LAN_IP>:11434` using model `qwen4-agent:stable`. See [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) for the full hybrid integration contract.
 
+### Local SearXNG JSON Search Stack (`searxng/` — Port `8888`)
+
+A private SearXNG JSON search stack lives under `rx-node/searxng/` to feed autonomous dork discovery (public LinkedIn posts & Quebec SMEs/MSSPs) to `qwen-web` and LAN agents (`spontaneous_mail_agent`):
+
+- [searxng/docker-compose.yml](searxng/docker-compose.yml): Hardened container exposing `0.0.0.0:8888` -> `8080`, mounting local `settings.yml` read-only.
+- [searxng/settings.yml.example](searxng/settings.yml.example): Enables `formats: [html, json]`, disables public rate limiting (`limiter: false`), uses `safe_search: 1`, enables verified engines (`yahoo`, `google cse`, `brave`, `bing`), and disables blocked engines (`google`, `duckduckgo`, `qwant`).
+- [searxng/setup_local.sh](searxng/setup_local.sh): Generates gitignored `settings.yml` + `.env` with a local random 256-bit `secret_key` (`chmod 600`) and launches Docker Compose (or prints user-space Python fallback instructions if Docker is absent).
+- [searxng/enable_ufw_lan.sh](searxng/enable_ufw_lan.sh): Restricts TCP `8888` via UFW strictly to RFC1918 private LAN ranges (`sudo ./searxng/enable_ufw_lan.sh --client-ip 192.168.1.50` or `--subnet <PRIVATE_LAN_CIDR>`).
+
+Quick health verification for both Ollama (`11434`) and SearXNG (`8888`):
+
+```bash
+.venv/bin/python scripts/health_check.py --probe-16k
+```
+
 ---
 
 ## 4. Specialized Skills (Anti-AI Slop)
 
 Canonical skill definitions live in `skills/` (plain `SKILL.md` + `rubric.json`, reusable by both `qwen-web` and external Rust/Python orchestrators):
 
-- **[`skills/outreach-email/`](skills/outreach-email/SKILL.md)** — Short, direct, human-toned cold outreach and spontaneous applications (FR & EN) tailored to MSSPs/SOCs, public/municipal orgs, tech/SaaS teams, R&D labs, or HR. Enforces `80–160` words, zero AI clichés, at most 1 em-dash, zero exclamation marks, mandatory `audit_ai_slop` verification, a self-evaluation table, and explicit `[...]` personalization items.
+- **[`skills/outreach-email/`](skills/outreach-email/SKILL.md)** (`v1.1.0`) — Short, direct, human-toned cold outreach and spontaneous applications (FR & EN). Enforces candidate-first opening (never opens with company description/flattery), LinkedIn post personalization (`recruiter_name` + natural post reference), CV already attached (strictly forbids *"I can send my résumé"* / *"je peux vous envoyer mon CV"*), email-reply closing, zero phone numbers in body or signature, geographic anchor (**Montréal / Québec / Canada remote**), `85–175` words, zero AI clichés, at most 1 em-dash, zero exclamation marks, and mandatory `audit_ai_slop` verification.
 - **[`skills/cv-review/`](skills/cv-review/SKILL.md)** — Dual-axis CV critique (FR & EN) combining human hiring-manager readability and ATS alignment for SOC / Blue Team, Incident Response, Active Directory / IAM, and IT Automation roles. Flags AI slop, vague duties, exaggerated claims, date overlaps, and keyword stuffing; never invents experience or metrics (uses `[à confirmer]` placeholders).
 
 See [docs/SKILLS_EVALUATION.md](docs/SKILLS_EVALUATION.md) for real anonymized A/B benchmark outputs on `qwen4-agent:stable`.
@@ -175,7 +190,7 @@ Optional environment variables: `OLLAMA_HOST`, `QWEN_DEV_WORKSPACE`, `GITHUB_TOK
 python3 scripts/opsec_audit.py
 ```
 
-- **Pytest suite**: **57/57 passed** (SSRF/redirect blocking, outbound secret/path redaction, HTML & prompt-injection sanitization, transactional history rollback, sandbox confinement, 17 `restricted_terminal` blocks, bilingual anti-AI-slop linter, and live MCP stdio execution of all 15 tools).
+- **Pytest suite**: **58/58 passed** (SSRF/redirect blocking, outbound secret/path redaction, HTML & prompt-injection sanitization, transactional history rollback, sandbox confinement, 17 `restricted_terminal` blocks, bilingual anti-AI-slop linter + `outreach-email` v1.1.0 policy checks, and live MCP stdio execution of all 15 tools).
 - **Autonomous Rust build test (`qwen-console`)**: `qwen4-abliterated:iq4xs` researched `ureq 3.6` on `docs.rs` and Ollama's `docs/api.md`, wrote 6 Rust modules, fixed compiler and API errors autonomously, passed **24/24 unit tests with 0 warnings**, and ran live against local Ollama at `71.03 tok/s`.
 - **Specialized skills A/B evaluation**: Verified on `qwen4-agent:stable` at `~68–69 tok/s` (see [docs/SKILLS_EVALUATION.md](docs/SKILLS_EVALUATION.md)).
 - **With-vs-without internet benchmarks**: Verified accurate live PyPI (`mcp 2.3.0`), `crates.io` (`reqwest 0.13.5`, 5.5× less thinking than offline), CISA KEV, Ollama releases, and false-premise correction with steady `~19.0–19.3 GiB / 20 GiB` VRAM and zero desktop freezes.
@@ -196,7 +211,14 @@ python3 scripts/opsec_audit.py
 │   └── SKILLS_EVALUATION.md      # Anonymized A/B evaluation of outreach-email & cv-review
 ├── scripts/
 │   ├── enable_ollama_lan_rog.sh  # Parameterized systemd + UFW LAN setup (--client-ip)
+│   ├── health_check.py           # Combined Ollama (:11434 + 16k probe) & SearXNG (:8888) check
 │   └── opsec_audit.py            # Automated pre-push OpSec leak scanner
+├── searxng/
+│   ├── .gitignore                # Ignores local settings.yml, .env, .venv/, searxng-src/
+│   ├── docker-compose.yml        # SearXNG container stack (0.0.0.0:8888 -> 8080)
+│   ├── enable_ufw_lan.sh         # RFC1918 LAN-only UFW rule for TCP 8888
+│   ├── settings.yml.example      # Pre-tuned JSON/HTML SearXNG template
+│   └── setup_local.sh            # Local random secret_key generator & stack launcher
 ├── skills/
 │   ├── outreach-email/{SKILL.md,rubric.json}
 │   └── cv-review/{SKILL.md,rubric.json}

@@ -64,6 +64,15 @@ VAGUE_CV_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("exagération sans preuve 'expert en tout / world-class'", re.compile(r"(?i)\b(?:world[- ]class|best[- ]in[- ]class|ma[îi]trise\s+totale)\b")),
 ]
 
+ATTACHMENT_CONTRADICTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("pièce jointe contredite (FR: envoyer/transmettre mon CV)", re.compile(r"(?i)\b(?:je\s+(?:peux|pourrai[s]?|serais\s+ravi\s+de)\s+vous\s+(?:envoyer|transmettre|partager)\s+mon\s+cv|mon\s+cv\s+(?:est\s+disponible\s+)?sur\s+demande)\b")),
+    ("attachment contradiction (EN: send/share my resume/CV)", re.compile(r"(?i)\b(?:(?:i\s+can|happy\s+to)\s+(?:send|share)\s+(?:you\s+)?my\s+(?:r[ée]sum[ée]|cv)|send\s+(?:over\s+)?my\s+(?:r[ée]sum[ée]|cv)\s+upon\s+request)\b")),
+]
+
+PHONE_NUMBER_RE = re.compile(
+    r"(?<!\d)(?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]\d{3}[\s.\-]\d{4}(?!\d)"
+)
+
 WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9_+#.-]+")
 SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
 
@@ -180,6 +189,14 @@ def analyze_text_quality(
             for m in pat.finditer(clean):
                 vague_hits.append({"rule": label, "match": m.group(0)})
 
+    policy_violations: list[dict[str, str]] = []
+    if norm_mode == "email":
+        for label, pat in ATTACHMENT_CONTRADICTION_PATTERNS:
+            for m in pat.finditer(clean):
+                policy_violations.append({"rule": label, "match": m.group(0)})
+        for m in PHONE_NUMBER_RE.finditer(clean):
+            policy_violations.append({"rule": "numéro de téléphone interdit dans le courriel/signature", "match": m.group(0)})
+
     em_dash_count = clean.count("—")
     exclamation_count = clean.count("!")
 
@@ -212,11 +229,16 @@ def analyze_text_quality(
     if vague_hits:
         penalties += min(2.5, len(vague_hits) * 0.7)
         warnings.append(f"Detected {len(vague_hits)} vague/passive CV phrase(s) lacking concrete impact.")
+    if policy_violations:
+        penalties += min(5.0, len(policy_violations) * 2.5)
+        warnings.append(
+            f"Detected {len(policy_violations)} outreach policy violation(s) (CV already attached / zero phone number)."
+        )
 
     if norm_mode == "email":
-        if word_count > 200:
+        if word_count > 175:
             penalties += 2.0
-            warnings.append(f"Email is too long ({word_count} words; target 80–160 words, hard max 200).")
+            warnings.append(f"Email is too long ({word_count} words; target 85–160 words, hard max 175).")
         elif word_count > 160:
             penalties += 0.8
             warnings.append(f"Email is slightly verbose ({word_count} words; ideal target 80–160 words).")
@@ -271,7 +293,11 @@ def analyze_text_quality(
         }
 
     naturalness_score = round(max(1.0, min(10.0, 10.0 - penalties)), 1)
-    verdict = "PASS" if naturalness_score >= 8.0 and not slop_hits else ("NEEDS_POLISH" if naturalness_score >= 6.0 else "HIGH_SLOP_RISK")
+    verdict = (
+        "PASS"
+        if naturalness_score >= 8.0 and not slop_hits and not policy_violations
+        else ("NEEDS_POLISH" if naturalness_score >= 6.0 else "HIGH_SLOP_RISK")
+    )
 
     return {
         "verdict": verdict,
@@ -286,6 +312,7 @@ def analyze_text_quality(
         "exclamation_count": exclamation_count,
         "slop_hits": slop_hits,
         "vague_cv_hits": vague_hits,
+        "policy_violations": policy_violations,
         "repeated_bullet_starters": repeated_starters,
         "ats_keywords": ats_report,
         "warnings": warnings,
@@ -311,6 +338,11 @@ def format_audit_report(result: dict[str, Any]) -> str:
     if result["vague_cv_hits"]:
         lines.append("Flagged vague CV formulations:")
         for hit in result["vague_cv_hits"]:
+            lines.append(f"  - [{hit['rule']}] -> {hit['match']!r}")
+
+    if result.get("policy_violations"):
+        lines.append("Flagged outreach policy violations:")
+        for hit in result["policy_violations"]:
             lines.append(f"  - [{hit['rule']}] -> {hit['match']!r}")
 
     if result["ats_keywords"]:

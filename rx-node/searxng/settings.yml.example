@@ -1,0 +1,82 @@
+# SearXNG configuration template for private LAN usage on the RX 7900 XT node.
+# Run `./setup_local.sh` to generate gitignored `settings.yml` + `.env` with a random secret_key.
+# Never commit `settings.yml` to Git.
+
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "RX-Node Local SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  default_lang: "auto"
+  ban_time_on_fail: 5
+  max_ban_time_on_fail: 60
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  # Replaced locally by setup_local.sh (64-char random hex)
+  secret_key: "REPLACE_WITH_LOCAL_RANDOM_HEX_SECRET"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+ui:
+  static_use_hash: true
+
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 12.0
+  pool_connections: 100
+  pool_maxsize: 20
+  enable_http2: true
+
+engines:
+  # Reliable engines verified on recruitment dorks & Quebec SMEs
+  - name: yahoo
+    engine: yahoo
+    shortcut: yh
+    disabled: false
+    timeout: 6.0
+
+  - name: google cse
+    engine: google_cse
+    shortcut: goc
+    disabled: false
+    timeout: 6.0
+
+  - name: brave
+    engine: brave
+    shortcut: br
+    disabled: false
+    timeout: 6.0
+
+  - name: bing
+    engine: bing
+    shortcut: bi
+    disabled: false
+    timeout: 6.0
+
+  # Disable engines that frequently return anti-bot 'access denied' on dork syntax
+  - name: google
+    engine: google
+    shortcut: g
+    disabled: true
+
+  - name: duckduckgo
+    engine: duckduckgo
+    shortcut: ddg
+    disabled: true
+
+  - name: qwant
+    engine: qwant
+    shortcut: qw
+    disabled: true
