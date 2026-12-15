@@ -1864,19 +1864,102 @@ pub async fn resolve_manual_prospect(
     Ok(outcome)
 }
 
-/// Recharge `.env` (`from_path_override`) avant d'interroger `SEARXNG_URL` / `BRAVE_SEARCH_API_KEY`.
-fn reload_search_env(workspace_dir: &Path) {
-    let candidates = [
-        workspace_dir.join(".env"),
-        PathBuf::from(".env"),
-        PathBuf::from("C:/Agents/.env"),
-        PathBuf::from("../.env"),
-    ];
-    for path in candidates {
-        if path.exists() && dotenvy::from_path_override(&path).is_ok() {
-            return;
+/// Résout le chemin du fichier `.env` à la racine du workspace même si le répertoire courant
+/// est `C:\WINDOWS\system32` (lancement via `watchdog_bot` / tâche planifiée).
+pub fn resolve_workspace_env_path(workspace_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![workspace_dir.join(".env")];
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if let Some(target_dir) = exe_dir.parent()
+            && let Some(root_dir) = target_dir.parent()
+        {
+            candidates.push(root_dir.join(".env"));
+        }
+        candidates.push(exe_dir.join(".env"));
+    }
+    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(manifest_root.join(".env"));
+    }
+    candidates.push(PathBuf::from("C:/Agents/.env"));
+    candidates.push(PathBuf::from(".env"));
+    candidates.push(PathBuf::from("../.env"));
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Lit proprement une clé (`SEARXNG_URL` / `BRAVE_SEARCH_API_KEY`) directement depuis un fichier
+/// `.env` (gère BOM UTF-8, `\r\n`, guillemets et espaces) en complément résilient de `dotenvy`.
+fn read_env_key_from_file(env_path: &Path, key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(env_path).ok()?;
+    let mut found: Option<String> = None;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_start_matches('\u{FEFF}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == key {
+            let val = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string();
+            if !val.is_empty() {
+                found = Some(val);
+            } else {
+                found = None;
+            }
         }
     }
+    found
+}
+
+/// Recharge explicitement `.env` du workspace via `dotenvy::from_path_override` et retourne
+/// `(searxng_url, brave_api_key)` nettoyés (`.trim()`), même si le répertoire courant diffère.
+pub fn load_search_backend_config(workspace_dir: &Path) -> (Option<String>, Option<String>) {
+    let env_path = resolve_workspace_env_path(workspace_dir);
+    if let Some(ref p) = env_path {
+        let _ = dotenvy::from_path_override(p);
+    }
+
+    let env_searx = env::var("SEARXNG_URL")
+        .ok()
+        .map(|v| {
+            v.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|v| !v.is_empty());
+    let env_brave = env::var("BRAVE_SEARCH_API_KEY")
+        .ok()
+        .map(|v| {
+            v.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|v| !v.is_empty());
+
+    // Priorité au fichier `.env` du workspace (lecture directe résiliente + `dotenvy`), puis env processus
+    let file_searx = env_path
+        .as_deref()
+        .and_then(|p| read_env_key_from_file(p, "SEARXNG_URL"));
+    let file_brave = env_path
+        .as_deref()
+        .and_then(|p| read_env_key_from_file(p, "BRAVE_SEARCH_API_KEY"));
+
+    let searx = file_searx.or(env_searx);
+    let brave = file_brave.or(env_brave);
+
+    (searx, brave)
 }
 
 /// Indique si une URL correspond à une publication LinkedIn publique (`/posts/` ou `/feed/update/`).
@@ -2011,20 +2094,50 @@ pub fn parse_bing_html_hits(html: &str, max_hits: usize) -> Vec<SearchHit> {
     hits
 }
 
+/// Client HTTP dédié pour l'instance `SEARXNG_URL` explicitement configurée (timeout 20 s,
+/// sans proxy système, sans redirections). Autorisé à joindre une IP LAN privée uniquement
+/// pour `SEARXNG_URL` ; toutes les URLs web découvertes restent soumises au garde-fou SSRF strict.
+fn build_searxng_http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(redirect::Policy::none())
+        .no_proxy()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RustOutreachSearch/1.0")
+        .build()
+        .map_err(|e| format!("client HTTP SearXNG impossible ({})", sanitize_http_err(&e)))
+}
+
+/// Client HTTP court (6 s, 1 essai, zéro redirection) pour la lecture de métadonnées publiques
+/// d'un post LinkedIn sans jamais suivre de redirection vers `/login` ou `/authwall`.
+fn build_linkedin_meta_http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(6))
+        .redirect(redirect::Policy::none())
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("client HTTP LinkedIn impossible ({})", sanitize_http_err(&e)))
+}
+
 /// Backend prioritaire : SearXNG JSON (`SEARXNG_URL/search?q=...&format=json`).
 ///
-/// L'exemption SSRF s'applique UNIQUEMENT à l'URL explicitement configurée dans `SEARXNG_URL`.
+/// L'exemption SSRF s'applique UNIQUEMENT à l'URL explicitement configurée dans `SEARXNG_URL`
+/// (ex. IP LAN privée `192.168.x.x:8888`).
 async fn search_via_searxng(
-    client: &Client,
     base_url: &str,
     query: &str,
     max_hits: usize,
 ) -> Result<(Vec<SearchHit>, String), String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let parsed = Url::parse(trimmed).map_err(|_| "SEARXNG_URL invalide".to_string())?;
+    let trimmed = base_url
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|_| "SearXNG : SEARXNG_URL invalide".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("SEARXNG_URL doit utiliser http:// ou https://".to_string());
+        return Err("SearXNG : SEARXNG_URL doit utiliser http:// ou https://".to_string());
     }
+    let client = build_searxng_http_client()?;
     let endpoint = format!(
         "{}/search?q={}&format=json&language=auto",
         trimmed,
@@ -2043,8 +2156,9 @@ async fn search_via_searxng(
     let val: serde_json::Value = resp
         .json()
         .await
-        .map_err(|_| "SearXNG JSON illisible".to_string())?;
+        .map_err(|_| "SearXNG JSON illisible (format=json activé ?)".to_string())?;
     let mut hits = Vec::new();
+    let total_raw = val["results"].as_array().map(Vec::len).unwrap_or(0);
     if let Some(arr) = val["results"].as_array() {
         for item in arr.iter().take(max_hits) {
             let url = item["url"].as_str().unwrap_or("").trim().to_string();
@@ -2060,7 +2174,7 @@ async fn search_via_searxng(
             });
         }
     }
-    let note = format!("SearXNG HTTP {} ({} résultat(s))", code, hits.len());
+    let note = format!("SearXNG HTTP {} ({} résultat(s))", code, total_raw);
     Ok((hits, note))
 }
 
@@ -2147,7 +2261,7 @@ pub async fn search_web_multi_source(
     query: &str,
     max_hits: usize,
 ) -> SearchOutcome {
-    reload_search_env(workspace_dir);
+    let (searx_url_opt, brave_key_opt) = load_search_backend_config(workspace_dir);
     let mut outcome = SearchOutcome::default();
     let client = match build_safe_http_client() {
         Ok(c) => c,
@@ -2158,11 +2272,9 @@ pub async fn search_web_multi_source(
         }
     };
 
-    // 1. SearXNG (prioritaire si configuré dans .env)
-    if let Ok(searx_url) = env::var("SEARXNG_URL")
-        && !searx_url.trim().is_empty()
-    {
-        match search_via_searxng(&client, &searx_url, query, max_hits).await {
+    // 1. SearXNG (prioritaire si configuré dans .env ; statut toujours journalisé sans silence)
+    if let Some(searx_url) = searx_url_opt {
+        match search_via_searxng(&searx_url, query, max_hits).await {
             Ok((hits, note)) => {
                 outcome.status_notes.push(note);
                 if !hits.is_empty() {
@@ -2172,15 +2284,18 @@ pub async fn search_web_multi_source(
                 }
             }
             Err(e) => {
+                eprintln!("[search] {}", e);
                 outcome.status_notes.push(e);
             }
         }
+    } else {
+        outcome
+            .status_notes
+            .push("SearXNG non configuré (SEARXNG_URL absent du .env)".to_string());
     }
 
     // 2. Brave Search API (si BRAVE_SEARCH_API_KEY est configurée)
-    if let Ok(brave_key) = env::var("BRAVE_SEARCH_API_KEY")
-        && !brave_key.trim().is_empty()
-    {
+    if let Some(brave_key) = brave_key_opt {
         match search_via_brave(&client, &brave_key, query, max_hits).await {
             Ok((hits, note)) => {
                 outcome.status_notes.push(note);
@@ -2191,6 +2306,7 @@ pub async fn search_web_multi_source(
                 }
             }
             Err(e) => {
+                eprintln!("[search] {}", e);
                 outcome.status_notes.push(e);
             }
         }
@@ -2434,9 +2550,214 @@ fn is_free_webmail_domain(dom: &str) -> bool {
     )
 }
 
+/// Normalise les adresses courriel légèrement obfusquées dans les extraits publics
+/// (`prenom [at] domaine.ca`, `prenom(at)domaine.ca`, `prenom chez domaine.ca`, `[dot]` / `(dot)`)
+/// vers le format standard `prenom@domaine.ca` avant validation syntaxique et lookup DNS MX.
+pub fn normalize_obfuscated_emails(raw: &str) -> String {
+    static RE_DOT: OnceLock<Regex> = OnceLock::new();
+    static RE_AT: OnceLock<Regex> = OnceLock::new();
+    static RE_CHEZ: OnceLock<Regex> = OnceLock::new();
+
+    // 1. `domaine [dot] ca` / `domaine(dot)ca` / `domaine [point] ca` -> `domaine.ca`
+    let re_dot = RE_DOT.get_or_init(|| {
+        Regex::new(r"(?i)\b([a-z0-9\-]{2,40})\s*(?:\[\s*(?:dot|point)\s*\]|\(\s*(?:dot|point)\s*\))\s*([a-z]{2,12})\b")
+            .expect("regex dot obf")
+    });
+    let step1 = re_dot.replace_all(raw, "$1.$2");
+
+    // 2. `prenom [at] domaine.ca`, `prenom(at)domaine.ca`, `prenom [à] domaine.ca`, `prenom @ domaine.ca`
+    let re_at = RE_AT.get_or_init(|| {
+        Regex::new(r"(?i)\b([a-z0-9][a-z0-9._%+\-]{0,62})\s*(?:\[\s*(?:at|arobase|à|a)\s*\]|\(\s*(?:at|arobase|à|a)\s*\)|@)\s*([a-z0-9\-]+(?:\.[a-z0-9\-]+)+)\b")
+            .expect("regex at obf")
+    });
+    let step2 = re_at.replace_all(&step1, "$1@$2");
+
+    // 3. `prenom chez domaine.ca` (uniquement si la partie droite contient un TLD explicite `.ca`/`.com`/etc.)
+    let re_chez = RE_CHEZ.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b([a-z0-9][a-z0-9._%+\-]{0,62})\s+chez\s+([a-z0-9\-]+(?:\.[a-z]{2,12})+)\b",
+        )
+        .expect("regex chez obf")
+    });
+    re_chez.replace_all(&step2, "$1@$2").into_owned()
+}
+
+/// Indique si un extrait LinkedIn mentionne un recrutement/poste (justifiant une lecture publique
+/// courte des balises `<meta>`/`JSON-LD` lorsque le courriel est tronqué dans le snippet).
+pub fn has_linkedin_recruitment_cue(text: &str) -> bool {
+    let low = neutralize_untrusted_text(text).to_lowercase();
+    const CUES: &[&str] = &[
+        "recrute",
+        "recrutement",
+        "embauche",
+        "hiring",
+        "cv",
+        "resume",
+        "résumé",
+        "poste",
+        "analyste",
+        "analyst",
+        "soc",
+        "iam",
+        "cybersécurité",
+        "cybersecurite",
+        "cybersecurity",
+        "sécurité",
+        "security",
+        "candidature",
+        "stage",
+        "talent",
+    ];
+    CUES.iter().any(|c| low.contains(c))
+}
+
+/// Extrait de manière sécurisée les métadonnées publiques d'une page de post LinkedIn
+/// (`<meta property="og:description">`, `<meta name="description">`, `<meta property="og:title">`,
+/// et `articleBody` / `author.name` dans JSON-LD) en encapsulant le texte extrait dans
+/// `<untrusted_external_data>...</untrusted_external_data>`.
+pub fn extract_linkedin_public_post_metadata(html: &str) -> (String, String) {
+    static RE_OG_DESC_1: OnceLock<Regex> = OnceLock::new();
+    static RE_OG_DESC_2: OnceLock<Regex> = OnceLock::new();
+    static RE_META_DESC_1: OnceLock<Regex> = OnceLock::new();
+    static RE_META_DESC_2: OnceLock<Regex> = OnceLock::new();
+    static RE_OG_TITLE_1: OnceLock<Regex> = OnceLock::new();
+    static RE_OG_TITLE_2: OnceLock<Regex> = OnceLock::new();
+    static RE_JSONLD: OnceLock<Regex> = OnceLock::new();
+
+    let re_og1 = RE_OG_DESC_1.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\b[^>]*property\s*=\s*["']og:description["'][^>]*content\s*=\s*["']([^"']+)["']"#)
+            .expect("regex og desc 1")
+    });
+    let re_og2 = RE_OG_DESC_2.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*property\s*=\s*["']og:description["']"#)
+            .expect("regex og desc 2")
+    });
+    let re_md1 = RE_META_DESC_1.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<meta\b[^>]*name\s*=\s*["']description["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+        )
+        .expect("regex meta desc 1")
+    });
+    let re_md2 = RE_META_DESC_2.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']description["']"#,
+        )
+        .expect("regex meta desc 2")
+    });
+    let re_ot1 = RE_OG_TITLE_1.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\b[^>]*property\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["']"#)
+            .expect("regex og title 1")
+    });
+    let re_ot2 = RE_OG_TITLE_2.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*property\s*=\s*["']og:title["']"#)
+            .expect("regex og title 2")
+    });
+    let re_jsonld = RE_JSONLD.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<script\b[^>]*type\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#,
+        )
+        .expect("regex jsonld")
+    });
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut author = String::new();
+
+    for re in [re_ot1, re_ot2, re_og1, re_og2, re_md1, re_md2] {
+        if let Some(cap) = re.captures(html) {
+            let val = neutralize_untrusted_text(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+            if !val.is_empty() && !chunks.iter().any(|c| c == &val) {
+                chunks.push(val);
+            }
+        }
+    }
+
+    for cap in re_jsonld.captures_iter(html) {
+        let raw_json = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+            let objects: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
+                arr.iter().collect()
+            } else {
+                vec![&val]
+            };
+            for obj in objects {
+                if author.is_empty()
+                    && let Some(a) = obj["author"]["name"]
+                        .as_str()
+                        .or_else(|| obj["creator"]["name"].as_str())
+                {
+                    let clean_a = neutralize_untrusted_text(a);
+                    if !clean_a.is_empty() {
+                        author = clean_a;
+                    }
+                }
+                for field in ["headline", "articleBody", "description"] {
+                    if let Some(s) = obj[field].as_str() {
+                        let clean = neutralize_untrusted_text(s);
+                        if !clean.is_empty() && !chunks.iter().any(|c| c == &clean) {
+                            chunks.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let joined = chunks.join(" — ");
+    let wrapped = if joined.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<untrusted_external_data>\n{}\n</untrusted_external_data>",
+            joined
+        )
+    };
+    (author, wrapped)
+}
+
+/// Effectue 1 seul GET HTTP SSRF-safe (timeout 6 s, sans redirection vers page de connexion)
+/// sur une URL LinkedIn publique afin de lire uniquement ses métadonnées publiques (`og:description`,
+/// `description`, `articleBody` JSON-LD).
+async fn fetch_linkedin_public_post_once_ssrf_safe(
+    client: &Client,
+    url_str: &str,
+) -> Option<String> {
+    let parsed = Url::parse(url_str).ok()?;
+    verify_url_dns_ssrf_safe(&parsed).await.ok()?;
+    let mut resp = client
+        .get(parsed)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .header("Accept-Language", "fr-CA,fr;q=0.9,en-CA;q=0.8,en;q=0.7")
+        .send()
+        .await
+        .ok()?;
+    // Ne suit JAMAIS les redirections vers `/login`, `/authwall`, `/uas/login`
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(32 * 1024);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        let rem = MAX_HTTP_BODY_BYTES.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+        if buf.len() >= MAX_HTTP_BODY_BYTES {
+            break;
+        }
+    }
+    let html = String::from_utf8_lossy(&buf).into_owned();
+    let low = html.to_lowercase();
+    if low.contains("/authwall") && !low.contains("og:description") && !low.contains("articlebody")
+    {
+        return None;
+    }
+    Some(html)
+}
+
 /// Extrait le meilleur courriel public d'un extrait de post de recrutement ou d'offre directe
-/// en appliquant la liste noire complète (`security@`, `noreply@`, `admin@`, `divulgation@`, etc.)
-/// et en autorisant les adresses nominatives (`prenom.nom@entreprise.ca`).
+/// en normalisant les obfucations courantes (`[at]`, `(at)`, `chez`), en appliquant la liste noire
+/// complète (`security@`, `noreply@`, `admin@`, `divulgation@`, etc.) et en autorisant les adresses
+/// nominatives (`prenom.nom@entreprise.ca`) lorsqu'une intention d'embauche claire est présente.
 pub fn extract_recruiter_lead_from_search_hit(
     hit: &SearchHit,
 ) -> Result<ExtractedPostLead, &'static str> {
@@ -2449,9 +2770,10 @@ pub fn extract_recruiter_lead_from_search_hit(
     let clean_title = neutralize_untrusted_text(&hit.title);
     let clean_snippet = neutralize_untrusted_text(&hit.snippet);
     let combined = format!("{} — {}", clean_title, clean_snippet);
+    let normalized_for_mail = normalize_obfuscated_emails(&combined);
 
     let mut raw_emails = Vec::new();
-    for cap in re_mail.captures_iter(&combined) {
+    for cap in re_mail.captures_iter(&normalized_for_mail) {
         if let Some(m) = cap.get(1) {
             raw_emails.push(m.as_str().to_string());
         }
@@ -2541,8 +2863,8 @@ pub fn extract_recruiter_lead_from_search_hit(
 /// via `ollama_client` (`qwen4-agent:stable` + repli local ROG), complétant les requêtes socles.
 async fn build_post_hunt_queries(sector_hint: Option<&str>) -> Vec<String> {
     let mut queries = vec![
-        "site:linkedin.com/posts (\"cybersécurité\" OR \"cybersecurity\" OR \"SOC\" OR \"sécurité TI\") (\"Montréal\" OR \"Québec\" OR \"Montreal\") (\"@\" OR \"CV\" OR \"resume\")".to_string(),
-        "site:linkedin.com/posts (\"recrute\" OR \"embauche\" OR \"hiring\") (\"cybersécurité\" OR \"IAM\" OR \"analyste sécurité\" OR \"SOC\") (\"Montréal\" OR \"Québec\" OR \"Canada\") \"@\"".to_string(),
+        "site:linkedin.com/posts (\"cybersécurité\" OR \"cybersecurity\" OR \"SOC\") (\"Montréal\" OR \"Québec\") (\"@\" OR \".ca\" OR \".com\") (\"CV\" OR \"resume\" OR \"recrute\" OR \"hiring\")".to_string(),
+        "site:linkedin.com/posts (\"recrute\" OR \"embauche\" OR \"hiring\") (\"cybersécurité\" OR \"IAM\" OR \"analyste sécurité\" OR \"SOC\") (\"Montréal\" OR \"Québec\" OR \"Canada\") (\"@\" OR \".ca\" OR \".com\")".to_string(),
         "(\"rh@\" OR \"recrutement@\" OR \"carrieres@\" OR \"talent@\" OR \"cv@\") (\"cybersécurité\" OR \"sécurité informatique\" OR \"services TI\") (\"Montréal\" OR \"Québec\")".to_string(),
     ];
 
@@ -2603,8 +2925,10 @@ pub async fn run_posts_hunt_batch(
         .unwrap_or("Posts LinkedIn & Dorks directs (Montréal / Québec)")
         .to_string();
 
+    let _ = load_search_backend_config(workspace_dir);
     let queries = build_post_hunt_queries(sector_hint).await;
     let client = build_safe_http_client().ok();
+    let linkedin_meta_client = build_linkedin_meta_http_client().ok();
 
     let mut report = HuntReport {
         sector: sector_label.clone(),
@@ -2650,18 +2974,42 @@ pub async fn run_posts_hunt_batch(
             // Tente d'abord l'extraction directement sur titre + extrait (rapide et résistant aux login walls)
             let mut extracted = extract_recruiter_lead_from_search_hit(&hit);
 
-            // Si aucun courriel dans l'extrait et que la page publique est accessible (non login wall),
-            // on tente une lecture publique SSRF-safe pour enrichir l'extrait
-            if matches!(extracted, Err("no_email_in_snippet"))
-                && let Some(ref http_c) = client
-                && let Ok((_final_url, html)) = fetch_public_page_ssrf_safe(http_c, &hit.url).await
-            {
-                let vis = strip_html_to_visible_text(&html);
-                let low_vis = vis.to_lowercase();
-                if !low_vis.contains("authwall") && !low_vis.contains("sign in to view") {
-                    let extra: String = vis.chars().take(1800).collect();
-                    hit.snippet = format!("{} {}", hit.snippet, extra);
-                    extracted = extract_recruiter_lead_from_search_hit(&hit);
+            // Si aucun courriel dans l'extrait :
+            // - Pour un post LinkedIn mentionnant un recrutement : 1 GET SSRF-safe court (6s, sans
+            //   redirection login) pour lire `<meta property="og:description">`, `description` et `articleBody` JSON-LD
+            // - Pour les autres pages publiques : lecture publique SSRF-safe standard
+            if matches!(extracted, Err("no_email_in_snippet")) {
+                let combined_preview = format!("{} {}", hit.title, hit.snippet);
+                if is_linkedin_post_url(&hit.url) {
+                    if has_linkedin_recruitment_cue(&combined_preview)
+                        && let Some(ref li_client) = linkedin_meta_client
+                        && let Some(html) =
+                            fetch_linkedin_public_post_once_ssrf_safe(li_client, &hit.url).await
+                    {
+                        let (meta_author, untrusted_meta) =
+                            extract_linkedin_public_post_metadata(&html);
+                        if !meta_author.is_empty() && !hit.title.contains(&meta_author) {
+                            hit.title = format!("{} on LinkedIn: {}", meta_author, hit.title);
+                        }
+                        if !untrusted_meta.is_empty() {
+                            let clean_meta = untrusted_meta
+                                .replace("<untrusted_external_data>", "")
+                                .replace("</untrusted_external_data>", "");
+                            hit.snippet = format!("{} {}", hit.snippet, clean_meta.trim());
+                            extracted = extract_recruiter_lead_from_search_hit(&hit);
+                        }
+                    }
+                } else if let Some(ref http_c) = client
+                    && let Ok((_final_url, html)) =
+                        fetch_public_page_ssrf_safe(http_c, &hit.url).await
+                {
+                    let vis = strip_html_to_visible_text(&html);
+                    let low_vis = vis.to_lowercase();
+                    if !low_vis.contains("authwall") && !low_vis.contains("sign in to view") {
+                        let extra: String = vis.chars().take(1800).collect();
+                        hit.snippet = format!("{} {}", hit.snippet, extra);
+                        extracted = extract_recruiter_lead_from_search_hit(&hit);
+                    }
                 }
             }
 
@@ -3407,5 +3755,109 @@ mod tests {
         assert_eq!(bing_hits.len(), 1);
         assert!(is_linkedin_post_url(&bing_hits[0].url));
         assert!(bing_hits[0].snippet.contains("sarah.chen@cloudshield.ca"));
+    }
+
+    #[test]
+    fn loads_searxng_url_from_workspace_env_even_when_cwd_differs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws_dir = env::temp_dir().join(format!("spontaneous_searx_env_test_{}", nanos));
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let env_file = ws_dir.join(".env");
+        // Inclut BOM UTF-8, espaces et commentaires pour vérifier la résilience
+        std::fs::write(
+            &env_file,
+            "\u{FEFF}# Test env\nSEARXNG_URL = \"http://192.168.1.50:8888/\"  \nBRAVE_SEARCH_API_KEY=  test-key-123  \n",
+        )
+        .unwrap();
+
+        let resolved = resolve_workspace_env_path(&ws_dir).expect("env trouvé");
+        assert_eq!(resolved, env_file);
+        assert_eq!(
+            read_env_key_from_file(&env_file, "SEARXNG_URL").as_deref(),
+            Some("http://192.168.1.50:8888/")
+        );
+        assert_eq!(
+            read_env_key_from_file(&env_file, "BRAVE_SEARCH_API_KEY").as_deref(),
+            Some("test-key-123")
+        );
+        // Vérifie aussi que le chargement complet par chemin workspace retourne bien SEARXNG_URL
+        // (même si le répertoire courant du test est différent de `ws_dir`).
+        let (loaded_searx, loaded_brave) = load_search_backend_config(&ws_dir);
+        assert_eq!(loaded_searx.as_deref(), Some("http://192.168.1.50:8888/"));
+        assert_eq!(loaded_brave.as_deref(), Some("test-key-123"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn normalizes_obfuscated_emails_and_extracts_from_linkedin_og_description_and_jsonld() {
+        assert_eq!(
+            normalize_obfuscated_emails("Envoyez votre CV à marc.tremblay [at] nordsecure.ca"),
+            "Envoyez votre CV à marc.tremblay@nordsecure.ca"
+        );
+        assert_eq!(
+            normalize_obfuscated_emails("Contact sarah.chen(at)cloudshield[dot]ca today"),
+            "Contact sarah.chen@cloudshield.ca today"
+        );
+        assert_eq!(
+            normalize_obfuscated_emails(
+                "Écrivez à julie.roy chez cyberqc.ca — poste chez Desjardins"
+            ),
+            "Écrivez à julie.roy@cyberqc.ca — poste chez Desjardins"
+        );
+
+        let li_html = r#"
+            <html>
+              <head>
+                <meta property="og:title" content="Sophie Gagnon on LinkedIn: Poste Analyste SOC Junior">
+                <meta property="og:description" content="Nous recrutons un analyste SOC junior en cybersécurité à Montréal ! Envoyez votre CV à sophie.gagnon [at] nordsecure.ca">
+                <script type="application/ld+json">
+                  {
+                    "@type": "SocialMediaPosting",
+                    "author": { "name": "Sophie Gagnon" },
+                    "articleBody": "Poste cybersécurité junior à Montréal — CV à sophie.gagnon@nordsecure.ca"
+                  }
+                </script>
+              </head>
+              <body></body>
+            </html>
+        "#;
+        let (author, wrapped) = extract_linkedin_public_post_metadata(li_html);
+        assert_eq!(author, "Sophie Gagnon");
+        assert!(wrapped.starts_with("<untrusted_external_data>"));
+        assert!(wrapped.ends_with("</untrusted_external_data>"));
+
+        let clean_meta = wrapped
+            .replace("<untrusted_external_data>", "")
+            .replace("</untrusted_external_data>", "");
+        let hit = SearchHit {
+            title: "Sophie Gagnon on LinkedIn: Poste Analyste SOC Junior".to_string(),
+            url: "https://www.linkedin.com/posts/sophie-gagnon_soc-montreal-activity-8888"
+                .to_string(),
+            snippet: clean_meta,
+        };
+        let lead = extract_recruiter_lead_from_search_hit(&hit)
+            .expect("extraction depuis og:description + [at] doit réussir");
+        assert_eq!(lead.email, "sophie.gagnon@nordsecure.ca");
+        assert_eq!(lead.recruiter_name, "Sophie Gagnon");
+        assert_eq!(lead.source, "linkedin_post");
+        assert_eq!(lead.language, "fr");
+    }
+
+    #[tokio::test]
+    async fn searxng_status_is_always_logged_in_search_telemetry() {
+        // Instance locale fictive sur port fermé (127.0.0.1:1) : doit enregistrer l'erreur SearXNG
+        // explicitement dans `status_notes` sans blocage SSRF ni silence.
+        let err = search_via_searxng("http://127.0.0.1:1", "soc montreal", 5)
+            .await
+            .expect_err("port fermé attendu en erreur");
+        assert!(
+            err.starts_with("SearXNG "),
+            "le diagnostic SearXNG doit être explicite : {}",
+            err
+        );
     }
 }

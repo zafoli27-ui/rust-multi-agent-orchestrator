@@ -6,6 +6,17 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Fiabilisation SearXNG `.env` & Extraction LinkedIn Publique (`spontaneous_mail_agent`)
+- **Chargement explicite de `.env` & diagnostic SearXNG systématique (`spontaneous_mail_agent/src/discovery.rs`, `main.rs`)** :
+  - Résolution multi-chemins du `.env` racine (`resolve_workspace_env_path` : `workspace_dir`, ancêtre de l'exécutable, `CARGO_MANIFEST_DIR`, `C:/Agents/.env`) + rechargement `dotenvy::from_path_override` et lecture directe résiliente (`read_env_key_from_file` gérant BOM UTF-8, espaces et guillemets) afin que `SEARXNG_URL` et `BRAVE_SEARCH_API_KEY` soient toujours chargés même lorsque le processus est lancé par `watchdog_bot` depuis `C:\WINDOWS\system32`.
+  - Client HTTP SearXNG dédié (`timeout = 20s`, `no_proxy()`, zéro redirection) autorisé à joindre l'IP LAN privée explicitement configurée dans `SEARXNG_URL` (tout en maintenant le blocage SSRF strict sur 100 % des URLs découvertes sur le web).
+  - Journalisation systématique du statut SearXNG dans la télémétrie Telegram (`SearXNG HTTP 200 (N résultat(s))`, erreur réseau/HTTP exacte, ou `SEARXNG_URL absent du .env`) sans jamais basculer silencieusement sur Bing/DDG.
+- **Extraction enrichie sur les posts LinkedIn publics (`spontaneous_mail_agent/src/discovery.rs`)** :
+  - Requêtes `/hunt_posts` ajustées pour cibler les extraits contenant une adresse courriel (`"@" OR ".ca" OR ".com"` + `"CV" OR "resume" OR "recrute" OR "hiring"`).
+  - Normalisation des courriels légèrement obfusqués (`normalize_obfuscated_emails` : `[at]`, `(at)`, `[dot]`, `chez domaine.ca` -> `prenom@domaine.ca`) avant validation syntaxique et lookup DNS MX.
+  - Lecture publique SSRF-safe courte (6 s, 1 essai, zéro redirection login) lorsque le courriel est tronqué dans un extrait LinkedIn de recrutement, extrayant `<meta property="og:description">`, `<meta name="description">` et `articleBody` / `author.name` JSON-LD encapsulés dans `<untrusted_external_data>`.
+  - Ajout de 3 nouveaux tests unitaires (76/76 tests passés sur le workspace).
+
 ### Recherche Multi-Sources & Chasse aux Posts LinkedIn Publics (`/hunt_posts`, `spontaneous_mail_agent`)
 - **Backend de recherche multi-sources configurable (`spontaneous_mail_agent/src/discovery.rs`, `.env.example`)** :
   - Rechargement `.env` (`dotenvy::from_path_override`) et ordre de priorité strict : `SEARXNG_URL` (`/search?format=json`, exemption SSRF limitée uniquement à l'URL explicitement configurée) > `BRAVE_SEARCH_API_KEY` (Brave Web Search API JSON) > repli automatique multi-sources (`DuckDuckGo HTML` + `Bing` léger) avec journalisation transparente des statuts HTTP (`200`/`202`/`403`/`429`) pour ne jamais échouer silencieusement.

@@ -584,7 +584,7 @@ fn format_hunt_batch_summary(
         let notes: Vec<&str> = report
             .search_status_notes
             .iter()
-            .take(4)
+            .take(6)
             .map(String::as_str)
             .collect();
         lines.push(format!("📡 Statuts HTTP : {}", notes.join(" | ")));
