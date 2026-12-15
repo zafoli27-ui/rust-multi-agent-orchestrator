@@ -6,6 +6,14 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Durcissement Filtre `[Dork]` & Circuit-Breaker LinkedIn (`spontaneous_mail_agent`)
+- **Filtre métier + Québec sur les dorks directs (`spontaneous_mail_agent/src/discovery.rs`)** :
+  - Ajout de `validate_direct_dork_lead()` appliqué à tout prospect issu de `direct_dork` ou d'un repli générique `info@`/`contact@` : exige un lien réel TI / cybersécurité / logiciel / service technique ET une présence confirmée au Québec / Montréal / Canada (avec vérification sur la page d'accueil en cas de snippet court), tout en interdisant le repli `info@`/`contact@` sur un domaine `.com` générique sans ancrage québécois explicite (rejette `contact@soaps.com`, accepte une PME TI québécoise `.ca`).
+- **Circuit-breaker LinkedIn `999`/`403`/authwall & requêtes SearXNG optimisées (`spontaneous_mail_agent/src/discovery.rs`)** :
+  - Dès qu'un GET LinkedIn renvoie `HTTP 999`, `403`, `429` ou une redirection/page `authwall`/`login`, journalise le statut dans la télémétrie Telegram et désactive immédiatement les GET LinkedIn suivants pour la session en cours.
+  - Enrichissement des requêtes SearXNG de `/hunt_posts` avec `site:linkedin.com/posts "@"` et des dorks explicites `(site:.ca OR site:.qc.ca)` ciblant `rh@`, `recrutement@`, `carrieres@`, `careers@`, `talent@`, `cv@` en cybersécurité / TI au Québec/Montréal.
+  - Ajout du test unitaire `direct_dork_gate_rejects_off_topic_soaps_com_and_accepts_quebec_it_sme` (77/77 tests passés sur le workspace).
+
 ### Fiabilisation SearXNG `.env` & Extraction LinkedIn Publique (`spontaneous_mail_agent`)
 - **Chargement explicite de `.env` & diagnostic SearXNG systématique (`spontaneous_mail_agent/src/discovery.rs`, `main.rs`)** :
   - Résolution multi-chemins du `.env` racine (`resolve_workspace_env_path` : `workspace_dir`, ancêtre de l'exécutable, `CARGO_MANIFEST_DIR`, `C:/Agents/.env`) + rechargement `dotenvy::from_path_override` et lecture directe résiliente (`read_env_key_from_file` gérant BOM UTF-8, espaces et guillemets) afin que `SEARXNG_URL` et `BRAVE_SEARCH_API_KEY` soient toujours chargés même lorsque le processus est lancé par `watchdog_bot` depuis `C:\WINDOWS\system32`.

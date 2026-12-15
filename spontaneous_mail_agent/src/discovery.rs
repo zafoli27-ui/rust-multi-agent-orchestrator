@@ -2714,28 +2714,61 @@ pub fn extract_linkedin_public_post_metadata(html: &str) -> (String, String) {
     (author, wrapped)
 }
 
+enum LinkedInFetchResult {
+    Html(String),
+    Blocked { reason: String },
+    Failed,
+}
+
 /// Effectue 1 seul GET HTTP SSRF-safe (timeout 6 s, sans redirection vers page de connexion)
 /// sur une URL LinkedIn publique afin de lire uniquement ses métadonnées publiques (`og:description`,
-/// `description`, `articleBody` JSON-LD).
+/// `description`, `articleBody` JSON-LD). Retourne `Blocked` si HTTP 999/403/429 ou authwall/login.
 async fn fetch_linkedin_public_post_once_ssrf_safe(
     client: &Client,
     url_str: &str,
-) -> Option<String> {
-    let parsed = Url::parse(url_str).ok()?;
-    verify_url_dns_ssrf_safe(&parsed).await.ok()?;
-    let mut resp = client
+) -> LinkedInFetchResult {
+    let Ok(parsed) = Url::parse(url_str) else {
+        return LinkedInFetchResult::Failed;
+    };
+    if verify_url_dns_ssrf_safe(&parsed).await.is_err() {
+        return LinkedInFetchResult::Failed;
+    }
+    let Ok(mut resp) = client
         .get(parsed)
         .header("Accept", "text/html,application/xhtml+xml")
         .header("Accept-Language", "fr-CA,fr;q=0.9,en-CA;q=0.8,en;q=0.7")
         .send()
         .await
-        .ok()?;
-    // Ne suit JAMAIS les redirections vers `/login`, `/authwall`, `/uas/login`
-    if !resp.status().is_success() {
-        return None;
+    else {
+        return LinkedInFetchResult::Failed;
+    };
+
+    let code = resp.status().as_u16();
+    if matches!(code, 999 | 403 | 429) {
+        return LinkedInFetchResult::Blocked {
+            reason: format!("HTTP {}", code),
+        };
     }
+    if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if loc.contains("login") || loc.contains("authwall") || loc.contains("checkpoint") {
+            return LinkedInFetchResult::Blocked {
+                reason: format!("HTTP {} -> authwall/login", code),
+            };
+        }
+        return LinkedInFetchResult::Failed;
+    }
+    if !resp.status().is_success() {
+        return LinkedInFetchResult::Failed;
+    }
+
     let mut buf = Vec::with_capacity(32 * 1024);
-    while let Some(chunk) = resp.chunk().await.ok()? {
+    while let Ok(Some(chunk)) = resp.chunk().await {
         let rem = MAX_HTTP_BODY_BYTES.saturating_sub(buf.len());
         if rem == 0 {
             break;
@@ -2747,11 +2780,206 @@ async fn fetch_linkedin_public_post_once_ssrf_safe(
     }
     let html = String::from_utf8_lossy(&buf).into_owned();
     let low = html.to_lowercase();
-    if low.contains("/authwall") && !low.contains("og:description") && !low.contains("articlebody")
+    if (low.contains("/authwall") || low.contains("uas/login") || low.contains("sign in to view"))
+        && !low.contains("og:description")
+        && !low.contains("articlebody")
     {
-        return None;
+        return LinkedInFetchResult::Blocked {
+            reason: "authwall/login".to_string(),
+        };
     }
-    Some(html)
+    LinkedInFetchResult::Html(html)
+}
+
+/// Vérifie la pertinence métier (TI / cybersécurité / logiciel / service technique) ET l'ancrage
+/// géographique (Québec / Montréal / Canada) pour tout prospect issu d'un dork direct (`direct_dork`)
+/// ou d'un repli générique (`info@` / `contact@`).
+/// Interdit strictement `info@`/`contact@` sur un domaine `.com` générique sans contexte québécois
+/// ET TI/cybersécurité explicite.
+pub fn validate_direct_dork_lead(
+    lead: &ExtractedPostLead,
+    extra_homepage_html: Option<&str>,
+) -> Result<(), String> {
+    let is_direct_dork = lead.source == "direct_dork";
+    let is_generic = is_generic_fallback_email(&lead.email);
+    if !is_direct_dork && !is_generic {
+        return Ok(());
+    }
+
+    let norm_dom = normalize_domain(&lead.domain);
+    let mut combined =
+        format!("{} {} {}", lead.company, lead.domain, lead.post_excerpt).to_lowercase();
+    let mut html_vec = Vec::new();
+    if let Some(html) = extra_homepage_html {
+        let vis = strip_html_to_visible_text(html).to_lowercase();
+        let chars: Vec<char> = vis.chars().collect();
+        let head: String = chars.iter().take(3000).collect();
+        combined.push(' ');
+        combined.push_str(&head);
+        if chars.len() > 3000 {
+            let tail_start = chars.len().saturating_sub(3000);
+            let tail: String = chars[tail_start..].iter().collect();
+            combined.push(' ');
+            combined.push_str(&tail);
+        }
+        html_vec.push(html.to_string());
+    }
+
+    // 1. Rejet des sites/domaines génériques hors-sujet (médias, divertissement, commerce local)
+    is_company_context_relevant(&combined, &html_vec, "")?;
+    const EXTRA_OFF_TOPIC_CUES: &[&str] = &[
+        "soaps.com",
+        "soap opera",
+        "spoilers",
+        "tv show",
+        "celebrity",
+        "entertainment news",
+        "horoscope",
+        "recipes",
+        "cosmetics",
+        "fashion",
+    ];
+    if EXTRA_OFF_TOPIC_CUES
+        .iter()
+        .any(|bad| combined.contains(bad) || norm_dom.contains(bad))
+    {
+        return Err(format!(
+            "dork hors-sujet (domaine/contenu non technique : {})",
+            norm_dom
+        ));
+    }
+
+    // 2. Exige un signal explicite TI, cybersécurité, logiciel ou service technique professionnel
+    const TECH_SERVICE_CUES: &[&str] = &[
+        "cybersécurité",
+        "cybersecurite",
+        "cybersecurity",
+        "sécurité informatique",
+        "information security",
+        "infosec",
+        "services ti",
+        "soutien ti",
+        "informatique",
+        "solutions ti",
+        "sécurité ti",
+        "it security",
+        "it services",
+        "managed it",
+        "managed security",
+        "mssp",
+        "msp",
+        "soc ",
+        " soc",
+        "siem",
+        "mdr",
+        "iam",
+        "active directory",
+        "entra id",
+        "microsoft 365",
+        "cloud",
+        "infonuagique",
+        "azure",
+        "aws",
+        "logiciel",
+        "software",
+        "saas",
+        "devops",
+        "devsecops",
+        "réseau",
+        "reseau",
+        "network",
+        "infrastructure",
+        "système",
+        "system",
+        "ingénierie",
+        "ingenierie",
+        "engineering",
+        "automatisation",
+        "automation",
+        "technolog",
+        "data center",
+        "centre de données",
+        "télécom",
+        "telecom",
+    ];
+    let has_tech_context = TECH_SERVICE_CUES.iter().any(|kw| combined.contains(kw));
+    if !has_tech_context {
+        return Err(format!(
+            "dork hors-sujet : aucun lien TI/cybersécurité/technique confirmé pour {}",
+            norm_dom
+        ));
+    }
+
+    // 3. Vérification géographique Québec / Montréal / Canada
+    const QUEBEC_CUES: &[&str] = &[
+        "montréal",
+        "montreal",
+        "québec",
+        "quebec",
+        "longueuil",
+        "laval",
+        "brossard",
+        "gatineau",
+        "sherbrooke",
+        "trois-rivières",
+        "trois-rivieres",
+        "lévis",
+        "levis",
+        "saguenay",
+        "terrebonne",
+        "repentigny",
+        "saint-laurent",
+        "boucherville",
+        "pointe-claire",
+        "rive-sud",
+        "rive-nord",
+        ", qc",
+        " qc ",
+        "(qc)",
+        "qc,",
+        "qc h",
+        "qc g",
+        "qc j",
+        "(514)",
+        "514-",
+        "(438)",
+        "438-",
+        "(450)",
+        "450-",
+        "(418)",
+        "418-",
+        "(581)",
+        "581-",
+        "(819)",
+        "819-",
+    ];
+    let is_qc_domain = norm_dom.ends_with(".qc.ca") || norm_dom.ends_with(".quebec");
+    let is_ca_domain = norm_dom.ends_with(".ca");
+    let has_quebec_cue = is_qc_domain || QUEBEC_CUES.iter().any(|c| combined.contains(c));
+    let has_canada_cue = has_quebec_cue
+        || combined.contains("canada")
+        || combined.contains("canadien")
+        || combined.contains("canadian");
+
+    // Règle stricte : interdire `info@`/`contact@` sur un domaine `.com` (non `.ca`/`.qc.ca`)
+    // sans contexte québécois explicite
+    if is_generic && !is_ca_domain && !is_qc_domain && !has_quebec_cue {
+        return Err(format!(
+            "repli générique ({}) refusé sur domaine non-.ca sans ancrage québécois explicite",
+            lead.email
+        ));
+    }
+
+    // Pour tout dork direct, exige une présence confirmée au Québec/Montréal/Canada
+    // (ou domaine `.ca` avec contexte québécois/canadien ou PME TI `.ca` identifiée)
+    if !has_canada_cue && !(is_ca_domain && has_tech_context) {
+        return Err(format!(
+            "dork hors-Québec/Canada : aucune présence au Québec/Canada confirmée pour {}",
+            norm_dom
+        ));
+    }
+
+    Ok(())
 }
 
 /// Extrait le meilleur courriel public d'un extrait de post de recrutement ou d'offre directe
@@ -2863,9 +3091,11 @@ pub fn extract_recruiter_lead_from_search_hit(
 /// via `ollama_client` (`qwen4-agent:stable` + repli local ROG), complétant les requêtes socles.
 async fn build_post_hunt_queries(sector_hint: Option<&str>) -> Vec<String> {
     let mut queries = vec![
+        "site:linkedin.com/posts \"@\" (\"Montréal\" OR \"Québec\") (\"cybersécurité\" OR \"cybersecurity\" OR \"SOC\" OR \"analyste\")".to_string(),
         "site:linkedin.com/posts (\"cybersécurité\" OR \"cybersecurity\" OR \"SOC\") (\"Montréal\" OR \"Québec\") (\"@\" OR \".ca\" OR \".com\") (\"CV\" OR \"resume\" OR \"recrute\" OR \"hiring\")".to_string(),
-        "site:linkedin.com/posts (\"recrute\" OR \"embauche\" OR \"hiring\") (\"cybersécurité\" OR \"IAM\" OR \"analyste sécurité\" OR \"SOC\") (\"Montréal\" OR \"Québec\" OR \"Canada\") (\"@\" OR \".ca\" OR \".com\")".to_string(),
-        "(\"rh@\" OR \"recrutement@\" OR \"carrieres@\" OR \"talent@\" OR \"cv@\") (\"cybersécurité\" OR \"sécurité informatique\" OR \"services TI\") (\"Montréal\" OR \"Québec\")".to_string(),
+        "site:linkedin.com/posts (\"recrute\" OR \"embauche\" OR \"hiring\") (\"cybersécurité\" OR \"IAM\" OR \"analyste sécurité\" OR \"SOC\") (\"Montréal\" OR \"Québec\" OR \"Canada\") \"@\"".to_string(),
+        "(site:.ca OR site:.qc.ca) (\"rh@\" OR \"recrutement@\" OR \"carrieres@\" OR \"talent@\" OR \"cv@\") (\"cybersécurité\" OR \"sécurité informatique\" OR \"services TI\") (\"Montréal\" OR \"Québec\")".to_string(),
+        "(site:.ca OR site:.qc.ca) (\"rh@\" OR \"recrutement@\" OR \"careers@\" OR \"talent@\") (\"cybersecurity\" OR \"SOC\" OR \"IAM\" OR \"IT security\") (\"Montreal\" OR \"Quebec\")".to_string(),
     ];
 
     let sector_line = sector_hint
@@ -2946,6 +3176,7 @@ pub async fn run_posts_hunt_batch(
     let mut seen_emails = existing_emails.clone();
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut backends_seen: Vec<String> = Vec::new();
+    let mut linkedin_get_blocked = false;
 
     for query in queries {
         if report.ready.len() >= target {
@@ -2976,27 +3207,42 @@ pub async fn run_posts_hunt_batch(
 
             // Si aucun courriel dans l'extrait :
             // - Pour un post LinkedIn mentionnant un recrutement : 1 GET SSRF-safe court (6s, sans
-            //   redirection login) pour lire `<meta property="og:description">`, `description` et `articleBody` JSON-LD
+            //   redirection login) tant que LinkedIn n'a pas renvoyé 999/403/authwall dans cette session
             // - Pour les autres pages publiques : lecture publique SSRF-safe standard
             if matches!(extracted, Err("no_email_in_snippet")) {
                 let combined_preview = format!("{} {}", hit.title, hit.snippet);
                 if is_linkedin_post_url(&hit.url) {
-                    if has_linkedin_recruitment_cue(&combined_preview)
+                    if !linkedin_get_blocked
+                        && has_linkedin_recruitment_cue(&combined_preview)
                         && let Some(ref li_client) = linkedin_meta_client
-                        && let Some(html) =
-                            fetch_linkedin_public_post_once_ssrf_safe(li_client, &hit.url).await
                     {
-                        let (meta_author, untrusted_meta) =
-                            extract_linkedin_public_post_metadata(&html);
-                        if !meta_author.is_empty() && !hit.title.contains(&meta_author) {
-                            hit.title = format!("{} on LinkedIn: {}", meta_author, hit.title);
-                        }
-                        if !untrusted_meta.is_empty() {
-                            let clean_meta = untrusted_meta
-                                .replace("<untrusted_external_data>", "")
-                                .replace("</untrusted_external_data>", "");
-                            hit.snippet = format!("{} {}", hit.snippet, clean_meta.trim());
-                            extracted = extract_recruiter_lead_from_search_hit(&hit);
+                        match fetch_linkedin_public_post_once_ssrf_safe(li_client, &hit.url).await {
+                            LinkedInFetchResult::Html(html) => {
+                                let (meta_author, untrusted_meta) =
+                                    extract_linkedin_public_post_metadata(&html);
+                                if !meta_author.is_empty() && !hit.title.contains(&meta_author) {
+                                    hit.title =
+                                        format!("{} on LinkedIn: {}", meta_author, hit.title);
+                                }
+                                if !untrusted_meta.is_empty() {
+                                    let clean_meta = untrusted_meta
+                                        .replace("<untrusted_external_data>", "")
+                                        .replace("</untrusted_external_data>", "");
+                                    hit.snippet = format!("{} {}", hit.snippet, clean_meta.trim());
+                                    extracted = extract_recruiter_lead_from_search_hit(&hit);
+                                }
+                            }
+                            LinkedInFetchResult::Blocked { reason } => {
+                                linkedin_get_blocked = true;
+                                let note = format!(
+                                    "LinkedIn GET bloqué ({}) — lecture directe ignorée pour le reste de la session",
+                                    reason
+                                );
+                                if !report.search_status_notes.contains(&note) {
+                                    report.search_status_notes.push(note);
+                                }
+                            }
+                            LinkedInFetchResult::Failed => {}
                         }
                     }
                 } else if let Some(ref http_c) = client
@@ -3029,6 +3275,24 @@ pub async fn run_posts_hunt_batch(
                 }
                 Err(_) => continue,
             };
+
+            // Contrôle métier (TI/cybersécurité) + Québec/Canada pour tout `direct_dork` ou repli PME
+            if lead.source == "direct_dork" || is_generic_fallback_email(&lead.email) {
+                let mut gate_res = validate_direct_dork_lead(&lead, None);
+                if gate_res.is_err()
+                    && let Some(ref http_c) = client
+                    && let Ok((_u, home_html)) =
+                        fetch_public_page_ssrf_safe(http_c, &format!("https://{}/", lead.domain))
+                            .await
+                {
+                    gate_res = validate_direct_dork_lead(&lead, Some(&home_html));
+                }
+                if let Err(reason) = gate_res {
+                    report.filter_stats.off_topic_or_geo += 1;
+                    report.skipped.push((lead.domain, reason));
+                    continue;
+                }
+            }
 
             if seen_emails.contains(&lead.email) || seen_domains.contains(&lead.domain) {
                 report.filter_stats.duplicate += 1;
@@ -3858,6 +4122,57 @@ mod tests {
             err.starts_with("SearXNG "),
             "le diagnostic SearXNG doit être explicite : {}",
             err
+        );
+    }
+
+    #[test]
+    fn direct_dork_gate_rejects_off_topic_soaps_com_and_accepts_quebec_it_sme() {
+        // 1. Cas réel observé : `contact@soaps.com` issu d'un dork générique hors-sujet / hors-Québec -> rejeté
+        let soaps_lead = ExtractedPostLead {
+            company: "Soaps".to_string(),
+            domain: "soaps.com".to_string(),
+            email: "contact@soaps.com".to_string(),
+            recruiter_name: String::new(),
+            language: "en".to_string(),
+            source: "direct_dork".to_string(),
+            source_url: "https://soaps.com/contact".to_string(),
+            post_excerpt: "Soaps.com — Daily soap opera spoilers, recaps and TV show news. Contact us at contact@soaps.com.".to_string(),
+        };
+        assert!(
+            validate_direct_dork_lead(&soaps_lead, None).is_err(),
+            "contact@soaps.com doit être rejeté par le filtre métier + Québec"
+        );
+
+        // 2. Repli `info@` sur un domaine `.com` TI mais SANS ancrage québécois -> rejeté
+        let us_com_generic = ExtractedPostLead {
+            company: "AcmeCloud".to_string(),
+            domain: "acmecloud.com".to_string(),
+            email: "info@acmecloud.com".to_string(),
+            recruiter_name: String::new(),
+            language: "en".to_string(),
+            source: "direct_dork".to_string(),
+            source_url: "https://acmecloud.com/careers".to_string(),
+            post_excerpt: "AcmeCloud — Cybersecurity and cloud infrastructure in Austin, Texas. Email info@acmecloud.com.".to_string(),
+        };
+        assert!(
+            validate_direct_dork_lead(&us_com_generic, None).is_err(),
+            "info@ sur un .com sans ancrage québécois doit être rejeté"
+        );
+
+        // 3. PME TI québécoise légitime (`info@korpower.ca`) -> acceptée
+        let korpower_lead = ExtractedPostLead {
+            company: "Korpower".to_string(),
+            domain: "korpower.ca".to_string(),
+            email: "info@korpower.ca".to_string(),
+            recruiter_name: String::new(),
+            language: "fr".to_string(),
+            source: "direct_dork".to_string(),
+            source_url: "https://korpower.ca/carrieres".to_string(),
+            post_excerpt: "Korpower — Services TI, infrastructure réseau et cybersécurité pour PME à Montréal, Québec. Envoyez votre CV à info@korpower.ca.".to_string(),
+        };
+        assert!(
+            validate_direct_dork_lead(&korpower_lead, None).is_ok(),
+            "une PME TI québécoise légitime (.ca + contexte TI/Montréal) doit être acceptée"
         );
     }
 }
