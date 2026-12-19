@@ -1,11 +1,12 @@
 //! Client HTTP pure-Rust (`reqwest` + `rustls`) pour piloter le worker navigateur isolé
-//! `ats_worker` sur la tour RX (`RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN`, `RX_NOVNC_URL`).
+//! `ats_worker` sur la tour RX (`RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN`, `RX_NOVNC_URL`),
+//! aligné sur le contrat exact de `rx-node/ats_worker/worker.py` et `llm_mapper.py`.
 //!
 //! Règles de sécurité :
 //! - L'exemption SSRF sur IP LAN privée s'applique UNIQUEMENT à `RX_ATS_WORKER_URL`
 //!   explicitement configuré dans `.env` (`.no_proxy()`, zéro redirection).
-//! - `RX_WORKER_TOKEN` est envoyé uniquement dans les en-têtes d'authentification et n'est
-//!   jamais journalisé ni renvoyé sur Telegram.
+//! - `RX_WORKER_TOKEN` est envoyé uniquement dans les en-têtes d'authentification
+//!   (`Authorization: Bearer ...` + `X-Worker-Token: ...`) et n'est jamais journalisé.
 //! - Aucun CAPTCHA n'est résolu ni contourné automatiquement : sur `needs_human_captcha`,
 //!   l'agent alerte immédiatement l'opérateur sur Telegram avec le lien `RX_NOVNC_URL`
 //!   et attend son action explicite (`[✅ CAPTCHA résolu — Reprendre]` / `[⏭️ Ignorer]`).
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WORKER_TIMEOUT_SECS: u64 = 25;
 const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -70,7 +71,6 @@ impl AtsWorkerConfig {
 
         let worker_token = read_var("RX_WORKER_TOKEN").unwrap_or_default();
         let novnc_url = read_var("RX_NOVNC_URL").unwrap_or_else(|| {
-            // Repli lisible basé sur l'hôte du worker si RX_NOVNC_URL n'est pas encore défini
             let host = parsed.host_str().unwrap_or("localhost");
             format!("http://{}:6080/vnc.html", host)
         });
@@ -87,23 +87,20 @@ impl AtsWorkerConfig {
     }
 }
 
+/// Payload JSON aligné sur `rx-node/ats_worker/worker.py::enqueue_job` :
+/// `job_id`, `company`, `role`, `careers_url`, `lang`, `candidate_email`,
+/// `profile_data`, `cv_filename`, `cv_base64`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnqueueJobPayload {
-    pub prospect_id: i64,
+    pub job_id: String,
     pub company: String,
-    pub domain: String,
-    pub role_title: String,
-    pub portal_url: String,
-    pub language: String,
-    pub applicant_email: String,
-    pub applicant_name: String,
-    pub applicant_location: String,
+    pub role: String,
+    pub careers_url: String,
+    pub lang: String,
+    pub candidate_email: String,
+    pub profile_data: Value,
     pub cv_filename: String,
-    pub cv_path: String,
-    pub cv_pdf_base64: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_highlights: Option<Value>,
-    pub dry_run_stop_before_submit: bool,
+    pub cv_base64: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,16 +120,20 @@ pub struct AtsJobStatus {
     pub prospect_id: Option<i64>,
     #[serde(default)]
     pub company: String,
-    #[serde(default, alias = "position", alias = "title")]
+    #[serde(default, alias = "role", alias = "position", alias = "title")]
     pub role_title: String,
-    #[serde(default, alias = "url")]
+    #[serde(default, alias = "careers_url", alias = "url")]
     pub portal_url: String,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub novnc_url: Option<String>,
     #[serde(default)]
+    pub captcha_reason: Option<String>,
+    #[serde(default)]
     pub otp_domain_hint: Option<String>,
+    #[serde(default)]
+    pub applied_actions: Vec<String>,
     #[serde(default)]
     pub filled_summary: Option<String>,
     #[serde(default)]
@@ -142,7 +143,20 @@ pub struct AtsJobStatus {
     #[serde(default)]
     pub screenshot_url: Option<String>,
     #[serde(default)]
+    pub confirmation_text: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
+}
+
+impl AtsJobStatus {
+    /// Résout le `prospect_id` SQLite (depuis le champ dédié ou depuis `job_id` au format `portal-<id>-...`).
+    pub fn resolved_prospect_id(&self) -> Option<i64> {
+        if let Some(pid) = self.prospect_id {
+            return Some(pid);
+        }
+        let rest = self.job_id.strip_prefix("portal-")?;
+        rest.split('-').next()?.parse::<i64>().ok()
+    }
 }
 
 /// Encodeur Base64 standard RFC 4648 (100 % Rust `std`, zéro dépendance supplémentaire).
@@ -170,7 +184,7 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Décodeur Base64 standard RFC 4648 (ignore les espaces/retours ligne, tolère les préfixes `data:...;base64,`).
+/// Décodeur Base64 standard RFC 4648 (ignore les espaces/retours ligne, tolère `data:...;base64,`).
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let trimmed = input.trim();
     let payload = trimmed
@@ -256,9 +270,10 @@ fn sanitize_worker_http_err(err: &reqwest::Error) -> String {
     "erreur réseau".to_string()
 }
 
-/// Construit le payload JSON `POST /jobs/enqueue` en utilisant `GMAIL_USER` comme courriel de
-/// candidature, le CV exact résolu pour la langue (`FR` ou `EN`) encodé en Base64, et l'identité
-/// non-téléphonique issue de `cv_master.json` / `profile_highlights.json`.
+/// Construit le payload JSON `POST /jobs/enqueue` exactement au format attendu par
+/// `rx-node/ats_worker/worker.py` (`job_id`, `company`, `role`, `careers_url`, `lang`,
+/// `candidate_email`, `profile_data`, `cv_filename`, `cv_base64`) avec `GMAIL_USER` et le
+/// CV FR ou EN validé (zéro numéro de téléphone).
 pub fn build_enqueue_payload(
     workspace_dir: &Path,
     prospect: &Prospect,
@@ -269,8 +284,8 @@ pub fn build_enqueue_payload(
     if email.is_empty() || !email.contains('@') {
         return Err("GMAIL_USER manquant ou invalide pour la candidature ATS".to_string());
     }
-    let portal_url = prospect.careers_url.trim();
-    if !portal_url.starts_with("http://") && !portal_url.starts_with("https://") {
+    let careers_url = prospect.careers_url.trim();
+    if !careers_url.starts_with("http://") && !careers_url.starts_with("https://") {
         return Err(format!(
             "URL portail carrières invalide pour #{} {}",
             prospect.id, prospect.company
@@ -286,27 +301,66 @@ pub fn build_enqueue_payload(
         ));
     }
 
-    let (applicant_name, applicant_location) = match load_candidate_master(workspace_dir) {
+    let (full_name, location, master_summary) = match load_candidate_master(workspace_dir) {
         Ok(m) => (
             m.identite.nom.trim().to_string(),
             m.identite.localisation.trim().to_string(),
+            m.resume.trim().to_string(),
         ),
-        Err(_) => (String::new(), "Montréal, QC".to_string()),
+        Err(_) => (String::new(), "Montréal, QC".to_string(), String::new()),
     };
 
-    let profile_highlights = load_profile_highlights(workspace_dir).map(|h| {
-        json!({
-            "education_highlight": h.education_highlight,
-            "field_experience": h.field_experience,
-            "personal_projects": h.personal_projects,
-            "target_roles": h.target_roles,
-            "availability": h.availability,
-            "github_url": h.github_url,
-            "linkedin_url": h.linkedin_url,
-        })
-    });
+    let mut name_parts = full_name.split_whitespace();
+    let first_name = name_parts.next().unwrap_or("").to_string();
+    let last_name = name_parts.collect::<Vec<_>>().join(" ");
 
-    let role_title = if !prospect.company_context.trim().is_empty() {
+    let highlights = load_profile_highlights(workspace_dir);
+    let github_url = highlights
+        .as_ref()
+        .map(|h| h.github_url.trim().to_string())
+        .unwrap_or_default();
+    let linkedin_url = highlights
+        .as_ref()
+        .map(|h| h.linkedin_url.trim().to_string())
+        .unwrap_or_default();
+
+    let summary = if !master_summary.is_empty() {
+        master_summary
+    } else if let Some(ref h) = highlights {
+        format!(
+            "{} {}",
+            h.education_highlight.trim(),
+            h.field_experience.trim()
+        )
+        .trim()
+        .to_string()
+    } else {
+        String::new()
+    };
+
+    let mut profile_data = json!({
+        "full_name": full_name,
+        "first_name": first_name,
+        "last_name": last_name,
+        "location": location,
+        "github_url": github_url,
+        "linkedin_url": linkedin_url,
+        "summary": summary,
+    });
+    if let Some(ref h) = highlights
+        && let Some(obj) = profile_data.as_object_mut()
+    {
+        obj.insert(
+            "education_highlight".to_string(),
+            json!(h.education_highlight),
+        );
+        obj.insert("field_experience".to_string(), json!(h.field_experience));
+        obj.insert("personal_projects".to_string(), json!(h.personal_projects));
+        obj.insert("target_roles".to_string(), json!(h.target_roles));
+        obj.insert("availability".to_string(), json!(h.availability));
+    }
+
+    let role = if !prospect.company_context.trim().is_empty() {
         prospect
             .company_context
             .split(['—', '|', '-'])
@@ -315,8 +369,10 @@ pub fn build_enqueue_payload(
             .filter(|s| s.len() >= 4 && s.len() <= 90)
             .unwrap_or(&prospect.sector)
             .to_string()
+    } else if !prospect.sector.trim().is_empty() {
+        prospect.sector.trim().to_string()
     } else {
-        prospect.sector.clone()
+        "Junior Cybersecurity Analyst".to_string()
     };
 
     let lang = if prospect.language.eq_ignore_ascii_case("en") {
@@ -325,21 +381,22 @@ pub fn build_enqueue_payload(
         "fr".to_string()
     };
 
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let job_id = format!("portal-{}-{}", prospect.id, ts);
+
     Ok(EnqueueJobPayload {
-        prospect_id: prospect.id,
+        job_id,
         company: prospect.company.clone(),
-        domain: prospect.domain.clone(),
-        role_title,
-        portal_url: portal_url.to_string(),
-        language: lang,
-        applicant_email: email.to_string(),
-        applicant_name,
-        applicant_location,
+        role,
+        careers_url: careers_url.to_string(),
+        lang,
+        candidate_email: email.to_string(),
+        profile_data,
         cv_filename: cv.attachment_filename.clone(),
-        cv_path: cv.path.display().to_string(),
-        cv_pdf_base64: base64_encode(&pdf_bytes),
-        profile_highlights,
-        dry_run_stop_before_submit: true,
+        cv_base64: base64_encode(&pdf_bytes),
     })
 }
 
@@ -362,7 +419,12 @@ pub async fn enqueue_job(
         })?;
     let code = resp.status().as_u16();
     if !resp.status().is_success() {
-        return Err(format!("worker ATS /jobs/enqueue refusé (HTTP {})", code));
+        let body = resp.text().await.unwrap_or_default();
+        let short_err: String = body.chars().take(160).collect();
+        return Err(format!(
+            "worker ATS /jobs/enqueue refusé (HTTP {} : {})",
+            code, short_err
+        ));
     }
     resp.json::<EnqueueJobResponse>()
         .await
@@ -405,7 +467,7 @@ async fn post_job_action(
     if clean_id.is_empty()
         || !clean_id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err("identifiant de job ATS invalide".to_string());
     }
@@ -425,9 +487,11 @@ async fn post_job_action(
     })?;
     let code = resp.status().as_u16();
     if !resp.status().is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        let short_err: String = err_body.chars().take(160).collect();
         return Err(format!(
-            "worker ATS /jobs/{}/{} refusé (HTTP {})",
-            clean_id, action, code
+            "worker ATS /jobs/{}/{} refusé (HTTP {} : {})",
+            clean_id, action, code, short_err
         ));
     }
     Ok(format!("HTTP {} OK", code))
@@ -508,10 +572,17 @@ pub fn format_captcha_alert(job: &AtsJobStatus, default_novnc_url: &str) -> Stri
         .filter(|s| !s.is_empty())
         .unwrap_or(default_novnc_url);
 
-    format!(
+    let base = format!(
         "🚨 Wake up, we need help! Un CAPTCHA bloque la candidature chez {} ({}). La fenêtre reste ouverte ici : {} — je continue de chercher et remplir les autres offres à côté pendant que tu arrives.",
         company, role, novnc
-    )
+    );
+    if let Some(ref reason) = job.captcha_reason
+        && !reason.trim().is_empty()
+    {
+        format!("{}\n• Détail : {}", base, reason.trim())
+    } else {
+        base
+    }
 }
 
 /// Formate le récapitulatif des champs remplis pour validation humaine avant soumission finale.
@@ -542,6 +613,11 @@ pub fn format_submit_approval_summary(job: &AtsJobStatus) -> String {
             fields_lines.push(format!("• {} : {}", k, val_str));
         }
     }
+    if fields_lines.is_empty() && !job.applied_actions.is_empty() {
+        for act in job.applied_actions.iter().take(10) {
+            fields_lines.push(format!("• {}", act));
+        }
+    }
     let fields_block = if fields_lines.is_empty() {
         "• Formulaire pré-rempli prêt pour soumission (vérifie la capture ci-jointe).".to_string()
     } else {
@@ -569,7 +645,6 @@ pub fn format_submit_approval_summary(job: &AtsJobStatus) -> String {
 mod tests {
     use super::*;
     use crate::mail::resolve_cv_attachment_with_overrides;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn base64_roundtrip_preserves_binary_pdf_and_png_bytes() {
@@ -639,12 +714,15 @@ mod tests {
             build_enqueue_payload(&tmp_ws, &prospect_en, "candidat.test@example.com", &cv_en)
                 .expect("payload enqueue");
 
-        assert_eq!(payload.applicant_email, "candidat.test@example.com");
-        assert_eq!(payload.applicant_name, "Alex Martin");
-        assert_eq!(payload.language, "en");
+        assert!(payload.job_id.starts_with("portal-42-"));
+        assert_eq!(payload.candidate_email, "candidat.test@example.com");
+        assert_eq!(payload.profile_data["full_name"], "Alex Martin");
+        assert_eq!(payload.profile_data["first_name"], "Alex");
+        assert_eq!(payload.profile_data["last_name"], "Martin");
+        assert_eq!(payload.lang, "en");
+        assert_eq!(payload.role, "Junior SOC Analyst");
         assert_eq!(payload.cv_filename, "CV_Candidat_EN.pdf");
-        assert!(payload.dry_run_stop_before_submit);
-        let decoded_pdf = base64_decode(&payload.cv_pdf_base64).expect("decode pdf b64");
+        let decoded_pdf = base64_decode(&payload.cv_base64).expect("decode pdf b64");
         assert_eq!(decoded_pdf, pdf_en);
 
         // Vérifie également le cas FR
@@ -662,7 +740,7 @@ mod tests {
             build_enqueue_payload(&tmp_ws, &prospect_fr, "candidat.test@example.com", &cv_fr)
                 .expect("payload fr");
         assert_eq!(payload_fr.cv_filename, "CV_Candidat_FR.pdf");
-        assert_eq!(base64_decode(&payload_fr.cv_pdf_base64).unwrap(), pdf_fr);
+        assert_eq!(base64_decode(&payload_fr.cv_base64).unwrap(), pdf_fr);
 
         let _ = fs::remove_dir_all(&tmp_ws);
     }
@@ -670,20 +748,24 @@ mod tests {
     #[test]
     fn captcha_alert_formats_exact_wake_up_message_with_novnc_url() {
         let job = AtsJobStatus {
-            job_id: "job-99".to_string(),
-            prospect_id: Some(12),
+            job_id: "portal-12-1700000".to_string(),
+            prospect_id: None,
             company: "Desjardins".to_string(),
             role_title: "Analyste SOC junior".to_string(),
             portal_url: "https://desjardins.wd3.myworkdayjobs.com/job/123".to_string(),
             status: "needs_human_captcha".to_string(),
             novnc_url: None,
+            captcha_reason: None,
             otp_domain_hint: None,
+            applied_actions: Vec::new(),
             filled_summary: None,
             filled_fields: None,
             screenshot_b64: None,
             screenshot_url: None,
+            confirmation_text: None,
             error: None,
         };
+        assert_eq!(job.resolved_prospect_id(), Some(12));
         let alert = format_captcha_alert(&job, "http://192.168.1.50:6080/vnc.html");
         assert_eq!(
             alert,

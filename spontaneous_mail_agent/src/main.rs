@@ -1653,19 +1653,32 @@ async fn tick_ats_worker_monitor(
                     let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
                     guard.insert(state_key);
                 }
-                if let Some(pid) = job.prospect_id {
+                if let Some(pid) = job.resolved_prospect_id() {
                     let guard = db.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = guard.mark_portal_submitted(pid);
                 }
+                let confirmation_line = job
+                    .confirmation_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| {
+                        format!(
+                            "\n• Confirmation : {}",
+                            c.chars().take(240).collect::<String>()
+                        )
+                    })
+                    .unwrap_or_default();
                 send_tg_message(
                     tg_client,
                     tg_url,
                     chat_id,
                     &format!(
-                        "✅ Candidature portail ATS soumise avec succès !\n• Entreprise : {}\n• Poste : {}\n• Job ID : {}\n🕒 {}",
+                        "✅ Candidature portail ATS soumise avec succès !\n• Entreprise : {}\n• Poste : {}\n• Job ID : {}{}\n🕒 {}",
                         job.company,
                         job.role_title,
                         job.job_id,
+                        confirmation_line,
                         now_hms()
                     ),
                     None,
