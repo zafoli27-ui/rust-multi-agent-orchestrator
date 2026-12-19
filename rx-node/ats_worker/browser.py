@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -60,6 +65,13 @@ class PlaywrightBrowserTab:
                     const tag = el.tagName.toLowerCase();
                     const type = (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag)).toLowerCase();
                     if (type === 'hidden') continue;
+                    const role = (el.getAttribute('role') || '').toLowerCase();
+                    const cs = getComputedStyle(el);
+                    const visible = Boolean(
+                        el.offsetParent !== null &&
+                        cs.visibility !== 'hidden' &&
+                        cs.display !== 'none'
+                    );
                     const id = el.id || '';
                     const name = el.getAttribute('name') || '';
                     const placeholder = el.getAttribute('placeholder') || '';
@@ -80,7 +92,7 @@ class PlaywrightBrowserTab:
                         selector = `[data-rx-idx="${idx}"]`;
                     }
                     idx += 1;
-                    out.push({ tag, type, id, name, label: label.slice(0, 120), placeholder: placeholder.slice(0, 120), aria_label: aria_label.slice(0, 120), selector });
+                    out.push({ tag, type, role, visible, id, name, label: label.slice(0, 120), placeholder: placeholder.slice(0, 120), aria_label: aria_label.slice(0, 120), selector });
                 }
                 return out.slice(0, 50);
             }"""
@@ -112,20 +124,57 @@ class PlaywrightBrowserTab:
         )
 
     async def apply_actions(self, actions: list[dict[str, str]]) -> list[str]:
+        """Apply fill/select/click/upload actions defensively, skipping hidden/disabled/timed-out selectors."""
         applied: list[str] = []
         for item in actions:
             selector = item.get("selector", "")
-            action = item.get("action", "")
+            action = (item.get("action") or "").lower()
             value = item.get("value", "")
             if not selector:
                 continue
             loc = self._page.locator(selector).first
-            if action == "upload" and value:
-                await loc.set_input_files(value)
-                applied.append(f"upload:{selector}")
-            elif action == "fill":
-                await loc.fill(value)
-                applied.append(f"fill:{selector}")
+            try:
+                if action == "upload" and value:
+                    await loc.set_input_files(value, timeout=3000)
+                    applied.append(f"upload:{selector}")
+                    continue
+
+                if action in ("fill", "select", "click"):
+                    try:
+                        visible = await loc.is_visible(timeout=1000)
+                    except Exception as exc:
+                        logger.warning("Skipping %s %s (visibility check failed: %s)", action, selector, exc)
+                        applied.append(f"skipped:{action}:{selector} (visibility error)")
+                        continue
+                    if not visible:
+                        logger.warning("Skipping %s %s (element not visible)", action, selector)
+                        applied.append(f"skipped:{action}:{selector} (not visible)")
+                        continue
+
+                    try:
+                        enabled = await loc.is_enabled(timeout=1000)
+                    except Exception as exc:
+                        logger.warning("Skipping %s %s (enabled check failed: %s)", action, selector, exc)
+                        applied.append(f"skipped:{action}:{selector} (enabled error)")
+                        continue
+                    if not enabled:
+                        logger.warning("Skipping %s %s (element disabled)", action, selector)
+                        applied.append(f"skipped:{action}:{selector} (disabled)")
+                        continue
+
+                    if action == "fill":
+                        await loc.fill(value, timeout=3000)
+                        applied.append(f"fill:{selector}")
+                    elif action == "select":
+                        await loc.select_option(value, timeout=3000)
+                        applied.append(f"select:{selector}")
+                    elif action == "click":
+                        await loc.click(timeout=3000)
+                        applied.append(f"click:{selector}")
+            except Exception as exc:
+                short_err = str(exc).splitlines()[0][:120]
+                logger.warning("Skipping %s %s (%s)", action, selector, short_err)
+                applied.append(f"skipped:{action}:{selector} ({short_err})")
         return applied
 
     async def take_screenshot(self, path: Path) -> bytes:
@@ -158,31 +207,45 @@ class PlaywrightBrowserTab:
 class PlaywrightBrowserBackend:
     """Manages an isolated, visible persistent Chromium context inside Xvfb."""
 
-    def __init__(self, profile_dir: Path) -> None:
+    def __init__(
+        self,
+        profile_dir: Path,
+        *,
+        context_launcher: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None:
         self._profile_dir = profile_dir
         self._pw: Any = None
         self._context: Any = None
+        self._context_lock = asyncio.Lock()
+        self._context_launcher = context_launcher
 
     async def _ensure_context(self) -> Any:
         if self._context is not None:
             return self._context
-        from playwright.async_api import async_playwright
+        async with self._context_lock:
+            if self._context is not None:
+                return self._context
+            if self._context_launcher is not None:
+                self._context = await self._context_launcher()
+                return self._context
 
-        self._profile_dir.mkdir(parents=True, exist_ok=True)
-        self._pw = await async_playwright().start()
-        # Visible mode (headless=False) inside Xvfb so tabs appear live on noVNC.
-        # Isolated profile dir ensures zero personal Gmail/LinkedIn sessions are present.
-        self._context = await self._pw.chromium.launch_persistent_context(
-            user_data_dir=str(self._profile_dir),
-            headless=False,
-            viewport={"width": 1366, "height": 840},
-            args=[
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-dev-shm-usage",
-            ],
-        )
-        return self._context
+            from playwright.async_api import async_playwright
+
+            self._profile_dir.mkdir(parents=True, exist_ok=True)
+            self._pw = await async_playwright().start()
+            # Visible mode (headless=False) inside Xvfb so tabs appear live on noVNC.
+            # Isolated profile dir ensures zero personal Gmail/LinkedIn sessions are present.
+            self._context = await self._pw.chromium.launch_persistent_context(
+                user_data_dir=str(self._profile_dir),
+                headless=False,
+                viewport={"width": 1366, "height": 840},
+                args=[
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-dev-shm-usage",
+                ],
+            )
+            return self._context
 
     async def open_tab(self, url: str) -> BrowserTab:
         ctx = await self._ensure_context()
@@ -191,9 +254,10 @@ class PlaywrightBrowserBackend:
         return PlaywrightBrowserTab(page)
 
     async def shutdown(self) -> None:
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
-        if self._pw is not None:
-            await self._pw.stop()
-            self._pw = None
+        async with self._context_lock:
+            if self._context is not None:
+                await self._context.close()
+                self._context = None
+            if self._pw is not None:
+                await self._pw.stop()
+                self._pw = None

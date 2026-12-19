@@ -9,7 +9,7 @@ from typing import Any
 
 from starlette.testclient import TestClient
 
-from ats_worker.browser import PageSnapshot
+from ats_worker.browser import PageSnapshot, PlaywrightBrowserBackend, PlaywrightBrowserTab
 from ats_worker.captcha import detect_captcha_signals
 from ats_worker.llm_mapper import build_untrusted_dom_prompt
 from ats_worker.worker import ATSWorkerManager, JobStatus, WorkerConfig, create_app
@@ -288,3 +288,134 @@ def test_resume_submit_approval_and_cancel_api(tmp_path: Path) -> None:
         assert canc.status_code == 200
         assert canc.json()["status"] == "cancelled"
         assert not cv_file.exists()
+
+
+def test_concurrent_ensure_context_launches_once(tmp_path: Path) -> None:
+    async def _run() -> None:
+        launch_count = 0
+        sentinel = object()
+
+        async def _fake_launch() -> object:
+            nonlocal launch_count
+            launch_count += 1
+            await asyncio.sleep(0.05)
+            return sentinel
+
+        backend = PlaywrightBrowserBackend(tmp_path / "profile", context_launcher=_fake_launch)
+        c1, c2, c3 = await asyncio.gather(
+            backend._ensure_context(),
+            backend._ensure_context(),
+            backend._ensure_context(),
+        )
+        assert launch_count == 1
+        assert c1 is sentinel and c2 is sentinel and c3 is sentinel
+
+    asyncio.run(_run())
+
+
+def test_hidden_or_disabled_selector_is_skipped_without_failing() -> None:
+    class _FakeLocator:
+        def __init__(self, *, visible: bool, enabled: bool) -> None:
+            self.visible = visible
+            self.enabled = enabled
+            self.filled_values: list[str] = []
+
+        @property
+        def first(self) -> _FakeLocator:
+            return self
+
+        async def is_visible(self, timeout: int = 1000) -> bool:
+            _ = timeout
+            return self.visible
+
+        async def is_enabled(self, timeout: int = 1000) -> bool:
+            _ = timeout
+            return self.enabled
+
+        async def fill(self, value: str, timeout: int = 3000) -> None:
+            _ = timeout
+            self.filled_values.append(value)
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.locs = {
+                "#edit-keyword": _FakeLocator(visible=False, enabled=True),
+                "#disabled-field": _FakeLocator(visible=True, enabled=False),
+                "#email": _FakeLocator(visible=True, enabled=True),
+            }
+
+        def locator(self, selector: str) -> _FakeLocator:
+            return self.locs[selector]
+
+    async def _run() -> None:
+        page = _FakePage()
+        tab = PlaywrightBrowserTab(page)
+        applied = await tab.apply_actions(
+            [
+                {"selector": "#edit-keyword", "action": "fill", "value": "ignored"},
+                {"selector": "#disabled-field", "action": "fill", "value": "ignored"},
+                {"selector": "#email", "action": "fill", "value": "candidat@example.com"},
+            ]
+        )
+        assert any(a.startswith("skipped:fill:#edit-keyword") for a in applied)
+        assert any(a.startswith("skipped:fill:#disabled-field") for a in applied)
+        assert "fill:#email" in applied
+        assert page.locs["#email"].filled_values == ["candidat@example.com"]
+        assert page.locs["#edit-keyword"].filled_values == []
+
+    asyncio.run(_run())
+
+
+def test_generic_search_portal_page_fails_before_submit_approval(tmp_path: Path) -> None:
+    class _SearchPortalTab(FakeTab):
+        async def inspect_page(self) -> PageSnapshot:
+            return PageSnapshot(
+                url=self.url,
+                title="Careers Search",
+                html_snippet='<input id="edit-keyword" role="search" placeholder="Search">',
+                iframe_srcs=[],
+                visible_text="Search open positions by keyword.",
+                form_fields=[
+                    {
+                        "tag": "input",
+                        "type": "text",
+                        "role": "search",
+                        "visible": True,
+                        "id": "edit-keyword",
+                        "name": "keyword",
+                        "label": "Search",
+                        "placeholder": "Search",
+                        "aria_label": "Search",
+                        "selector": "#edit-keyword",
+                    }
+                ],
+                submit_selectors=["#search-btn"],
+            )
+
+    class _SearchPortalBrowser(FakeBrowser):
+        async def open_tab(self, url: str) -> FakeTab:
+            tab = _SearchPortalTab(url)
+            self.tabs.append(tab)
+            self.tabs_by_url[url] = tab
+            return tab
+
+    async def _run() -> None:
+        notifications: list[dict[str, Any]] = []
+        browser = _SearchPortalBrowser()
+        mgr = _make_manager(tmp_path, browser, notifications)
+        await mgr.start()
+        try:
+            await mgr.enqueue_job(
+                _sample_payload("job-portal", "https://jobs.example.com/search", "Portal Corp")
+            )
+            await asyncio.wait_for(mgr._queue.join(), timeout=5.0)
+            job = mgr.jobs["job-portal"]
+            tab = browser.tabs_by_url["https://jobs.example.com/search"]
+            assert job.status == JobStatus.FAILED
+            assert "Page de recherche/portail générique détectée" in job.error
+            assert tab.closed is True
+            assert job.tab_open is False
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())

@@ -33,6 +33,9 @@ LOCATION_RE = re.compile(r"(?i)\b(?:location|city|ville|localisation|address|adr
 LINKEDIN_RE = re.compile(r"(?i)\blinkedin\b")
 GITHUB_RE = re.compile(r"(?i)\b(?:github|portfolio|website|site\s+web)\b")
 COVER_RE = re.compile(r"(?i)\b(?:cover[-_ ]?letter|summary|message|motivation|pr[ée]sentation|r[ée]sum[ée]\s+professionnel|lettre)\b")
+SEARCH_FIELD_RE = re.compile(r"(?i)\b(?:search|keyword|query|recherche|mot[-_ ]?cl[ée]|filter|filtre)\b")
+
+GENERIC_PORTAL_ERROR = "Page de recherche/portail générique détectée — URL d'offre spécifique requise"
 
 
 def _field_hint(field: dict[str, Any]) -> str:
@@ -40,6 +43,50 @@ def _field_hint(field: dict[str, Any]) -> str:
         str(field.get(k) or "")
         for k in ("name", "id", "label", "placeholder", "aria_label")
     ).strip()
+
+
+def _is_search_field(field: dict[str, Any]) -> bool:
+    ftype = str(field.get("type") or "").lower()
+    role = str(field.get("role") or "").lower()
+    if ftype == "search" or role == "search":
+        return True
+    return bool(SEARCH_FIELD_RE.search(_field_hint(field)))
+
+
+def detect_generic_search_portal(
+    form_fields: list[dict[str, Any]],
+    visible_text: str = "",
+) -> str | None:
+    """Return an explicit error if the page lacks real ATS application fields (e.g. search bar only)."""
+    _ = visible_text
+    candidate_info_hits = 0
+    for field in form_fields or []:
+        ftype = str(field.get("type") or "text").lower()
+        if ftype in ("hidden", "submit", "button", "reset", "password"):
+            continue
+        if ftype == "file":
+            return None
+        if _is_search_field(field):
+            continue
+        hint = _field_hint(field)
+        if ftype == "email" or EMAIL_FIELD_RE.search(hint):
+            return None
+        if any(
+            pat.search(hint)
+            for pat in (
+                FIRST_NAME_RE,
+                LAST_NAME_RE,
+                FULL_NAME_RE,
+                LINKEDIN_RE,
+                GITHUB_RE,
+                COVER_RE,
+                LOCATION_RE,
+            )
+        ):
+            candidate_info_hits += 1
+    if candidate_info_hits >= 2:
+        return None
+    return GENERIC_PORTAL_ERROR
 
 
 def _extract_profile_fields(profile_data: dict[str, Any]) -> dict[str, str]:
@@ -150,6 +197,9 @@ def build_deterministic_actions(
                 seen_selectors.add(selector)
             continue
 
+        if field.get("visible") is False or _is_search_field(field):
+            continue
+
         if ftype == "email" or EMAIL_FIELD_RE.search(hint):
             actions.append({"selector": selector, "action": "fill", "value": candidate_email})
             seen_selectors.add(selector)
@@ -202,7 +252,11 @@ async def plan_form_actions(
         profile_data=profile_data,
         cv_path=cv_path,
     )
-    allowed_selectors = {str(f.get("selector") or "").strip() for f in form_fields if f.get("selector")}
+    allowed_selectors = {
+        str(f.get("selector") or "").strip()
+        for f in form_fields
+        if f.get("selector") and not _is_search_field(f) and f.get("visible") is not False
+    }
     by_selector: dict[str, dict[str, str]] = {a["selector"]: a for a in deterministic}
 
     if not use_llm or not form_fields:

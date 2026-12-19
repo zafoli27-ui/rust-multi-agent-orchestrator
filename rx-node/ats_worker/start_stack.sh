@@ -104,7 +104,7 @@ if [[ "${ATS_SKIP_DISPLAY:-0}" != "1" ]]; then
   fi
 
   echo "[info] Starting localhost-only x11vnc on 127.0.0.1:5900 (display $ATS_DISPLAY)..."
-  x11vnc -display "$ATS_DISPLAY" -listen 127.0.0.1 -no6 -rfbport 5900 -forever -shared -nopw -noxdamage -noxrecord &
+  x11vnc -display "$ATS_DISPLAY" -localhost -listen 127.0.0.1 -listen6 ::1 -rfbport 5900 -forever -shared -nopw -noxdamage -noxrecord &
   X11VNC_PID="$!"
   PIDS+=("$X11VNC_PID")
 

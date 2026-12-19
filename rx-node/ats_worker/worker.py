@@ -33,7 +33,7 @@ from starlette.routing import Route
 
 from .browser import BrowserBackend, BrowserTab, PlaywrightBrowserBackend
 from .captcha import detect_captcha_signals, detect_unresolvable_gate
-from .llm_mapper import plan_form_actions
+from .llm_mapper import detect_generic_search_portal, plan_form_actions
 
 try:
     from qwen_web_research.security import SecurityError, validate_public_url
@@ -431,6 +431,25 @@ class ATSWorkerManager:
             await self._pause_for_human(job, tab, gate_reason, ["unresolvable-gate"])
             return
 
+        portal_reason = detect_generic_search_portal(snapshot.form_fields, snapshot.visible_text)
+        if portal_reason:
+            shot_path = self.screenshots_dir / f"{job.job_id}_portal_error.png"
+            try:
+                await tab.take_screenshot(shot_path)
+                job.screenshot_path = shot_path
+            except Exception:
+                pass
+            try:
+                await tab.close()
+            except Exception:
+                pass
+            self._open_tabs.pop(job.job_id, None)
+            job.tab_open = False
+            job.status = JobStatus.FAILED
+            job.error = portal_reason
+            job.updated_at = time.time()
+            return
+
         actions = await plan_form_actions(
             ollama_url=self.config.ollama_url,
             ollama_model=self.config.ollama_model,
@@ -448,6 +467,25 @@ class ATSWorkerManager:
         applied = await tab.apply_actions(actions)
         job.applied_actions = applied
         job.submit_selectors = snapshot.submit_selectors
+
+        real_applied = [a for a in applied if not a.startswith("skipped:")]
+        if not real_applied:
+            shot_path = self.screenshots_dir / f"{job.job_id}_no_fields.png"
+            try:
+                await tab.take_screenshot(shot_path)
+                job.screenshot_path = shot_path
+            except Exception:
+                pass
+            try:
+                await tab.close()
+            except Exception:
+                pass
+            self._open_tabs.pop(job.job_id, None)
+            job.tab_open = False
+            job.status = JobStatus.FAILED
+            job.error = "Aucun champ de candidature visible/éditable n'a pu être rempli."
+            job.updated_at = time.time()
+            return
 
         # Re-check for CAPTCHA that may appear dynamically after filling fields.
         post_snapshot = await tab.inspect_page()
