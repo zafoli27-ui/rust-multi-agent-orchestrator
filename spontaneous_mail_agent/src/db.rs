@@ -20,6 +20,8 @@ pub const STATUS_REPLIED: &str = "replied";
 pub const STATUS_BOUNCED: &str = "bounced";
 pub const STATUS_IGNORED: &str = "ignored";
 pub const STATUS_PORTAL_ONLY: &str = "portal_only";
+pub const STATUS_PORTAL_ENQUEUED: &str = "portal_enqueued";
+pub const STATUS_PORTAL_SUBMITTED: &str = "portal_submitted";
 
 pub const DEFAULT_AUTO_SEND_ENABLED: bool = false;
 pub const DEFAULT_AUTO_HUNT_ENABLED: bool = false;
@@ -691,6 +693,37 @@ impl SpontaneousDb {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], Self::row_to_prospect)?;
         rows.collect()
+    }
+
+    /// Liste les entreprises classées `portal_only` (portail carrières/ATS sans courriel public)
+    /// pas encore envoyées au worker ATS (ordre FIFO).
+    pub fn list_pending_portals(&self, limit: usize) -> Result<Vec<Prospect>, rusqlite::Error> {
+        let sql = format!(
+            "SELECT {} FROM prospects
+             WHERE status = ?1 AND TRIM(careers_url) != ''
+             ORDER BY id ASC
+             LIMIT ?2",
+            PROSPECT_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![STATUS_PORTAL_ONLY, limit as i64],
+            Self::row_to_prospect,
+        )?;
+        rows.collect()
+    }
+
+    pub fn mark_portal_enqueued(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        self.update_status(id, STATUS_PORTAL_ENQUEUED)
+    }
+
+    pub fn mark_portal_submitted(&self, id: i64) -> Result<bool, rusqlite::Error> {
+        let now = Utc::now().to_rfc3339();
+        let rows = self.conn.execute(
+            "UPDATE prospects SET status = ?1, sent_at = ?2 WHERE id = ?3",
+            params![STATUS_PORTAL_SUBMITTED, now, id],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Liste les entreprises classées `portal_only` (portail carrières/ATS sans courriel public).

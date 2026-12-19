@@ -897,6 +897,218 @@ pub async fn poll_imap_inbox(
     Ok((events, newly_seen))
 }
 
+#[derive(Debug, Clone)]
+pub struct OtpCodeMatch {
+    pub code: String,
+    pub from_addr: String,
+    pub subject: String,
+}
+
+/// Extrait un code de vérification ATS à 6 chiffres (`\d{6}`) depuis un courriel entrant
+/// (Workday, Greenhouse, Lever, SmartRecruiters, iCIMS, Taleo, BambooHR, Dayforce, etc.).
+/// Ignore les courriels sans contexte OTP/vérification et les couleurs hexadécimales `#123456`.
+pub fn extract_ats_otp_code(
+    from_addr: &str,
+    subject: &str,
+    raw_body: &str,
+    is_html: bool,
+    domain_hint: Option<&str>,
+) -> Option<String> {
+    let clean_body = if is_html {
+        sanitize_untrusted_email_content(raw_body, true)
+            .replace("<untrusted_external_data>", "")
+            .replace("</untrusted_external_data>", "")
+    } else {
+        raw_body.to_string()
+    };
+
+    let from_l = from_addr.trim().to_lowercase();
+    let subj_l = subject.trim().to_lowercase();
+    let body_l = clean_body.to_lowercase();
+    let combined_l = format!("{} {} {}", from_l, subj_l, body_l);
+
+    const OTP_CUES: &[&str] = &[
+        "verification code",
+        "verify your email",
+        "verify your account",
+        "security code",
+        "confirmation code",
+        "one-time",
+        "one time",
+        "passcode",
+        "otp",
+        "code de vérification",
+        "code de verification",
+        "code de confirmation",
+        "code de sécurité",
+        "code de securite",
+        "code à usage unique",
+        "code a usage unique",
+        "vérifier votre adresse",
+        "verifier votre adresse",
+    ];
+    if !OTP_CUES.iter().any(|cue| combined_l.contains(cue)) {
+        return None;
+    }
+
+    if let Some(hint) = domain_hint
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(normalize_domain)
+    {
+        let stem = hint.split('.').next().unwrap_or(&hint);
+        let is_ats_sender = [
+            "workday",
+            "myworkday",
+            "greenhouse",
+            "lever.co",
+            "smartrecruiters",
+            "icims",
+            "taleo",
+            "bamboohr",
+            "dayforce",
+            "ashbyhq",
+            "successfactors",
+            "ukg",
+            "adp",
+        ]
+        .iter()
+        .any(|ats| from_l.contains(ats) || combined_l.contains(ats));
+        if !is_ats_sender
+            && !combined_l.contains(&hint)
+            && (stem.len() < 3 || !combined_l.contains(stem))
+        {
+            return None;
+        }
+    }
+
+    // 1. Motif prioritaire : 6 chiffres immédiatement proches d'un mot-clé `code`/`pin`/`otp`
+    static RE_CONTEXT_OTP: OnceLock<Regex> = OnceLock::new();
+    let re_ctx = RE_CONTEXT_OTP.get_or_init(|| {
+        Regex::new(r"(?i)(?:code|pin|otp|passcode|vérification|verification|confirmation)[^0-9#]{0,45}\b([0-9]{6})\b")
+            .expect("regex context otp")
+    });
+    let search_text = format!("{} {}", subject, clean_body);
+    if let Some(cap) = re_ctx.captures(&search_text)
+        && let Some(m) = cap.get(1)
+    {
+        return Some(m.as_str().to_string());
+    }
+
+    // 2. Repli : premier bloc isolé de 6 chiffres non précédé de `#` (évite les codes couleur CSS)
+    static RE_PLAIN_6: OnceLock<Regex> = OnceLock::new();
+    let re_6 = RE_PLAIN_6.get_or_init(|| {
+        Regex::new(r"(?:^|[^0-9A-Za-z#])([0-9]{6})(?:[^0-9A-Za-z]|$)").expect("regex plain 6")
+    });
+    re_6.captures(&search_text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+/// Extrait via IMAP (`rustls`) le dernier code de vérification ATS à 6 chiffres reçu sur
+/// `GMAIL_USER` dans les `max_age_mins` dernières minutes (par défaut 5 min), sans jamais
+/// exposer la session ni les identifiants Gmail au navigateur distant.
+pub async fn fetch_recent_ats_otp_code(
+    cfg: &MailConfig,
+    domain_hint: Option<&str>,
+    max_age_mins: i64,
+) -> Result<Option<OtpCodeMatch>, String> {
+    let mut session = connect_imap_session(cfg).await?;
+    let _ = session
+        .select("INBOX")
+        .await
+        .map_err(|e| format!("select INBOX OTP échoué ({})", e))?;
+
+    // Recherche sur les dernières 24h (filtre fin par timestamp exact ci-dessous)
+    let since_date = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%d-%b-%Y")
+        .to_string();
+    let uid_set = session
+        .uid_search(format!("SINCE {}", since_date))
+        .await
+        .map_err(|e| format!("UID SEARCH OTP échoué ({})", e))?;
+
+    let mut recent_uids: Vec<u32> = uid_set.into_iter().collect();
+    recent_uids.sort_unstable();
+    if recent_uids.len() > 20 {
+        let start = recent_uids.len() - 20;
+        recent_uids = recent_uids[start..].to_vec();
+    }
+    if recent_uids.is_empty() {
+        let _ = session.logout().await;
+        return Ok(None);
+    }
+
+    let uid_list_str = recent_uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let min_ts = now_ts - max_age_mins.max(1) * 60;
+    let parser = MessageParser::default();
+    let mut best: Option<(i64, OtpCodeMatch)> = None;
+
+    {
+        let mut fetches = session
+            .uid_fetch(&uid_list_str, "(UID RFC822)")
+            .await
+            .map_err(|e| format!("UID FETCH OTP échoué ({})", e))?;
+
+        while let Some(fetch) = fetches
+            .try_next()
+            .await
+            .map_err(|e| format!("stream IMAP OTP ({})", e))?
+        {
+            let Some(raw_bytes) = fetch.body() else {
+                continue;
+            };
+            let Some(parsed) = parser.parse(raw_bytes) else {
+                continue;
+            };
+
+            let msg_ts = parsed.date().map(|d| d.to_timestamp()).unwrap_or(now_ts);
+            if msg_ts < min_ts {
+                continue;
+            }
+
+            let from_addr = parsed
+                .from()
+                .and_then(|a| a.first())
+                .and_then(|addr| addr.address())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let subject = parsed.subject().unwrap_or("").trim().to_string();
+            let (raw_body, is_html) = if let Some(txt) = parsed.body_text(0) {
+                (txt.into_owned(), false)
+            } else if let Some(html) = parsed.body_html(0) {
+                (html.into_owned(), true)
+            } else {
+                (String::new(), false)
+            };
+
+            if let Some(code) =
+                extract_ats_otp_code(&from_addr, &subject, &raw_body, is_html, domain_hint)
+                && best.as_ref().is_none_or(|(ts, _)| msg_ts >= *ts)
+            {
+                best = Some((
+                    msg_ts,
+                    OtpCodeMatch {
+                        code,
+                        from_addr,
+                        subject,
+                    },
+                ));
+            }
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(best.map(|(_, m)| m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,5 +1315,38 @@ mod tests {
         assert!(pdf_filename_matches_language("CV_Koen_fr.pdf", false));
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn extracts_six_digit_ats_verification_code_and_ignores_non_otp_emails() {
+        // 1. Courriel Workday / Greenhouse avec code 6 chiffres
+        let code_en = extract_ats_otp_code(
+            "no-reply@myworkday.com",
+            "Verify your email address",
+            "<p style='color:#123456'>Your one-time verification code is <b>482917</b>. It expires in 10 minutes.</p>",
+            true,
+            Some("acme.myworkdayjobs.com"),
+        );
+        assert_eq!(code_en.as_deref(), Some("482917"));
+
+        // 2. Courriel français SmartRecruiters / portail carrières
+        let code_fr = extract_ats_otp_code(
+            "noreply@smartrecruiters.com",
+            "Code de vérification pour votre candidature",
+            "Bonjour, voici votre code de confirmation à usage unique : 739104.",
+            false,
+            Some("nordsecure.ca"),
+        );
+        assert_eq!(code_fr.as_deref(), Some("739104"));
+
+        // 3. Courriel non-OTP contenant un nombre à 6 chiffres -> ignoré
+        let non_otp = extract_ats_otp_code(
+            "newsletter@shop.example",
+            "Promo de la semaine",
+            "Numéro de commande 998877 confirmé.",
+            false,
+            None,
+        );
+        assert!(non_otp.is_none());
     }
 }

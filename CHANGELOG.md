@@ -6,6 +6,18 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Connexion Worker Navigateur ATS (`ats_worker`) & `/apply_portals` (`spontaneous_mail_agent`)
+- **Client HTTP `ats_worker` & commande `/apply_portals [N]` (`spontaneous_mail_agent/src/ats_worker.rs`, `db.rs`, `discovery.rs`, `main.rs`, `.env.example`, `README.md`)** :
+  - Prise en charge de `RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN` et `RX_NOVNC_URL` (rechargés via `resolve_workspace_env_path` / `dotenvy::from_path_override`, sans jamais logger ni exposer le jeton).
+  - Nouvelle commande Telegram `/apply_portals [N]` (+ bouton `🌐 Postuler portails (/apply_portals)` dans `/start`) sélectionnant jusqu'à `N` offres `portal_only` en attente dans `spontaneous.db` (ou lançant automatiquement une recherche SearXNG ciblant `myworkdayjobs.com`, `greenhouse.io`, `lever.co`, `smartrecruiters.com` au Québec/Canada si la file est vide), résolvant le CV exact (`SPONTANEOUS_CV_PATH_FR` / `SPONTANEOUS_CV_PATH_EN`) encodé en Base64 et envoyant la tâche à `POST /jobs/enqueue` avec `GMAIL_USER` et `dry_run_stop_before_submit: true`.
+  - Suivi SQLite `portal_enqueued` / `portal_submitted` dans `db.rs`.
+- **Alertes Telegram temps réel & relais OTP IMAP 6 chiffres (`spontaneous_mail_agent/src/main.rs`, `mail.rs`, `ats_worker.rs`)** :
+  - Boucle de polling légère sur `GET /jobs/status` (toutes les 10 s lorsque `RX_ATS_WORKER_URL` est configuré) :
+    - `needs_human_captcha` : alerte prioritaire `🚨 Wake up, we need help!` avec lien `RX_NOVNC_URL` et boutons inline `[✅ CAPTCHA résolu — Reprendre]` (`POST /jobs/{id}/resume`) et `[⏭️ Ignorer cette offre]` (`POST /jobs/{id}/cancel`).
+    - `awaiting_submit_approval` : envoi de la capture d'écran (`sendPhoto` multipart) + récapitulatif des champs remplis + boutons `[✅ Approuver & Soumettre]` (`POST /jobs/{id}/submit`) et `[❌ Annuler]`.
+    - `needs_email_otp` / `awaiting_otp` : extraction IMAP (`rustls`) du dernier code de vérification ATS à 6 chiffres reçu dans les 5 dernières minutes (`mail::fetch_recent_ats_otp_code`) et transmission du seul code via `POST /jobs/{id}/otp` (sans jamais exposer la session Gmail au navigateur distant).
+  - Ajout de 4 nouveaux tests unitaires (payload `enqueue` avec `GMAIL_USER` + CV FR/EN, alerte `"Wake up, we need help!"` + noVNC, Base64 roundtrip, et extraction OTP 6 chiffres IMAP — 81/81 tests passés sur le workspace).
+
 ### Durcissement Filtre `[Dork]` & Circuit-Breaker LinkedIn (`spontaneous_mail_agent`)
 - **Filtre métier + Québec sur les dorks directs (`spontaneous_mail_agent/src/discovery.rs`)** :
   - Ajout de `validate_direct_dork_lead()` appliqué à tout prospect issu de `direct_dork` ou d'un repli générique `info@`/`contact@` : exige un lien réel TI / cybersécurité / logiciel / service technique ET une présence confirmée au Québec / Montréal / Canada (avec vérification sur la page d'accueil en cas de snippet court), tout en interdisant le repli `info@`/`contact@` sur un domaine `.com` générique sans ancrage québécois explicite (rejette `contact@soaps.com`, accepte une PME TI québécoise `.ca`).

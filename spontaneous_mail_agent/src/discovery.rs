@@ -1888,9 +1888,9 @@ pub fn resolve_workspace_env_path(workspace_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Lit proprement une clé (`SEARXNG_URL` / `BRAVE_SEARCH_API_KEY`) directement depuis un fichier
-/// `.env` (gère BOM UTF-8, `\r\n`, guillemets et espaces) en complément résilient de `dotenvy`.
-fn read_env_key_from_file(env_path: &Path, key: &str) -> Option<String> {
+/// Lit proprement une clé (`SEARXNG_URL` / `BRAVE_SEARCH_API_KEY` / `RX_ATS_WORKER_URL`)
+/// directement depuis un fichier `.env` (gère BOM UTF-8, `\r\n`, guillemets et espaces).
+pub fn read_env_key_from_file(env_path: &Path, key: &str) -> Option<String> {
     let raw = std::fs::read_to_string(env_path).ok()?;
     let mut found: Option<String> = None;
     for raw_line in raw.lines() {
@@ -3335,6 +3335,119 @@ pub async fn run_posts_hunt_batch(
         backends_seen.join(" / ")
     };
     report
+}
+
+/// Extrait un identifiant de domaine unique et un nom d'entreprise lisible depuis une URL ATS
+/// (ex. `https://acme.myworkdayjobs.com/...` -> `("Acme", "acme.myworkdayjobs.com")`,
+/// `https://boards.greenhouse.io/coveo/jobs/123` -> `("Coveo", "coveo.greenhouse.io")`).
+pub fn extract_company_and_key_from_ats_url(url_str: &str) -> Option<(String, String)> {
+    let parsed = Url::parse(url_str).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    if !ATS_HOST_PATTERNS.iter().any(|p| host.contains(p)) {
+        return None;
+    }
+
+    // Cas Workday : `<company>.wd3.myworkdayjobs.com` ou `<company>.myworkdayjobs.com`
+    if host.contains("myworkdayjobs.com") || host.contains("workday.com") {
+        let company_slug = host.split('.').next().unwrap_or(&host);
+        if !company_slug.is_empty() && company_slug != "www" {
+            return Some((company_name_from_domain(company_slug), host));
+        }
+    }
+
+    // Cas Greenhouse / Lever / SmartRecruiters / Ashby : 1er segment de chemin = slug entreprise
+    let first_seg = parsed
+        .path_segments()
+        .and_then(|mut s| {
+            s.find(|seg| !seg.is_empty() && !matches!(*seg, "en" | "fr" | "en-US" | "fr-CA"))
+        })
+        .unwrap_or("")
+        .to_lowercase();
+    if !first_seg.is_empty()
+        && first_seg.len() <= 48
+        && first_seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        let key = format!("{}.{}", first_seg, normalize_domain(&host));
+        return Some((company_name_from_domain(&first_seg), key));
+    }
+
+    Some((company_name_from_domain(&host), normalize_domain(&host)))
+}
+
+/// Recherche des offres sur les portails ATS publics (Workday, Greenhouse, Lever, SmartRecruiters)
+/// au Québec / Canada via SearXNG (`search_web_multi_source`) lorsque la file `portal_only` est vide.
+pub async fn discover_ats_portals_via_searxng(
+    workspace_dir: &Path,
+    existing_domains: &HashSet<String>,
+    max_results: usize,
+) -> (Vec<PortalOnlyProspect>, String, Vec<String>) {
+    let queries = [
+        "(site:myworkdayjobs.com OR site:greenhouse.io OR site:lever.co OR site:smartrecruiters.com) (\"cybersecurity\" OR \"cybersécurité\" OR \"SOC\" OR \"security analyst\" OR \"IAM\") (\"Montreal\" OR \"Montréal\" OR \"Quebec\" OR \"Québec\" OR \"Canada\")",
+        "(site:myworkdayjobs.com OR site:greenhouse.io OR site:lever.co OR site:smartrecruiters.com) (\"junior\" OR \"intern\" OR \"stage\" OR \"analyst\") (\"security\" OR \"sécurité\" OR \"SOC\") (\"Montreal\" OR \"Montréal\" OR \"Canada\")",
+    ];
+
+    let mut found = Vec::new();
+    let mut seen_keys = existing_domains.clone();
+    let mut seen_urls = HashSet::new();
+    let mut backends = Vec::new();
+    let mut notes = Vec::new();
+
+    for q in queries {
+        if found.len() >= max_results {
+            break;
+        }
+        let outcome = search_web_multi_source(workspace_dir, q, 15).await;
+        if !outcome.backend_used.is_empty() && !backends.contains(&outcome.backend_used) {
+            backends.push(outcome.backend_used);
+        }
+        for n in outcome.status_notes {
+            if notes.len() < 6 && !notes.contains(&n) {
+                notes.push(n);
+            }
+        }
+        for hit in outcome.hits {
+            if found.len() >= max_results {
+                break;
+            }
+            if !seen_urls.insert(hit.url.clone()) {
+                continue;
+            }
+            let Some((company, domain_key)) = extract_company_and_key_from_ats_url(&hit.url) else {
+                continue;
+            };
+            if !seen_keys.insert(domain_key.clone()) {
+                continue;
+            }
+            let combined = format!("{} — {}", hit.title, hit.snippet);
+            let lang = detect_page_language(
+                &[format!("<html><body>{}</body></html>", combined)],
+                std::slice::from_ref(&hit.url),
+                &domain_key,
+            );
+            let ctx: String = neutralize_untrusted_text(&combined)
+                .chars()
+                .take(280)
+                .collect();
+            found.push(PortalOnlyProspect {
+                company,
+                domain: domain_key,
+                sector: "Portail ATS Cybersécurité (QC/CA)".to_string(),
+                language: lang,
+                source: "ats_searxng".to_string(),
+                careers_url: hit.url,
+                company_context: ctx,
+            });
+        }
+    }
+
+    let backend_label = if backends.is_empty() {
+        "aucun".to_string()
+    } else {
+        backends.join(" / ")
+    };
+    (found, backend_label, notes)
 }
 
 /// Prospection assistée `/discover <mots_cles>` : interroge le backend multi-sources
