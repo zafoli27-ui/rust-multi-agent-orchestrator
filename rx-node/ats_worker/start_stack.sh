@@ -3,6 +3,9 @@
 # together with the non-blocking Playwright ATS Worker API (:8890).
 set -euo pipefail
 
+# Never leak the host GNOME Wayland session into x11vnc or Xvfb-hosted Chromium.
+unset WAYLAND_DISPLAY XDG_SESSION_TYPE
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RX_NODE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="$SCRIPT_DIR/.env"
@@ -59,10 +62,36 @@ if [[ "${ATS_SKIP_DISPLAY:-0}" != "1" ]]; then
     exit 1
   fi
 
+  DISPLAY_NUM="${ATS_DISPLAY#:}"
+  DISPLAY_NUM="${DISPLAY_NUM%%.*}"
+  if [[ ! "$DISPLAY_NUM" =~ ^[0-9]+$ ]]; then
+    echo "Error: invalid ATS_DISPLAY '$ATS_DISPLAY' (expected e.g. :99)" >&2
+    exit 1
+  fi
+  X11_SOCKET="/tmp/.X11-unix/X${DISPLAY_NUM}"
+
   echo "[info] Starting Xvfb on $ATS_DISPLAY (1440x900x24)..."
   Xvfb "$ATS_DISPLAY" -screen 0 1440x900x24 -nolisten tcp -ac &
-  PIDS+=("$!")
-  sleep 1
+  XVFB_PID="$!"
+  PIDS+=("$XVFB_PID")
+
+  # Wait dynamically for Xvfb's Unix socket (up to 10s).
+  READY=0
+  for _ in $(seq 1 50); do
+    if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+      echo "Error: Xvfb exited unexpectedly before creating $X11_SOCKET" >&2
+      exit 1
+    fi
+    if [[ -S "$X11_SOCKET" ]]; then
+      READY=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$READY" -ne 1 ]]; then
+    echo "Error: timed out waiting for Xvfb socket $X11_SOCKET" >&2
+    exit 1
+  fi
 
   export DISPLAY="$ATS_DISPLAY"
 
@@ -74,10 +103,28 @@ if [[ "${ATS_SKIP_DISPLAY:-0}" != "1" ]]; then
     PIDS+=("$!")
   fi
 
-  echo "[info] Starting localhost-only x11vnc on 127.0.0.1:5900..."
-  x11vnc -display "$ATS_DISPLAY" -localhost -rfbport 5900 -forever -shared -nopw -quiet &
-  PIDS+=("$!")
-  sleep 0.5
+  echo "[info] Starting localhost-only x11vnc on 127.0.0.1:5900 (display $ATS_DISPLAY)..."
+  x11vnc -display "$ATS_DISPLAY" -listen 127.0.0.1 -no6 -rfbport 5900 -forever -shared -nopw -noxdamage -noxrecord &
+  X11VNC_PID="$!"
+  PIDS+=("$X11VNC_PID")
+
+  # Confirm x11vnc stays alive and 127.0.0.1:5900 actually accepts TCP connections (up to 8s).
+  VNC_READY=0
+  for _ in $(seq 1 40); do
+    if ! kill -0 "$X11VNC_PID" 2>/dev/null; then
+      echo "Error: x11vnc exited unexpectedly before opening 127.0.0.1:5900" >&2
+      exit 1
+    fi
+    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 5900), timeout=0.5); s.close()" 2>/dev/null; then
+      VNC_READY=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$VNC_READY" -ne 1 ]]; then
+    echo "Error: timed out waiting for x11vnc TCP listener on 127.0.0.1:5900" >&2
+    exit 1
+  fi
 
   echo "[info] Starting websockify/noVNC on 0.0.0.0:${NOVNC_PORT} -> 127.0.0.1:5900..."
   websockify --web "$NOVNC_WEB_DIR" "0.0.0.0:${NOVNC_PORT}" 127.0.0.1:5900 &
