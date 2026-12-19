@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+agent_common = { path = "../agent_common" }
 chrono = "0.4"
 dotenvy = "0.15.7"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }

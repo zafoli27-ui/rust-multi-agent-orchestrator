@@ -19,7 +19,6 @@
 //! - `IMAP_HOST` *(défaut `imap.gmail.com`)*, `IMAP_PORT` *(défaut `993`)*.
 //! - `SPONTANEOUS_DAILY_LIMIT` *(optionnel, défaut `5`)*, `SPONTANEOUS_CV_PATH_FR`, `SPONTANEOUS_CV_PATH_EN` et `SPONTANEOUS_CV_PATH` *(optionnels)*.
 //! - `SEARXNG_URL` *(optionnel, prioritaire)* et `BRAVE_SEARCH_API_KEY` *(optionnel, secondaire)* pour la recherche multi-sources.
-//! - `RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN`, `RX_NOVNC_URL` *(optionnels)* pour le worker navigateur ATS isolé sur la tour RX.
 //! - `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_FALLBACK_URL`, `OLLAMA_FALLBACK_MODEL`, `OLLAMA_NUM_CTX`.
 //!
 //! ## Règles de sécurité
@@ -27,14 +26,14 @@
 //! - Interdiction stricte d'afficher ou logger les secrets `.env` (tokens, mots de passe, URLs Telegram).
 //! - Garde-fou SSRF bloquant localhost, RFC1918, CGNAT et métadonnées cloud à chaque saut HTTP.
 //! - Encapsulation `<untrusted_external_data>` de tout courriel entrant IMAP (zéro exécution d'action).
+//! - 100 % courriels directs (les portails ATS `portal_only` restent en trace passive ; toute candidature
+//!   via navigateur ATS est pilotée exclusivement par `job_agent`).
 
-mod ats_worker;
 mod db;
 mod discovery;
 mod drafting;
 mod mail;
 
-use ats_worker::AtsWorkerConfig;
 use chrono::{Local, Timelike};
 use db::{
     NewProspect, Prospect, STATUS_BOUNCED, STATUS_DISCOVERED, STATUS_DRAFTED, STATUS_IGNORED,
@@ -44,7 +43,6 @@ use discovery::{AUTOPILOT_SECTORS, DomainInspectionOutcome, HuntReport};
 use mail::{EmailCategory, MailConfig};
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -52,10 +50,8 @@ use std::time::{Duration, Instant};
 
 const IMAP_POLL_INTERVAL_SECS: u64 = 300;
 const APPROVED_QUEUE_POLL_SECS: u64 = 60;
-const ATS_WORKER_POLL_INTERVAL_SECS: u64 = 10;
 const AUTO_HUNT_CHECK_INTERVAL_SECS: u64 = 1800;
 const DEFAULT_HUNT_COUNT: usize = 5;
-const DEFAULT_APPLY_PORTALS_COUNT: usize = 3;
 
 fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
@@ -65,42 +61,14 @@ fn today_ymd() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// Résout le dossier racine du workspace `C:\Agents` de manière portable.
+/// Résout le dossier racine du workspace `C:\Agents` (délégué à `agent_common`).
 fn resolve_workspace_dir() -> PathBuf {
-    if let Ok(exe_path) = env::current_exe()
-        && let Some(exe_dir) = exe_path.parent()
-    {
-        if let Some(target_dir) = exe_dir.parent()
-            && let Some(root_dir) = target_dir.parent()
-            && (root_dir.join(".env").exists() || root_dir.join("Cargo.toml").exists())
-        {
-            return root_dir.to_path_buf();
-        }
-        if exe_dir.join(".env").exists() {
-            return exe_dir.to_path_buf();
-        }
-    }
-    let default_root = PathBuf::from("C:/Agents");
-    if default_root.exists() {
-        return default_root;
-    }
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    agent_common::resolve_workspace_dir()
 }
 
-/// Charge `.env` avec surcharge (`from_path_override`) pour toujours refléter la configuration à jour.
+/// Recharge `.env` avec surcharge (délégué à `agent_common`).
 fn load_env_files(workspace_dir: &Path) {
-    let candidates = [
-        workspace_dir.join(".env"),
-        PathBuf::from(".env"),
-        PathBuf::from("C:/Agents/.env"),
-        PathBuf::from("../.env"),
-    ];
-    for path in candidates {
-        if path.exists() && dotenvy::from_path_override(&path).is_ok() {
-            return;
-        }
-    }
-    dotenvy::dotenv().ok();
+    let _ = agent_common::reload_workspace_env(workspace_dir);
 }
 
 /// Retourne une description sanitisée d'une erreur `reqwest` sans jamais exposer le token Telegram.
@@ -208,50 +176,6 @@ async fn edit_tg_message(
     }
 }
 
-async fn send_tg_photo(
-    client: &Client,
-    tg_url: &str,
-    chat_id: i64,
-    photo_bytes: Vec<u8>,
-    filename: &str,
-    caption: &str,
-    reply_markup: Option<Value>,
-) {
-    let part = reqwest::multipart::Part::bytes(photo_bytes)
-        .file_name(filename.to_string())
-        .mime_str("image/png")
-        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()));
-    let mut form = reqwest::multipart::Form::new()
-        .text("chat_id", chat_id.to_string())
-        .text("caption", caption.to_string())
-        .part("photo", part);
-    if let Some(m) = reply_markup.as_ref() {
-        form = form.text("reply_markup", m.to_string());
-    }
-    match client
-        .post(format!("{}/sendPhoto", tg_url))
-        .multipart(form)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => {
-            eprintln!(
-                "[telegram] sendPhoto refusé (HTTP {}), repli sendMessage.",
-                r.status().as_u16()
-            );
-            send_tg_message(client, tg_url, chat_id, caption, reply_markup).await;
-        }
-        Err(e) => {
-            eprintln!(
-                "[telegram] Erreur sendPhoto ({}), repli sendMessage.",
-                sanitize_reqwest_error(&e)
-            );
-            send_tg_message(client, tg_url, chat_id, caption, reply_markup).await;
-        }
-    }
-}
-
 fn lang_badge(lang: &str) -> &'static str {
     if lang.eq_ignore_ascii_case("en") {
         "🇬🇧 EN"
@@ -294,7 +218,7 @@ fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
          📊 Prospects SQLite : {} total | 📝 {} brouillon(s) | ✅ {} en file auto | 📤 {} envoyé(s)\n\
          🌐 Portails ATS (portal_only) : {} | 💬 Réponses : {} | ⚠️ Bounces : {} | 🗑️ Ignorés : {}\n\
          ⚙️ Auto-Envoi : {} | Veille autonome : {} | Quota : {}/{}\n\n\
-         Commandes : /hunt [N], /hunt_posts [N], /apply_portals [N], /discover, /add, /queue, /options, /check_mail, /test_mail, /stats\n\
+         Commandes : /hunt [N], /hunt_posts [N], /hunt_from_jobs [N], /discover, /add, /queue, /options, /check_mail, /test_mail, /stats\n\
          🕒 Mis à jour : {}",
         stats.total,
         stats.drafted,
@@ -318,7 +242,7 @@ fn build_main_menu_view(db: &SpontaneousDb) -> (String, Value) {
                 { "text": "🔍 Posts LinkedIn (/hunt_posts)", "callback_data": "menu:hunt_posts" }
             ],
             [
-                { "text": "🌐 Postuler portails (/apply_portals)", "callback_data": "menu:apply_portals" }
+                { "text": "💼 Courriels via offres job_agent (/hunt_from_jobs)", "callback_data": "menu:hunt_from_jobs" }
             ],
             [
                 { "text": "📬 File d'attente", "callback_data": "menu:queue" },
@@ -1071,6 +995,113 @@ async fn run_posts_hunt_session(
         .await;
 }
 
+/// Lance une session `/hunt_from_jobs [N]` : lit en lecture seule les entreprises des meilleures
+/// offres déjà trouvées et scorées par `job_agent` (`agent_common::read_top_job_companies`) et
+/// chasse uniquement un courriel direct de recruteur, RH ou gestionnaire TI via SearXNG.
+#[allow(clippy::too_many_arguments)]
+async fn run_hunt_from_jobs_session(
+    title: &str,
+    target_count: usize,
+    hunt_lock: &Arc<tokio::sync::Mutex<()>>,
+    db: &Arc<Mutex<SpontaneousDb>>,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: i64,
+    workspace_dir: &Path,
+) {
+    let Ok(_guard_lock) = hunt_lock.try_lock() else {
+        send_tg_message(
+            tg_client,
+            tg_url,
+            chat_id,
+            "⏳ Une session de chasse est déjà en cours. Patiente jusqu'à sa fin.",
+            None,
+        )
+        .await;
+        return;
+    };
+
+    let min_score: i32 = agent_common::read_workspace_env_var(workspace_dir, "JOB_MIN_SCORE")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(70);
+
+    let top_jobs = match agent_common::read_top_job_companies(
+        workspace_dir,
+        min_score,
+        (target_count * 2).clamp(4, 20),
+    ) {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!(
+                    "ℹ️ Aucune offre scorée >= {}/100 trouvée dans `job_agent/memoire/jobs.db`.\nLance `/scan` sur `job_agent` d'abord.\n🕒 {}",
+                    min_score,
+                    now_hms()
+                ),
+                None,
+            )
+            .await;
+            return;
+        }
+        Err(e) => {
+            send_tg_message(
+                tg_client,
+                tg_url,
+                chat_id,
+                &format!("❌ Impossible de lire `jobs.db` : {}\n🕒 {}", e, now_hms()),
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (existing_domains, existing_emails) = {
+        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.list_existing_domains().unwrap_or_default(),
+            guard.list_existing_emails().unwrap_or_default(),
+        )
+    };
+
+    let preview_companies: String = top_jobs
+        .iter()
+        .take(6)
+        .map(|j| format!("{} ({}/100)", j.company, j.score))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    send_tg_message(
+        tg_client,
+        tg_url,
+        chat_id,
+        &format!(
+            "💼 {} lancée !\n• Employeurs issus de `job_agent` ({}) : {}\n• Objectif : {} courriel(s) direct(s) recruteur / RH / gestionnaire TI (MX OK)\n⏳ Recherche SearXNG en cours...",
+            title,
+            top_jobs.len(),
+            preview_companies,
+            target_count
+        ),
+        None,
+    )
+    .await;
+
+    let report = discovery::run_hunt_from_jobs_batch(
+        workspace_dir,
+        &top_jobs,
+        &existing_domains,
+        &existing_emails,
+        target_count,
+    )
+    .await;
+
+    process_and_notify_hunt_report(title, report, db, tg_client, tg_url, chat_id, workspace_dir)
+        .await;
+}
+
 async fn execute_imap_check(
     db: &Arc<Mutex<SpontaneousDb>>,
     tg_client: &Client,
@@ -1337,384 +1368,9 @@ async fn tick_approved_sender_queue(
     }
 }
 
-/// Lance la soumission de jusqu'à `count` offres `portal_only` vers le worker navigateur isolé
-/// `ats_worker` sur la tour RX (`RX_ATS_WORKER_URL/jobs/enqueue`). Si la file `portal_only` est
-/// vide, exécute d'abord une recherche SearXNG ciblant Workday/Greenhouse/Lever/SmartRecruiters.
-async fn run_apply_portals_session(
-    count: usize,
-    db: &Arc<Mutex<SpontaneousDb>>,
-    tg_client: &Client,
-    tg_url: &str,
-    chat_id: i64,
-    workspace_dir: &Path,
-) {
-    let target = count.clamp(1, 10);
-    let worker_cfg = match AtsWorkerConfig::load_from_workspace(workspace_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            send_tg_message(
-                tg_client,
-                tg_url,
-                chat_id,
-                &format!(
-                    "❌ Worker ATS non configuré : {}\nAjoute `RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN` et `RX_NOVNC_URL` dans `.env`.\n🕒 {}",
-                    e,
-                    now_hms()
-                ),
-                None,
-            )
-            .await;
-            return;
-        }
-    };
-
-    load_env_files(workspace_dir);
-    let gmail_user = match MailConfig::from_env() {
-        Ok(m) => m.gmail_user,
-        Err(e) => {
-            send_tg_message(
-                tg_client,
-                tg_url,
-                chat_id,
-                &format!(
-                    "❌ Configuration `GMAIL_USER` requise pour les portails ATS : {}",
-                    e
-                ),
-                None,
-            )
-            .await;
-            return;
-        }
-    };
-
-    let mut pending = {
-        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-        guard.list_pending_portals(target).unwrap_or_default()
-    };
-
-    if pending.is_empty() {
-        send_tg_message(
-            tg_client,
-            tg_url,
-            chat_id,
-            &format!(
-                "🔎 File `portal_only` vide — recherche SearXNG d'offres ATS (Workday, Greenhouse, Lever, SmartRecruiters) au Québec/Canada (objectif : {})...",
-                target
-            ),
-            None,
-        )
-        .await;
-
-        let existing = {
-            let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            guard.list_existing_domains().unwrap_or_default()
-        };
-        let (discovered, backend, notes) =
-            discovery::discover_ats_portals_via_searxng(workspace_dir, &existing, target).await;
-        for po in &discovered {
-            let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.insert_portal_only_prospect(
-                &po.company,
-                &po.domain,
-                &po.sector,
-                &po.language,
-                &po.source,
-                &po.careers_url,
-                &po.company_context,
-            );
-        }
-        pending = {
-            let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            guard.list_pending_portals(target).unwrap_or_default()
-        };
-        if pending.is_empty() {
-            let notes_str = if notes.is_empty() {
-                "aucune note".to_string()
-            } else {
-                notes.join(" | ")
-            };
-            send_tg_message(
-                tg_client,
-                tg_url,
-                chat_id,
-                &format!(
-                    "ℹ️ Aucune nouvelle offre ATS trouvée.\n• Moteur : {}\n• Statuts : {}\n🕒 {}",
-                    backend,
-                    notes_str,
-                    now_hms()
-                ),
-                None,
-            )
-            .await;
-            return;
-        }
-    }
-
-    let mut lines = vec![format!(
-        "🌐 Envoi de {} offre(s) `portal_only` au worker ATS (RX) :",
-        pending.len()
-    )];
-    let mut enqueued_ok = 0usize;
-
-    for prospect in pending {
-        let cv = match mail::resolve_cv_attachment_for_language(workspace_dir, &prospect.language) {
-            Ok(c) => c,
-            Err(e) => {
-                lines.push(format!(
-                    "• ⚠️ #{} {} ({}) — CV manquant : {}",
-                    prospect.id,
-                    prospect.company,
-                    prospect.language.to_uppercase(),
-                    e
-                ));
-                continue;
-            }
-        };
-
-        let payload =
-            match ats_worker::build_enqueue_payload(workspace_dir, &prospect, &gmail_user, &cv) {
-                Ok(p) => p,
-                Err(e) => {
-                    lines.push(format!(
-                        "• ⚠️ #{} {} — {}",
-                        prospect.id, prospect.company, e
-                    ));
-                    continue;
-                }
-            };
-
-        match ats_worker::enqueue_job(&worker_cfg, &payload).await {
-            Ok(resp) => {
-                {
-                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guard.mark_portal_enqueued(prospect.id);
-                }
-                enqueued_ok += 1;
-                lines.push(format!(
-                    "• ✅ #{} {} [{}] -> job `{}`\n   CV : {} ({})\n   Portail : {}",
-                    prospect.id,
-                    prospect.company,
-                    prospect.language.to_uppercase(),
-                    resp.job_id,
-                    cv.attachment_filename,
-                    cv.path.display(),
-                    prospect.careers_url
-                ));
-            }
-            Err(e) => {
-                lines.push(format!(
-                    "• ❌ #{} {} — échec enqueue : {}",
-                    prospect.id, prospect.company, e
-                ));
-            }
-        }
-    }
-
-    if enqueued_ok > 0 {
-        lines.push(
-            "\n📡 Surveillance temps réel active : je t'alerte immédiatement en cas de CAPTCHA (noVNC) ou dès qu'un formulaire est prêt pour ton approbation avant soumission."
-                .to_string(),
-        );
-    }
-    lines.push(format!("🕒 {}", now_hms()));
-
-    send_tg_message(
-        tg_client,
-        tg_url,
-        chat_id,
-        &lines.join("\n"),
-        Some(json!({
-            "inline_keyboard": [[
-                { "text": "🏠 Menu principal", "callback_data": "menu:main" }
-            ]]
-        })),
-    )
-    .await;
-}
-
-/// Surveille `GET {RX_ATS_WORKER_URL}/jobs/status` et déclenche les alertes Telegram temps réel
-/// (`needs_human_captcha`, `awaiting_submit_approval`, relais OTP IMAP 6 chiffres, `submitted`, `failed`).
-async fn tick_ats_worker_monitor(
-    db: &Arc<Mutex<SpontaneousDb>>,
-    notified_states: &Arc<Mutex<HashSet<(String, String)>>>,
-    workspace_dir: &Path,
-    tg_client: &Client,
-    tg_url: &str,
-    chat_id: i64,
-) {
-    let Ok(cfg) = AtsWorkerConfig::load_from_workspace(workspace_dir) else {
-        return;
-    };
-
-    let jobs = match ats_worker::fetch_jobs_status(&cfg).await {
-        Ok(list) => list,
-        Err(_) => return,
-    };
-
-    for job in jobs {
-        let status_norm = job.status.trim().to_lowercase();
-        let state_key = (job.job_id.clone(), status_norm.clone());
-        let is_new_state = {
-            let guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
-            !guard.contains(&state_key)
-        };
-        if !is_new_state {
-            continue;
-        }
-
-        match status_norm.as_str() {
-            "needs_human_captcha" => {
-                {
-                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(state_key);
-                }
-                let alert = ats_worker::format_captcha_alert(&job, &cfg.novnc_url);
-                let kb = json!({
-                    "inline_keyboard": [
-                        [
-                            { "text": "✅ CAPTCHA résolu — Reprendre", "callback_data": format!("ats:resume:{}", job.job_id) }
-                        ],
-                        [
-                            { "text": "⏭️ Ignorer cette offre", "callback_data": format!("ats:cancel:{}", job.job_id) }
-                        ]
-                    ]
-                });
-                send_tg_message(tg_client, tg_url, chat_id, &alert, Some(kb)).await;
-            }
-            "needs_email_otp" | "awaiting_otp" => {
-                // Tente d'extraire automatiquement le code 6 chiffres reçu dans les 5 dernières min via IMAP (rustls)
-                load_env_files(workspace_dir);
-                if let Ok(mail_cfg) = MailConfig::from_env() {
-                    let hint = job.otp_domain_hint.as_deref().or_else(|| {
-                        if job.company.trim().is_empty() {
-                            None
-                        } else {
-                            Some(job.company.as_str())
-                        }
-                    });
-                    if let Ok(Some(otp)) = mail::fetch_recent_ats_otp_code(&mail_cfg, hint, 5).await
-                        && ats_worker::send_otp_code(&cfg, &job.job_id, &otp.code)
-                            .await
-                            .is_ok()
-                    {
-                        {
-                            let mut guard =
-                                notified_states.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.insert(state_key);
-                        }
-                        send_tg_message(
-                            tg_client,
-                            tg_url,
-                            chat_id,
-                            &format!(
-                                "🔑 Code de vérification ATS (6 chiffres) extrait via IMAP et transmis au worker pour {} (expéditeur : {}, objet : {}).\n🕒 {}",
-                                job.company,
-                                otp.from_addr,
-                                otp.subject,
-                                now_hms()
-                            ),
-                            None,
-                        )
-                        .await;
-                    }
-                }
-            }
-            "awaiting_submit_approval" => {
-                {
-                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(state_key);
-                }
-                let summary = ats_worker::format_submit_approval_summary(&job);
-                let kb = json!({
-                    "inline_keyboard": [
-                        [
-                            { "text": "✅ Approuver & Soumettre", "callback_data": format!("ats:submit:{}", job.job_id) },
-                            { "text": "❌ Annuler", "callback_data": format!("ats:cancel:{}", job.job_id) }
-                        ]
-                    ]
-                });
-                if let Some(png_bytes) = ats_worker::fetch_job_screenshot_bytes(&cfg, &job).await {
-                    send_tg_photo(
-                        tg_client,
-                        tg_url,
-                        chat_id,
-                        png_bytes,
-                        &format!("ats_{}.png", job.job_id),
-                        &summary,
-                        Some(kb),
-                    )
-                    .await;
-                } else {
-                    send_tg_message(tg_client, tg_url, chat_id, &summary, Some(kb)).await;
-                }
-            }
-            "submitted" => {
-                {
-                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(state_key);
-                }
-                if let Some(pid) = job.resolved_prospect_id() {
-                    let guard = db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guard.mark_portal_submitted(pid);
-                }
-                let confirmation_line = job
-                    .confirmation_text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|c| {
-                        format!(
-                            "\n• Confirmation : {}",
-                            c.chars().take(240).collect::<String>()
-                        )
-                    })
-                    .unwrap_or_default();
-                send_tg_message(
-                    tg_client,
-                    tg_url,
-                    chat_id,
-                    &format!(
-                        "✅ Candidature portail ATS soumise avec succès !\n• Entreprise : {}\n• Poste : {}\n• Job ID : {}{}\n🕒 {}",
-                        job.company,
-                        job.role_title,
-                        job.job_id,
-                        confirmation_line,
-                        now_hms()
-                    ),
-                    None,
-                )
-                .await;
-            }
-            "failed" => {
-                {
-                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(state_key);
-                }
-                let err_txt = job.error.as_deref().unwrap_or("erreur inconnue");
-                send_tg_message(
-                    tg_client,
-                    tg_url,
-                    chat_id,
-                    &format!(
-                        "⚠️ Échec worker ATS pour {} (job `{}`) : {}\n🕒 {}",
-                        job.company,
-                        job.job_id,
-                        err_txt,
-                        now_hms()
-                    ),
-                    None,
-                )
-                .await;
-            }
-            _ => {}
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Installe explicitement le fournisseur CryptoProvider `aws-lc-rs` pour rustls 0.23
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    agent_common::install_rustls_crypto_provider();
 
     let workspace_dir = resolve_workspace_dir();
     load_env_files(&workspace_dir);
@@ -1725,8 +1381,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Arc::new(Mutex::new(opened_db));
     let next_allowed_send_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let hunt_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let ats_notified_states: Arc<Mutex<HashSet<(String, String)>>> =
-        Arc::new(Mutex::new(HashSet::new()));
 
     let token = env::var("SPONTANEOUS_BOT_TOKEN")
         .or_else(|_| env::var("TELEGRAM_SPONTANEOUS_TOKEN"))
@@ -1749,43 +1403,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tg_url = format!("https://api.telegram.org/bot{}", token);
 
     println!(
-        "spontaneous_mail_agent actif sur Telegram (SQLite : {}, filtre user_id : {}, IMAP : {}s, file approved : {}s, ATS worker : {}).",
+        "spontaneous_mail_agent actif sur Telegram (100% courriels directs | SQLite : {}, filtre user_id : {}, IMAP : {}s, file approved : {}s).",
         db_path_display,
         allowed_user_id.is_some(),
         IMAP_POLL_INTERVAL_SECS,
-        APPROVED_QUEUE_POLL_SECS,
-        if AtsWorkerConfig::is_configured(&workspace_dir) {
-            "actif"
-        } else {
-            "non configuré"
-        }
+        APPROVED_QUEUE_POLL_SECS
     );
-
-    // 0. Tâche de fond : polling léger du worker ATS sur RX (CAPTCHA / OTP IMAP / approbation soumission)
-    {
-        let db_bg = Arc::clone(&db);
-        let notified_bg = Arc::clone(&ats_notified_states);
-        let client_bg = tg_client.clone();
-        let tg_url_bg = tg_url.clone();
-        let ws_bg = workspace_dir.clone();
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(ATS_WORKER_POLL_INTERVAL_SECS));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                tick_ats_worker_monitor(
-                    &db_bg,
-                    &notified_bg,
-                    &ws_bg,
-                    &client_bg,
-                    &tg_url_bg,
-                    allowed_chat_id,
-                )
-                .await;
-            }
-        });
-    }
 
     // 1. Tâche de fond IMAP toutes les 5 minutes
     {
@@ -1978,21 +1601,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if text == "/apply_portals" || text.starts_with("/apply_portals ") {
+                    if text == "/hunt_from_jobs" || text.starts_with("/hunt_from_jobs ") {
                         let requested = text
-                            .strip_prefix("/apply_portals")
+                            .strip_prefix("/hunt_from_jobs")
                             .unwrap_or("")
                             .trim()
                             .parse::<usize>()
-                            .unwrap_or(DEFAULT_APPLY_PORTALS_COUNT)
+                            .unwrap_or(DEFAULT_HUNT_COUNT)
                             .clamp(1, 10);
+                        let hunt_lock_c = Arc::clone(&hunt_lock);
                         let db_c = Arc::clone(&db);
                         let client_c = tg_client.clone();
                         let tg_url_c = tg_url.clone();
                         let ws_c = workspace_dir.clone();
                         tokio::spawn(async move {
-                            run_apply_portals_session(
+                            load_env_files(&ws_c);
+                            run_hunt_from_jobs_session(
+                                "Chasse courriels via offres job_agent (/hunt_from_jobs)",
                                 requested,
+                                &hunt_lock_c,
                                 &db_c,
                                 &client_c,
                                 &tg_url_c,
@@ -2494,14 +2121,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if data == "menu:apply_portals" {
+                    if data == "menu:hunt_from_jobs" {
+                        let hunt_lock_c = Arc::clone(&hunt_lock);
                         let db_c = Arc::clone(&db);
                         let client_c = tg_client.clone();
                         let tg_url_c = tg_url.clone();
                         let ws_c = workspace_dir.clone();
                         tokio::spawn(async move {
-                            run_apply_portals_session(
-                                DEFAULT_APPLY_PORTALS_COUNT,
+                            load_env_files(&ws_c);
+                            run_hunt_from_jobs_session(
+                                "Chasse courriels via offres job_agent (/hunt_from_jobs)",
+                                DEFAULT_HUNT_COUNT,
+                                &hunt_lock_c,
                                 &db_c,
                                 &client_c,
                                 &tg_url_c,
@@ -2510,72 +2141,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                         });
-                        continue;
-                    }
-
-                    if let Some(rest) = data.strip_prefix("ats:") {
-                        let mut parts = rest.splitn(2, ':');
-                        let action = parts.next().unwrap_or("");
-                        let job_id = parts.next().unwrap_or("").trim();
-                        if !job_id.is_empty() {
-                            let reply = match AtsWorkerConfig::load_from_workspace(&workspace_dir) {
-                                Ok(cfg) => match action {
-                                    "resume" => match ats_worker::resume_job(&cfg, job_id).await {
-                                        Ok(_) => format!(
-                                            "▶️ Reprise demandée sur le worker ATS pour le job `{}` (CAPTCHA résolu).\n🕒 {}",
-                                            job_id,
-                                            now_hms()
-                                        ),
-                                        Err(e) => format!(
-                                            "❌ Impossible de reprendre `{}` : {}\n🕒 {}",
-                                            job_id,
-                                            e,
-                                            now_hms()
-                                        ),
-                                    },
-                                    "submit" => match ats_worker::submit_job(&cfg, job_id).await {
-                                        Ok(_) => format!(
-                                            "🚀 Soumission finale approuvée et envoyée au worker ATS pour le job `{}` !\n🕒 {}",
-                                            job_id,
-                                            now_hms()
-                                        ),
-                                        Err(e) => format!(
-                                            "❌ Impossible de soumettre `{}` : {}\n🕒 {}",
-                                            job_id,
-                                            e,
-                                            now_hms()
-                                        ),
-                                    },
-                                    "cancel" => match ats_worker::cancel_job(&cfg, job_id).await {
-                                        Ok(_) => format!(
-                                            "⏭️ Offre ATS `{}` annulée/ignorée sur le worker.\n🕒 {}",
-                                            job_id,
-                                            now_hms()
-                                        ),
-                                        Err(e) => format!(
-                                            "❌ Impossible d'annuler `{}` : {}\n🕒 {}",
-                                            job_id,
-                                            e,
-                                            now_hms()
-                                        ),
-                                    },
-                                    _ => format!("Action ATS inconnue : {}", action),
-                                },
-                                Err(e) => format!("❌ Worker ATS non configuré : {}", e),
-                            };
-                            send_tg_message(
-                                &tg_client,
-                                &tg_url,
-                                allowed_chat_id,
-                                &reply,
-                                Some(json!({
-                                    "inline_keyboard": [[
-                                        { "text": "🏠 Menu principal", "callback_data": "menu:main" }
-                                    ]]
-                                })),
-                            )
-                            .await;
-                        }
                         continue;
                     }
 
@@ -3109,5 +2674,24 @@ mod tests {
         assert!(summary.contains("[LinkedIn]"));
         assert!(summary.contains("MegaAir"));
         assert!(summary.contains("https://megaair.myworkdayjobs.com/careers"));
+    }
+
+    #[test]
+    fn main_menu_exposes_hunt_from_jobs_and_no_ats_browser_commands() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = env::temp_dir().join(format!("spontaneous_menu_test_{}", nanos));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = SpontaneousDb::open(&tmp).unwrap();
+        let (text, markup) = build_main_menu_view(&db);
+        assert!(text.contains("/hunt_from_jobs"));
+        assert!(!text.contains("/apply_portals"));
+        let markup_str = markup.to_string();
+        assert!(markup_str.contains("menu:hunt_from_jobs"));
+        assert!(!markup_str.contains("menu:apply_portals"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -9,6 +9,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent_common"
+version = "0.1.0"
+dependencies = [
+ "async-imap",
+ "chrono",
+ "dotenvy",
+ "futures-util",
+ "mail-parser",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1067,6 +1085,7 @@ dependencies = [
 name = "job_agent"
 version = "0.1.0"
 dependencies = [
+ "agent_common",
  "chrono",
  "dotenvy",
  "flate2",
@@ -1948,6 +1967,7 @@ dependencies = [
 name = "spontaneous_mail_agent"
 version = "0.1.0"
 dependencies = [
+ "agent_common",
  "async-imap",
  "chrono",
  "dotenvy",

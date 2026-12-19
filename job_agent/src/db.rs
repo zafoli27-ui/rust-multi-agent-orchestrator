@@ -17,6 +17,12 @@ pub const STATUS_AUTO_READY: &str = "pret_auto";
 pub const STATUS_AUTO_EMAIL: &str = "pret_envoi_email";
 /// Statut d'une candidature validée en mode auto avec canal `all` (prête tous canaux autorisés).
 pub const STATUS_AUTO_ALL: &str = "pret_envoi_tous_canaux";
+/// Statut d'une offre envoyée au worker navigateur ATS (`rx-node/ats_worker`).
+pub const STATUS_ATS_ENQUEUED: &str = "ats_enqueued";
+/// Statut d'une offre effectivement soumise sur un portail ATS après approbation humaine.
+pub const STATUS_ATS_SUBMITTED: &str = "ats_submitted";
+/// Statut d'une offre dont la tentative ATS a échoué (réessayable ou à traiter manuellement).
+pub const STATUS_ATS_FAILED: &str = "ats_failed";
 
 pub const SETTING_AUTO_APPLY_ENABLED: &str = "auto_apply_enabled";
 pub const SETTING_AUTO_APPLY_MIN_SCORE: &str = "auto_apply_min_score";
@@ -237,6 +243,71 @@ pub fn normalize_dedup_field(raw: &str) -> String {
         })
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Vérifie qu'une URL d'offre enregistrée dans `jobs.db` correspond bien à une fiche d'offre
+/// ou un formulaire de candidature direct (rejette les pages de recherche génériques, racines
+/// de portail carrières sans poste précis, liens `#` ou `javascript:`).
+pub fn is_direct_apply_job_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+        || trimmed.ends_with('#')
+    {
+        return false;
+    }
+    let low = trimmed.to_lowercase();
+    if low.starts_with("javascript:") {
+        return false;
+    }
+
+    // Rejette explicitement les URLs de résultats de recherche / portails génériques sans offre précise
+    const GENERIC_SEARCH_MARKERS: &[&str] = &[
+        "/recherche-emploi?",
+        "/search-results",
+        "/job-search",
+        "/careers/search",
+        "/carrieres/recherche",
+        "/ca/fr/home",
+        "/ca/en/home",
+    ];
+    if GENERIC_SEARCH_MARKERS.iter().any(|m| low.contains(m)) {
+        return false;
+    }
+
+    // Extrait le chemin après le schéma + hôte
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let Some((_host, path_and_query)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    if path_only.is_empty() {
+        return false;
+    }
+
+    // Rejette les pages carrières racines génériques (`/careers`, `/carrieres`, `/jobs`, `/ca/fr`, `/en-us/career`)
+    let path_lower = path_only.to_lowercase();
+    !matches!(
+        path_lower.as_str(),
+        "careers"
+            | "carrieres"
+            | "career"
+            | "carriere"
+            | "jobs"
+            | "emplois"
+            | "ca/fr"
+            | "ca/en"
+            | "canada/en-ca/careers"
+            | "canada/fr-ca/carrieres"
+            | "en-us/career"
+            | "fr-ca/carrieres"
+    )
 }
 
 /// Calcule un identifiant déterministe FNV-1a 64 bits (hex) sur le triplet normalisé
@@ -734,7 +805,7 @@ impl JobDb {
             |r| r.get(0),
         )?;
         let auto_traitees: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE status IN ('pret_auto', 'pret_envoi_email', 'pret_envoi_tous_canaux', 'soumise_auto')",
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('pret_auto', 'pret_envoi_email', 'pret_envoi_tous_canaux', 'soumise_auto', 'ats_submitted')",
             [],
             |r| r.get(0),
         )?;
@@ -952,6 +1023,84 @@ impl JobDb {
     /// Verrouille une candidature préparée au statut `brouillon` (`draft`).
     pub fn mark_draft(&self, id: &str) -> Result<bool, rusqlite::Error> {
         self.update_status(id, STATUS_DRAFT)
+    }
+
+    /// Met à jour le statut d'une offre par son `rowid` numérique SQLite.
+    #[allow(dead_code)]
+    pub fn update_status_by_row_id(
+        &self,
+        row_id: i64,
+        status: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let now = Utc::now().to_rfc3339();
+        let rows = self.conn.execute(
+            "UPDATE jobs SET status = ?1, updated_at = ?2 WHERE rowid = ?3",
+            params![status, now, row_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_ats_enqueued(&self, row_id: i64) -> Result<bool, rusqlite::Error> {
+        self.update_status_by_row_id(row_id, STATUS_ATS_ENQUEUED)
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_ats_submitted(&self, row_id: i64) -> Result<bool, rusqlite::Error> {
+        self.update_status_by_row_id(row_id, STATUS_ATS_SUBMITTED)
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_ats_failed(&self, row_id: i64) -> Result<bool, rusqlite::Error> {
+        self.update_status_by_row_id(row_id, STATUS_ATS_FAILED)
+    }
+
+    /// Met à jour le statut d'une offre par `rowid` directement sur disque (avec `busy_timeout`),
+    /// utilisé par les tâches de fond asynchrones (`tick_ats_worker_monitor` / `/apply_portals`)
+    /// sans bloquer la boucle Telegram ni relancer les migrations de démarrage.
+    pub fn update_status_by_row_id_on_disk(
+        job_agent_dir: &Path,
+        row_id: i64,
+        status: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let db_path = job_agent_dir.join("memoire").join("jobs.db");
+        let conn = Connection::open(&db_path)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let now = Utc::now().to_rfc3339();
+        let rows = conn.execute(
+            "UPDATE jobs SET status = ?1, updated_at = ?2 WHERE rowid = ?3",
+            params![status, now, row_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Sélectionne exclusivement les meilleures offres déjà scorées par `job_agent`
+    /// (`score >= min_score`, non ignorées et non déjà en file/soumises ATS) ayant une vraie
+    /// URL d'offre/candidature directe (exclut les pages de recherche génériques), triées par
+    /// score décroissant puis date de découverte.
+    pub fn list_best_ats_candidates(
+        &self,
+        min_score: i32,
+        limit: usize,
+    ) -> Result<Vec<JobRecord>, rusqlite::Error> {
+        let fetch_cap = (limit.max(1) * 6).clamp(24, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, id, source, title, company, location, salary, published_at, url,
+                    description, score, score_reason, matched_skills, missing_skills,
+                    status, notified
+             FROM jobs
+             WHERE score >= ?1
+               AND status NOT IN ('ignoree', 'ats_enqueued', 'ats_submitted', 'soumise_auto')
+             ORDER BY score DESC, discovered_at DESC
+             LIMIT ?2",
+        )?;
+        let rows: Vec<JobRecord> = stmt
+            .query_map(params![min_score, fetch_cap], Self::row_to_record)?
+            .filter_map(Result::ok)
+            .filter(|job| is_direct_apply_job_url(&job.url))
+            .take(limit)
+            .collect();
+        Ok(rows)
     }
 
     /// Crée une sauvegarde cohérente de `jobs.db` vers `dest_path` (hors dépôt recommandé).
@@ -1259,6 +1408,94 @@ mod tests {
             evaluate_auto_apply_decision(&settings_on, 92, used, true),
             AutoApplyDecision::HoldDraft { .. }
         ));
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_best_ats_candidates_selects_only_direct_scored_offers_and_tracks_ats_states() {
+        let dir = temp_workspace("ats_candidates");
+        let db = JobDb::open(&dir).expect("ouverture db temp");
+
+        // 1. Meilleure offre directe (score 94) -> doit sortir en premier
+        let mut j_best = sample_job(
+            "direct_1",
+            "Desjardins",
+            "Analyste SOC Junior",
+            "Montréal, QC",
+            94,
+        );
+        j_best.url = "https://desjardins.wd3.myworkdayjobs.com/fr-CA/Desjardins/job/SOC-123".into();
+        db.insert(&j_best).unwrap();
+
+        // 2. Page carrières générique (score 98 mais PAS une offre directe) -> doit être écartée
+        let mut j_generic = sample_job(
+            "generic_portal",
+            "Bell Canada",
+            "Sécurité TI",
+            "Montréal, QC",
+            98,
+        );
+        j_generic.url = "https://jobs.bell.ca/ca/fr".into();
+        db.insert(&j_generic).unwrap();
+
+        // 3. URL de recherche Jobillico générique -> doit être écartée
+        let mut j_search = sample_job(
+            "search_page",
+            "CGI",
+            "Analyste Cybersécurité",
+            "Montréal, QC",
+            91,
+        );
+        j_search.url = "https://www.jobillico.com/recherche-emploi?skwd=cyber".into();
+        db.insert(&j_search).unwrap();
+
+        // 4. Deuxième vraie offre directe (score 82) -> doit sortir en second
+        let mut j_second = sample_job(
+            "direct_2",
+            "NordSecure",
+            "Analyste IAM",
+            "Longueuil, QC",
+            82,
+        );
+        j_second.url =
+            "https://www.jobillico.com/fr/offre-d-emploi/nordsecure/analyste-iam/999".into();
+        db.insert(&j_second).unwrap();
+
+        // 5. Offre sous le seuil (score 60) -> exclue
+        let mut j_low = sample_job("low_1", "PetiteTI", "Support", "Laval, QC", 60);
+        j_low.url = "https://boards.greenhouse.io/petiteti/jobs/1".into();
+        db.insert(&j_low).unwrap();
+
+        let candidates = db.list_best_ats_candidates(70, 5).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].company, "Desjardins");
+        assert_eq!(candidates[1].company, "NordSecure");
+
+        // Transitions SQLite ats_enqueued -> ats_submitted / ats_failed
+        let r0 = candidates[0].row_id;
+        let r1 = candidates[1].row_id;
+        assert!(db.mark_ats_enqueued(r0).unwrap());
+        assert_eq!(
+            db.get_offer_by_id(r0).unwrap().unwrap().status,
+            STATUS_ATS_ENQUEUED
+        );
+        // Une fois ats_enqueued, ne ressort plus dans list_best_ats_candidates
+        let remaining = db.list_best_ats_candidates(70, 5).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].row_id, r1);
+
+        assert!(db.mark_ats_submitted(r0).unwrap());
+        assert_eq!(
+            db.get_offer_by_id(r0).unwrap().unwrap().status,
+            STATUS_ATS_SUBMITTED
+        );
+        assert!(db.mark_ats_failed(r1).unwrap());
+        assert_eq!(
+            db.get_offer_by_id(r1).unwrap().unwrap().status,
+            STATUS_ATS_FAILED
+        );
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

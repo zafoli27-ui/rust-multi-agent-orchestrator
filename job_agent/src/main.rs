@@ -16,6 +16,9 @@
 //! - `JOB_LLM_PROVIDER` *(optionnel, `ollama` ou `gemini`)* + `GEMINI_API_KEY` / `GEMINI_MODEL`.
 //! - `ADZUNA_APP_ID` / `ADZUNA_APP_KEY` *(optionnels)* : API Adzuna Canada.
 //! - `JOB_MIN_SCORE` *(optionnel, défaut `70`)* et `JOB_MAX_ALERTS` *(optionnel, défaut `10`)*.
+//! - `RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN`, `RX_NOVNC_URL` *(optionnels)* : worker navigateur isolé `ats_worker` sur la tour RX.
+//! - `GMAIL_USER`, `GMAIL_APP_PASSWORD` *(optionnels)* : adresse de candidature ATS et relais IMAP lecture seule (`rustls`) des codes OTP.
+//! - `SPONTANEOUS_CV_PATH_FR`, `SPONTANEOUS_CV_PATH_EN` *(optionnels)* : CV statiques de repli si aucun CV Typst ciblé validé n'existe encore.
 //!
 //! ## Règles de sécurité
 //! - Validation numérique stricte (`i64`) sur `chat.id` (`TELEGRAM_CHAT_ID`) et `from.id` (`TELEGRAM_USER_ID` si configuré).
@@ -23,6 +26,7 @@
 //! - Anti-prompt-injection : tout texte d'offre externe est sanitisé et isolé comme donnée non fiable.
 //! - Aucune soumission externe sans validation explicite ; aucun contournement de CAPTCHA.
 
+mod ats_worker;
 mod collector;
 mod context;
 mod cv_validator;
@@ -30,6 +34,7 @@ mod db;
 mod llm;
 mod pdf_gen;
 
+use ats_worker::AtsWorkerConfig;
 use chrono::{Local, Timelike};
 use context::CandidateContext;
 use db::{JobDb, JobRecord};
@@ -38,11 +43,15 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const OFFER_GEN_DEBOUNCE_SECS: u64 = 10;
+const ATS_WORKER_POLL_INTERVAL_SECS: u64 = 10;
+const DEFAULT_APPLY_PORTALS_COUNT: usize = 3;
+const OTP_RELAY_ATTEMPTS: usize = 6;
+const OTP_RELAY_INTERVAL_SECS: u64 = 15;
 
 /// Verrou anti-double-clic par `offer_id` : empêche deux générations PDF simultanées
 /// (`Mutex<HashSet<i64>>`) ainsi qu'un doublon immédiat issu d'un clic répété dans la file Telegram.
@@ -126,16 +135,8 @@ struct ScanSummary {
 }
 
 fn load_env_files() {
-    for candidate in [
-        Path::new(".env"),
-        Path::new("C:/Agents/.env"),
-        Path::new("../.env"),
-    ] {
-        if candidate.exists() && dotenvy::from_path_override(candidate).is_ok() {
-            return;
-        }
-    }
-    dotenvy::dotenv().ok();
+    let ws = agent_common::resolve_workspace_dir();
+    let _ = agent_common::reload_workspace_env(&ws);
 }
 
 fn get_min_score() -> i32 {
@@ -348,7 +349,7 @@ fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
          📊 Mémoire SQLite : {} offre(s) (✅ {} validée(s) >= {}/100 | ❌ {} écartée(s))\n\
          🔒 Brouillons : {} | 🤖 Auto traitées : {} | 💾 Sauvegardées : {}\n\
          ⚙️ Auto-Postulation : {}\n\n\
-         Commandes : /start, /offres, /options, /scan, /generate <id>, /keywords, /stats\n\
+         Commandes : /start, /offres, /apply_portals [N], /options, /scan, /generate <id>, /keywords, /stats\n\
          🕒 Mis à jour : {}",
         stats.total,
         valid_count,
@@ -365,6 +366,9 @@ fn build_main_menu_view(db: &JobDb, min_score: i32) -> (String, Value) {
         "inline_keyboard": [
             [
                 { "text": format!("📋 Offres (✅ {} / ❌ {})", valid_count, rejected_count), "callback_data": "offers:menu" }
+            ],
+            [
+                { "text": "🌐 Postuler portails (/apply_portals)", "callback_data": "menu:apply_portals" }
             ],
             [
                 { "text": "🔎 Lancer un scan", "callback_data": "menu:scan" },
@@ -757,6 +761,483 @@ async fn send_tg_document(
         ));
     }
     Ok(())
+}
+
+async fn send_tg_photo(
+    client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+    photo_bytes: Vec<u8>,
+    filename: &str,
+    caption: &str,
+    reply_markup: Option<Value>,
+) {
+    let part = multipart::Part::bytes(photo_bytes)
+        .file_name(filename.to_string())
+        .mime_str("image/png")
+        .unwrap_or_else(|_| multipart::Part::bytes(Vec::new()));
+    let mut form = multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .text("caption", caption.to_string())
+        .part("photo", part);
+    if let Some(m) = reply_markup.as_ref() {
+        form = form.text("reply_markup", m.to_string());
+    }
+    match client
+        .post(format!("{}/sendPhoto", tg_url))
+        .multipart(form)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => {
+            eprintln!(
+                "[telegram] sendPhoto refusé (HTTP {}), repli sendMessage.",
+                r.status().as_u16()
+            );
+            send_tg_message(client, tg_url, chat_id, caption, reply_markup).await;
+        }
+        Err(e) => {
+            eprintln!(
+                "[telegram] Erreur sendPhoto ({}), repli sendMessage.",
+                sanitize_reqwest_error(&e)
+            );
+            send_tg_message(client, tg_url, chat_id, caption, reply_markup).await;
+        }
+    }
+}
+
+/// Soumet jusqu'à `N` meilleures offres scorées de `job_agent` (avec URL directe) au worker
+/// navigateur isolé `rx-node/ats_worker` (`POST /jobs/enqueue`), en attachant en priorité
+/// le CV Typst ciblé validé par `cv_validator::inspect_pdf_file`, sinon le CV statique FR/EN.
+async fn run_apply_portals_session(
+    candidates: Vec<JobRecord>,
+    min_score: i32,
+    workspace_dir: PathBuf,
+    job_agent_dir: PathBuf,
+    tg_client: Client,
+    tg_url: String,
+    chat_id: String,
+) {
+    let worker_cfg = match AtsWorkerConfig::load_from_workspace(&workspace_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            send_tg_message(
+                &tg_client,
+                &tg_url,
+                &chat_id,
+                &format!(
+                    "❌ Worker ATS non configuré : {}\nAjoute `RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN` et `RX_NOVNC_URL` dans `.env`.\n🕒 {}",
+                    e,
+                    now_hms()
+                ),
+                None,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(gmail_user) = agent_common::read_workspace_env_var(&workspace_dir, "GMAIL_USER")
+    else {
+        send_tg_message(
+            &tg_client,
+            &tg_url,
+            &chat_id,
+            "❌ `GMAIL_USER` manquant dans `.env` pour soumettre sur les portails ATS.",
+            None,
+        )
+        .await;
+        return;
+    };
+
+    if candidates.is_empty() {
+        send_tg_message(
+            &tg_client,
+            &tg_url,
+            &chat_id,
+            &format!(
+                "ℹ️ Aucune offre `job_agent` éligible (score >= {}/100, URL directe, non encore soumise ATS).\nLance `/scan` ou vérifie `/offres`.\n🕒 {}",
+                min_score,
+                now_hms()
+            ),
+            Some(json!({
+                "inline_keyboard": [[
+                    { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+                ]]
+            })),
+        )
+        .await;
+        return;
+    }
+
+    let mut lines = vec![format!(
+        "🌐 Envoi de {} meilleure(s) offre(s) `job_agent` au worker ATS (RX) :",
+        candidates.len()
+    )];
+    let mut enqueued_ok = 0usize;
+
+    for offer in candidates {
+        let cv = match ats_worker::resolve_best_cv_for_job(&workspace_dir, &job_agent_dir, &offer) {
+            Ok(c) => c,
+            Err(e) => {
+                lines.push(format!(
+                    "• ⚠️ [#{}] {} ({}) — CV indisponible : {}",
+                    offer.row_id, offer.title, offer.company, e
+                ));
+                continue;
+            }
+        };
+
+        let payload = match ats_worker::build_enqueue_payload_for_job(
+            &workspace_dir,
+            &job_agent_dir,
+            &offer,
+            &gmail_user,
+            &cv,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                lines.push(format!(
+                    "• ⚠️ [#{}] {} — {}",
+                    offer.row_id, offer.company, e
+                ));
+                continue;
+            }
+        };
+
+        match ats_worker::enqueue_job(&worker_cfg, &payload).await {
+            Ok(resp) => {
+                let _ = JobDb::update_status_by_row_id_on_disk(
+                    &job_agent_dir,
+                    offer.row_id,
+                    db::STATUS_ATS_ENQUEUED,
+                );
+                enqueued_ok += 1;
+                let cv_badge = if cv.is_targeted_typst {
+                    "🎯 CV Typst ciblé validé"
+                } else {
+                    "📄 CV statique"
+                };
+                lines.push(format!(
+                    "• ✅ [#{}] {}/100 — {} @ {} [{}] -> job `{}`\n   {} : {} ({})\n   Offre : {}",
+                    offer.row_id,
+                    offer.score,
+                    offer.title,
+                    offer.company,
+                    cv.lang.to_uppercase(),
+                    resp.job_id,
+                    cv_badge,
+                    cv.attachment_filename,
+                    cv.source_label,
+                    offer.url
+                ));
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "• ❌ [#{}] {} @ {} — échec enqueue : {}",
+                    offer.row_id, offer.title, offer.company, e
+                ));
+            }
+        }
+    }
+
+    if enqueued_ok > 0 {
+        lines.push(
+            "\n📡 Surveillance temps réel active : alerte immédiate sur CAPTCHA (noVNC), relais OTP IMAP automatique (4–8 chiffres) et approbation humaine avec capture avant soumission."
+                .to_string(),
+        );
+    }
+    lines.push(format!("🕒 {}", now_hms()));
+
+    send_tg_message(
+        &tg_client,
+        &tg_url,
+        &chat_id,
+        &lines.join("\n"),
+        Some(json!({
+            "inline_keyboard": [[
+                { "text": "🏠 Menu principal", "callback_data": "menu:main" }
+            ]]
+        })),
+    )
+    .await;
+}
+
+/// Tâche asynchrone non bloquante dédiée au relais d'un code OTP (4 à 8 chiffres) via IMAP
+/// lecture seule (`agent_common::fetch_recent_ats_otp_code`) sur ~90 s (6 essais espacés de 15 s).
+#[allow(clippy::too_many_arguments)]
+fn spawn_otp_relay_task(
+    cfg: AtsWorkerConfig,
+    job: ats_worker::AtsJobStatus,
+    workspace_dir: PathBuf,
+    tg_client: Client,
+    tg_url: String,
+    chat_id: String,
+    otp_in_flight: Arc<Mutex<HashSet<String>>>,
+) {
+    let job_id = job.job_id.clone();
+    {
+        let mut guard = otp_in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(job_id.clone()) {
+            return;
+        }
+    }
+
+    tokio::spawn(async move {
+        let mut delivered = false;
+        let domain_hint = job
+            .otp_domain_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let comp = job.company.trim();
+                if comp.is_empty() {
+                    None
+                } else {
+                    Some(comp.to_string())
+                }
+            });
+
+        for attempt in 0..OTP_RELAY_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(OTP_RELAY_INTERVAL_SECS)).await;
+                // Vérifie que le job attend toujours un OTP avant d'interroger IMAP à nouveau
+                if let Ok(all_jobs) = ats_worker::fetch_jobs_status(&cfg).await
+                    && let Some(cur) = all_jobs.iter().find(|j| j.job_id == job_id)
+                    && !matches!(
+                        cur.status.trim().to_lowercase().as_str(),
+                        "needs_otp" | "needs_email_otp" | "awaiting_otp"
+                    )
+                {
+                    delivered = true;
+                    break;
+                }
+            }
+
+            let Ok(imap_cfg) = agent_common::ImapOtpConfig::from_workspace(&workspace_dir) else {
+                eprintln!("[ats-otp] Configuration IMAP absente pour {}", job_id);
+                break;
+            };
+
+            match agent_common::fetch_recent_ats_otp_code(
+                &imap_cfg,
+                domain_hint.as_deref(),
+                job.otp_requested_at,
+                5,
+            )
+            .await
+            {
+                Ok(Some(otp)) => match ats_worker::send_otp_code(&cfg, &job_id, &otp.code).await {
+                    Ok(_) => {
+                        delivered = true;
+                        send_tg_message(
+                                &tg_client,
+                                &tg_url,
+                                &chat_id,
+                                &format!(
+                                    "🔑 Code OTP extrait via IMAP et transmis au worker ATS pour {} ({}).\n• Expéditeur : {}\n• Objet : {}\n• Job ID : {}\n🕒 {}",
+                                    job.company,
+                                    job.role_title,
+                                    otp.from_addr,
+                                    otp.subject,
+                                    job_id,
+                                    now_hms()
+                                ),
+                                None,
+                            )
+                            .await;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[ats-otp] Échec POST /jobs/{}/otp : {}", job_id, e);
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[ats-otp] Lecture IMAP OTP ({}) : {}", job_id, e);
+                }
+            }
+        }
+
+        if !delivered {
+            let alert = ats_worker::format_otp_timeout_alert(&job, &cfg.novnc_url);
+            let kb = json!({
+                "inline_keyboard": [[
+                    { "text": "⏭️ Ignorer", "callback_data": format!("ats:cancel:{}", job_id) }
+                ]]
+            });
+            send_tg_message(&tg_client, &tg_url, &chat_id, &alert, Some(kb)).await;
+        }
+
+        let mut guard = otp_in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&job_id);
+    });
+}
+
+/// Boucle légère de surveillance `GET {RX_ATS_WORKER_URL}/jobs/status` (toutes les 10 s) :
+/// gère `needs_human_captcha`, `needs_otp` (relais IMAP non bloquant ~90 s),
+/// `awaiting_submit_approval` (capture PNG + `warnings`), `submitted` et `failed`.
+#[allow(clippy::too_many_arguments)]
+async fn tick_ats_worker_monitor(
+    notified_states: &Arc<Mutex<HashSet<(String, String)>>>,
+    otp_in_flight: &Arc<Mutex<HashSet<String>>>,
+    workspace_dir: &Path,
+    job_agent_dir: &Path,
+    tg_client: &Client,
+    tg_url: &str,
+    chat_id: &str,
+) {
+    let Ok(cfg) = AtsWorkerConfig::load_from_workspace(workspace_dir) else {
+        return;
+    };
+
+    let jobs = match ats_worker::fetch_jobs_status(&cfg).await {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+
+    for job in jobs {
+        let status_norm = job.status.trim().to_lowercase();
+        if matches!(status_norm.as_str(), "filling" | "queued") {
+            // Autorise de futures alertes si un CAPTCHA ou OTP survient à une étape ultérieure
+            let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(jid, st)| {
+                jid != &job.job_id || matches!(st.as_str(), "submitted" | "failed")
+            });
+            continue;
+        }
+
+        let state_key = (job.job_id.clone(), status_norm.clone());
+        let is_new_state = {
+            let guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+            !guard.contains(&state_key)
+        };
+        if !is_new_state {
+            continue;
+        }
+
+        match status_norm.as_str() {
+            "needs_human_captcha" => {
+                {
+                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(state_key);
+                }
+                let alert = ats_worker::format_captcha_alert(&job, &cfg.novnc_url);
+                let kb = json!({
+                    "inline_keyboard": [
+                        [
+                            { "text": "✅ CAPTCHA résolu — Reprendre", "callback_data": format!("ats:resume:{}", job.job_id) }
+                        ],
+                        [
+                            { "text": "⏭️ Ignorer", "callback_data": format!("ats:cancel:{}", job.job_id) }
+                        ]
+                    ]
+                });
+                send_tg_message(tg_client, tg_url, chat_id, &alert, Some(kb)).await;
+            }
+            "needs_otp" | "needs_email_otp" | "awaiting_otp" => {
+                {
+                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(state_key);
+                }
+                spawn_otp_relay_task(
+                    cfg.clone(),
+                    job,
+                    workspace_dir.to_path_buf(),
+                    tg_client.clone(),
+                    tg_url.to_string(),
+                    chat_id.to_string(),
+                    Arc::clone(otp_in_flight),
+                );
+            }
+            "awaiting_submit_approval" => {
+                {
+                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(state_key);
+                }
+                let summary = ats_worker::format_submit_approval_summary(&job);
+                let kb = json!({
+                    "inline_keyboard": [[
+                        { "text": "✅ Approuver & Soumettre", "callback_data": format!("ats:submit:{}", job.job_id) },
+                        { "text": "❌ Annuler", "callback_data": format!("ats:cancel:{}", job.job_id) }
+                    ]]
+                });
+                if let Some(png_bytes) = ats_worker::fetch_job_screenshot_bytes(&cfg, &job).await {
+                    send_tg_photo(
+                        tg_client,
+                        tg_url,
+                        chat_id,
+                        png_bytes,
+                        &format!("ats_{}.png", job.job_id),
+                        &summary,
+                        Some(kb),
+                    )
+                    .await;
+                } else {
+                    send_tg_message(tg_client, tg_url, chat_id, &summary, Some(kb)).await;
+                }
+            }
+            "submitted" => {
+                {
+                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(state_key);
+                }
+                if let Some(row_id) = job.resolved_offer_row_id() {
+                    let _ = JobDb::update_status_by_row_id_on_disk(
+                        job_agent_dir,
+                        row_id,
+                        db::STATUS_ATS_SUBMITTED,
+                    );
+                }
+                let confirmation_line = job
+                    .confirmation_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| {
+                        format!(
+                            "\n• Confirmation : {}",
+                            c.chars().take(240).collect::<String>()
+                        )
+                    })
+                    .unwrap_or_default();
+                send_tg_message(
+                    tg_client,
+                    tg_url,
+                    chat_id,
+                    &format!(
+                        "✅ Candidature ATS soumise avec succès !\n• Entreprise : {}\n• Poste : {}\n• Job ID : {}{}\n🕒 {}",
+                        job.company,
+                        job.role_title,
+                        job.job_id,
+                        confirmation_line,
+                        now_hms()
+                    ),
+                    None,
+                )
+                .await;
+            }
+            "failed" => {
+                {
+                    let mut guard = notified_states.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(state_key);
+                }
+                if let Some(row_id) = job.resolved_offer_row_id() {
+                    let _ = JobDb::update_status_by_row_id_on_disk(
+                        job_agent_dir,
+                        row_id,
+                        db::STATUS_ATS_FAILED,
+                    );
+                }
+                let msg = ats_worker::format_failed_alert(&job, &now_hms());
+                send_tg_message(tg_client, tg_url, chat_id, &msg, None).await;
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn run_pdf_pipeline_and_notify(
@@ -1388,11 +1869,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let tg_client = Client::builder().timeout(Duration::from_secs(45)).build()?;
     let tg_url = format!("https://api.telegram.org/bot{}", token);
+    let workspace_dir = agent_common::resolve_workspace_dir();
+    agent_common::install_rustls_crypto_provider();
+    let ats_notified_states: Arc<Mutex<HashSet<(String, String)>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+    let ats_otp_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     println!(
-        "job_agent actif sur Telegram (veille automatique à 08h00 et 17h00, filtre user_id : {}).",
-        allowed_user_id.is_some()
+        "job_agent actif sur Telegram (veille automatique à 08h00 et 17h00, filtre user_id : {}, worker ATS : {}).",
+        allowed_user_id.is_some(),
+        if AtsWorkerConfig::is_configured(&workspace_dir) {
+            "actif"
+        } else {
+            "non configuré"
+        }
     );
+
+    // Tâche de fond légère : surveillance toutes les 10 s de `RX_ATS_WORKER_URL/jobs/status`
+    {
+        let notified_bg = Arc::clone(&ats_notified_states);
+        let otp_bg = Arc::clone(&ats_otp_in_flight);
+        let ws_bg = workspace_dir.clone();
+        let ja_bg = ctx.base_dir.clone();
+        let client_bg = tg_client.clone();
+        let tg_url_bg = tg_url.clone();
+        let chat_id_bg = allowed_chat_id.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(ATS_WORKER_POLL_INTERVAL_SECS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                tick_ats_worker_monitor(
+                    &notified_bg,
+                    &otp_bg,
+                    &ws_bg,
+                    &ja_bg,
+                    &client_bg,
+                    &tg_url_bg,
+                    &chat_id_bg,
+                )
+                .await;
+            }
+        });
+    }
 
     let mut offset: i64 = 0;
     let mut last_auto_slot = String::new();
@@ -1555,6 +2075,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .await;
                         }
+                        _ if text == "/apply_portals" || text.starts_with("/apply_portals ") => {
+                            let requested = text
+                                .strip_prefix("/apply_portals")
+                                .unwrap_or("")
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(DEFAULT_APPLY_PORTALS_COUNT)
+                                .clamp(1, 10);
+                            let min_sc = get_min_score();
+                            let candidates = db
+                                .list_best_ats_candidates(min_sc, requested)
+                                .unwrap_or_default();
+                            let ws_c = workspace_dir.clone();
+                            let ja_c = ctx.base_dir.clone();
+                            let client_c = tg_client.clone();
+                            let tg_url_c = tg_url.clone();
+                            let chat_c = allowed_chat_id.clone();
+                            tokio::spawn(async move {
+                                run_apply_portals_session(
+                                    candidates, min_sc, ws_c, ja_c, client_c, tg_url_c, chat_c,
+                                )
+                                .await;
+                            });
+                        }
                         "/options" => {
                             let (body, markup) =
                                 build_options_view(&db, &ctx.base_dir.join("output"));
@@ -1681,6 +2225,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Some(markup),
                         )
                         .await;
+                        continue;
+                    }
+
+                    if data == "menu:apply_portals" {
+                        let min_sc = get_min_score();
+                        let candidates = db
+                            .list_best_ats_candidates(min_sc, DEFAULT_APPLY_PORTALS_COUNT)
+                            .unwrap_or_default();
+                        let ws_c = workspace_dir.clone();
+                        let ja_c = ctx.base_dir.clone();
+                        let client_c = tg_client.clone();
+                        let tg_url_c = tg_url.clone();
+                        let chat_c = allowed_chat_id.clone();
+                        tokio::spawn(async move {
+                            run_apply_portals_session(
+                                candidates, min_sc, ws_c, ja_c, client_c, tg_url_c, chat_c,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
+
+                    if let Some(rest) = data.strip_prefix("ats:") {
+                        if let Some((ats_action, ats_job_id)) = rest.split_once(':') {
+                            let reply = match AtsWorkerConfig::load_from_workspace(&workspace_dir) {
+                                Ok(cfg) => match ats_action {
+                                    "resume" => {
+                                        match ats_worker::resume_job(&cfg, ats_job_id).await {
+                                            Ok(ok_txt) => {
+                                                let mut guard = ats_notified_states
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.remove(&(
+                                                    ats_job_id.to_string(),
+                                                    "needs_human_captcha".to_string(),
+                                                ));
+                                                format!(
+                                                    "▶️ Reprise demandée au worker ATS pour `{}` ({}).\n🕒 {}",
+                                                    ats_job_id,
+                                                    ok_txt,
+                                                    now_hms()
+                                                )
+                                            }
+                                            Err(e) => format!(
+                                                "❌ Échec reprise `{}` : {}\n🕒 {}",
+                                                ats_job_id,
+                                                e,
+                                                now_hms()
+                                            ),
+                                        }
+                                    }
+                                    "submit" => {
+                                        match ats_worker::submit_job(&cfg, ats_job_id).await {
+                                            Ok(ok_txt) => format!(
+                                                "✅ Soumission finale déclenchée pour `{}` ({}).\n🕒 {}",
+                                                ats_job_id,
+                                                ok_txt,
+                                                now_hms()
+                                            ),
+                                            Err(e) => format!(
+                                                "❌ Échec soumission `{}` : {}\n🕒 {}",
+                                                ats_job_id,
+                                                e,
+                                                now_hms()
+                                            ),
+                                        }
+                                    }
+                                    "cancel" => {
+                                        match ats_worker::cancel_job(&cfg, ats_job_id).await {
+                                            Ok(ok_txt) => format!(
+                                                "⏭️ Offre ATS `{}` annulée ({}).\n🕒 {}",
+                                                ats_job_id,
+                                                ok_txt,
+                                                now_hms()
+                                            ),
+                                            Err(e) => format!(
+                                                "❌ Échec annulation `{}` : {}\n🕒 {}",
+                                                ats_job_id,
+                                                e,
+                                                now_hms()
+                                            ),
+                                        }
+                                    }
+                                    _ => "Action ATS inconnue.".to_string(),
+                                },
+                                Err(e) => format!("❌ Worker ATS non configuré : {}", e),
+                            };
+                            send_tg_message(&tg_client, &tg_url, &allowed_chat_id, &reply, None)
+                                .await;
+                        }
                         continue;
                     }
 

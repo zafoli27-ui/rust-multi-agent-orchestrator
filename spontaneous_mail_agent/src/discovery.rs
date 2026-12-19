@@ -1864,59 +1864,14 @@ pub async fn resolve_manual_prospect(
     Ok(outcome)
 }
 
-/// Résout le chemin du fichier `.env` à la racine du workspace même si le répertoire courant
-/// est `C:\WINDOWS\system32` (lancement via `watchdog_bot` / tâche planifiée).
+/// Résout le chemin du fichier `.env` à la racine du workspace (délégué à `agent_common`).
 pub fn resolve_workspace_env_path(workspace_dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = vec![workspace_dir.join(".env")];
-    if let Ok(exe) = env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        if let Some(target_dir) = exe_dir.parent()
-            && let Some(root_dir) = target_dir.parent()
-        {
-            candidates.push(root_dir.join(".env"));
-        }
-        candidates.push(exe_dir.join(".env"));
-    }
-    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        candidates.push(manifest_root.join(".env"));
-    }
-    candidates.push(PathBuf::from("C:/Agents/.env"));
-    candidates.push(PathBuf::from(".env"));
-    candidates.push(PathBuf::from("../.env"));
-
-    candidates.into_iter().find(|p| p.is_file())
+    agent_common::resolve_workspace_env_path(workspace_dir)
 }
 
-/// Lit proprement une clé (`SEARXNG_URL` / `BRAVE_SEARCH_API_KEY` / `RX_ATS_WORKER_URL`)
-/// directement depuis un fichier `.env` (gère BOM UTF-8, `\r\n`, guillemets et espaces).
+/// Lit proprement une clé depuis `.env` (délégué à `agent_common`).
 pub fn read_env_key_from_file(env_path: &Path, key: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(env_path).ok()?;
-    let mut found: Option<String> = None;
-    for raw_line in raw.lines() {
-        let line = raw_line.trim_start_matches('\u{FEFF}').trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        if k.trim() == key {
-            let val = v
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim()
-                .to_string();
-            if !val.is_empty() {
-                found = Some(val);
-            } else {
-                found = None;
-            }
-        }
-    }
-    found
+    agent_common::read_env_key_from_file(env_path, key)
 }
 
 /// Recharge explicitement `.env` du workspace via `dotenvy::from_path_override` et retourne
@@ -2118,15 +2073,12 @@ fn build_linkedin_meta_http_client() -> Result<Client, String> {
         .map_err(|e| format!("client HTTP LinkedIn impossible ({})", sanitize_http_err(&e)))
 }
 
-/// Backend prioritaire : SearXNG JSON (`SEARXNG_URL/search?q=...&format=json`).
-///
-/// L'exemption SSRF s'applique UNIQUEMENT à l'URL explicitement configurée dans `SEARXNG_URL`
-/// (ex. IP LAN privée `192.168.x.x:8888`).
-async fn search_via_searxng(
+/// Construit l'URL JSON SearXNG (`/search?q=...&format=json&language=auto[&time_range=month]`).
+pub fn build_searxng_search_url(
     base_url: &str,
     query: &str,
-    max_hits: usize,
-) -> Result<(Vec<SearchHit>, String), String> {
+    time_range: Option<&str>,
+) -> Result<String, String> {
     let trimmed = base_url
         .trim()
         .trim_matches('"')
@@ -2137,12 +2089,30 @@ async fn search_via_searxng(
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("SearXNG : SEARXNG_URL doit utiliser http:// ou https://".to_string());
     }
-    let client = build_searxng_http_client()?;
-    let endpoint = format!(
+    let mut endpoint = format!(
         "{}/search?q={}&format=json&language=auto",
         trimmed,
         url_encode_query(query)
     );
+    if let Some(tr) = time_range.map(str::trim).filter(|s| !s.is_empty()) {
+        endpoint.push_str("&time_range=");
+        endpoint.push_str(&url_encode_query(tr));
+    }
+    Ok(endpoint)
+}
+
+/// Backend prioritaire : SearXNG JSON (`SEARXNG_URL/search?q=...&format=json[&time_range=month]`).
+///
+/// L'exemption SSRF s'applique UNIQUEMENT à l'URL explicitement configurée dans `SEARXNG_URL`
+/// (ex. IP LAN privée `192.168.x.x:8888`).
+async fn search_via_searxng_with_time_range(
+    base_url: &str,
+    query: &str,
+    max_hits: usize,
+    time_range: Option<&str>,
+) -> Result<(Vec<SearchHit>, String), String> {
+    let endpoint = build_searxng_search_url(base_url, query, time_range)?;
+    let client = build_searxng_http_client()?;
     let resp = client
         .get(&endpoint)
         .header("Accept", "application/json")
@@ -2174,8 +2144,23 @@ async fn search_via_searxng(
             });
         }
     }
-    let note = format!("SearXNG HTTP {} ({} résultat(s))", code, total_raw);
+    let tr_tag = time_range
+        .map(|t| format!(", time_range={}", t))
+        .unwrap_or_default();
+    let note = format!(
+        "SearXNG HTTP {} ({} résultat(s){})",
+        code, total_raw, tr_tag
+    );
     Ok((hits, note))
+}
+
+#[cfg(test)]
+async fn search_via_searxng(
+    base_url: &str,
+    query: &str,
+    max_hits: usize,
+) -> Result<(Vec<SearchHit>, String), String> {
+    search_via_searxng_with_time_range(base_url, query, max_hits, None).await
 }
 
 /// 2. Backend secondaire : Brave Web Search API (`BRAVE_SEARCH_API_KEY`).
@@ -2261,6 +2246,15 @@ pub async fn search_web_multi_source(
     query: &str,
     max_hits: usize,
 ) -> SearchOutcome {
+    search_web_multi_source_with_time_range(workspace_dir, query, max_hits, None).await
+}
+
+pub async fn search_web_multi_source_with_time_range(
+    workspace_dir: &Path,
+    query: &str,
+    max_hits: usize,
+    searxng_time_range: Option<&str>,
+) -> SearchOutcome {
     let (searx_url_opt, brave_key_opt) = load_search_backend_config(workspace_dir);
     let mut outcome = SearchOutcome::default();
     let client = match build_safe_http_client() {
@@ -2274,7 +2268,9 @@ pub async fn search_web_multi_source(
 
     // 1. SearXNG (prioritaire si configuré dans .env ; statut toujours journalisé sans silence)
     if let Some(searx_url) = searx_url_opt {
-        match search_via_searxng(&searx_url, query, max_hits).await {
+        match search_via_searxng_with_time_range(&searx_url, query, max_hits, searxng_time_range)
+            .await
+        {
             Ok((hits, note)) => {
                 outcome.status_notes.push(note);
                 if !hits.is_empty() {
@@ -2791,21 +2787,48 @@ async fn fetch_linkedin_public_post_once_ssrf_safe(
     LinkedInFetchResult::Html(html)
 }
 
-/// Vérifie la pertinence métier (TI / cybersécurité / logiciel / service technique) ET l'ancrage
-/// géographique (Québec / Montréal / Canada) pour tout prospect issu d'un dork direct (`direct_dork`)
-/// ou d'un repli générique (`info@` / `contact@`).
-/// Interdit strictement `info@`/`contact@` sur un domaine `.com` générique sans contexte québécois
-/// ET TI/cybersécurité explicite.
+/// Détecte les annonces d'agences de placement américaines (`W2`, `C2C`, `USC`, `GC`, `1099`,
+/// `H1B`, `OPT`, `EAD`) sans aucune mention Québec / Montréal / Canada.
+pub fn is_us_staffing_agency_post(text: &str) -> bool {
+    static RE_US_STAFFING: OnceLock<Regex> = OnceLock::new();
+    let re = RE_US_STAFFING.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:w2|w-2|c2c|corp[\s\-]+to[\s\-]+corp|1099|usc|u\.s\.?\s*citizen|gc|green\s*card|h1b|h-1b|opt\s*ead|gc\s*ead)\b")
+            .expect("regex us staffing")
+    });
+    let low = neutralize_untrusted_text(text).to_lowercase();
+    if !re.is_match(&low) {
+        return false;
+    }
+    let has_qc_or_ca = [
+        "montréal",
+        "montreal",
+        "québec",
+        "quebec",
+        "canada",
+        "canadien",
+        "canadian",
+        "longueuil",
+        "laval",
+        "brossard",
+        "gatineau",
+        "sherbrooke",
+        ", qc",
+        "(qc)",
+    ]
+    .iter()
+    .any(|k| low.contains(k));
+    !has_qc_or_ca
+}
+
+/// Vérifie la pertinence métier (TI / cybersécurité / SOC / IAM / logiciel) ET l'ancrage
+/// géographique (Québec / Montréal / Canada ou `.ca`/`.qc.ca`) pour tout prospect issu de
+/// `/hunt_posts` (`linkedin_post` ou `direct_dork`) ou d'un repli générique (`info@`/`contact@`).
+/// Rejette également les annonces d'agences US (`W2`, `C2C`, `USC`, `GC`) sans mention Québec/Canada
+/// et les domaines `.com` génériques hors sujet (`soaps.com`).
 pub fn validate_direct_dork_lead(
     lead: &ExtractedPostLead,
     extra_homepage_html: Option<&str>,
 ) -> Result<(), String> {
-    let is_direct_dork = lead.source == "direct_dork";
-    let is_generic = is_generic_fallback_email(&lead.email);
-    if !is_direct_dork && !is_generic {
-        return Ok(());
-    }
-
     let norm_dom = normalize_domain(&lead.domain);
     let mut combined =
         format!("{} {} {}", lead.company, lead.domain, lead.post_excerpt).to_lowercase();
@@ -2823,6 +2846,21 @@ pub fn validate_direct_dork_lead(
             combined.push_str(&tail);
         }
         html_vec.push(html.to_string());
+    }
+
+    // 0. Rejet strict des agences de staffing US (`W2`, `C2C`, `USC`, `GC`) sans Québec/Canada
+    if is_us_staffing_agency_post(&combined) {
+        return Err(format!(
+            "annonce agence US (W2/C2C/USC/GC) sans ancrage Québec/Canada : {}",
+            norm_dom
+        ));
+    }
+
+    let is_direct_dork = lead.source == "direct_dork";
+    let is_linkedin_post = lead.source == "linkedin_post";
+    let is_generic = is_generic_fallback_email(&lead.email);
+    if !is_direct_dork && !is_linkedin_post && !is_generic {
+        return Ok(());
     }
 
     // 1. Rejet des sites/domaines génériques hors-sujet (médias, divertissement, commerce local)
@@ -3182,7 +3220,9 @@ pub async fn run_posts_hunt_batch(
         if report.ready.len() >= target {
             break;
         }
-        let outcome = search_web_multi_source(workspace_dir, &query, 15).await;
+        // `time_range=month` sur SearXNG pour écarter les posts LinkedIn / annonces périmés
+        let outcome =
+            search_web_multi_source_with_time_range(workspace_dir, &query, 15, Some("month")).await;
         if !outcome.backend_used.is_empty() && !backends_seen.contains(&outcome.backend_used) {
             backends_seen.push(outcome.backend_used.clone());
         }
@@ -3276,22 +3316,21 @@ pub async fn run_posts_hunt_batch(
                 Err(_) => continue,
             };
 
-            // Contrôle métier (TI/cybersécurité) + Québec/Canada pour tout `direct_dork` ou repli PME
-            if lead.source == "direct_dork" || is_generic_fallback_email(&lead.email) {
-                let mut gate_res = validate_direct_dork_lead(&lead, None);
-                if gate_res.is_err()
-                    && let Some(ref http_c) = client
-                    && let Ok((_u, home_html)) =
-                        fetch_public_page_ssrf_safe(http_c, &format!("https://{}/", lead.domain))
-                            .await
-                {
-                    gate_res = validate_direct_dork_lead(&lead, Some(&home_html));
-                }
-                if let Err(reason) = gate_res {
-                    report.filter_stats.off_topic_or_geo += 1;
-                    report.skipped.push((lead.domain, reason));
-                    continue;
-                }
+            // Contrôle strict métier (TI/cybersécurité/SOC/IAM) + Québec/Canada + rejet agences US W2/C2C
+            // appliqué aux posts LinkedIn, aux dorks directs et aux replis génériques
+            let mut gate_res = validate_direct_dork_lead(&lead, None);
+            if gate_res.is_err()
+                && lead.source != "linkedin_post"
+                && let Some(ref http_c) = client
+                && let Ok((_u, home_html)) =
+                    fetch_public_page_ssrf_safe(http_c, &format!("https://{}/", lead.domain)).await
+            {
+                gate_res = validate_direct_dork_lead(&lead, Some(&home_html));
+            }
+            if let Err(reason) = gate_res {
+                report.filter_stats.off_topic_or_geo += 1;
+                report.skipped.push((lead.domain, reason));
+                continue;
             }
 
             if seen_emails.contains(&lead.email) || seen_domains.contains(&lead.domain) {
@@ -3337,117 +3376,213 @@ pub async fn run_posts_hunt_batch(
     report
 }
 
-/// Extrait un identifiant de domaine unique et un nom d'entreprise lisible depuis une URL ATS
-/// (ex. `https://acme.myworkdayjobs.com/...` -> `("Acme", "acme.myworkdayjobs.com")`,
-/// `https://boards.greenhouse.io/coveo/jobs/123` -> `("Coveo", "coveo.greenhouse.io")`).
-pub fn extract_company_and_key_from_ats_url(url_str: &str) -> Option<(String, String)> {
-    let parsed = Url::parse(url_str).ok()?;
-    let host = parsed.host_str()?.to_lowercase();
-    if !ATS_HOST_PATTERNS.iter().any(|p| host.contains(p)) {
-        return None;
-    }
-
-    // Cas Workday : `<company>.wd3.myworkdayjobs.com` ou `<company>.myworkdayjobs.com`
-    if host.contains("myworkdayjobs.com") || host.contains("workday.com") {
-        let company_slug = host.split('.').next().unwrap_or(&host);
-        if !company_slug.is_empty() && company_slug != "www" {
-            return Some((company_name_from_domain(company_slug), host));
-        }
-    }
-
-    // Cas Greenhouse / Lever / SmartRecruiters / Ashby : 1er segment de chemin = slug entreprise
-    let first_seg = parsed
-        .path_segments()
-        .and_then(|mut s| {
-            s.find(|seg| !seg.is_empty() && !matches!(*seg, "en" | "fr" | "en-US" | "fr-CA"))
-        })
-        .unwrap_or("")
-        .to_lowercase();
-    if !first_seg.is_empty()
-        && first_seg.len() <= 48
-        && first_seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        let key = format!("{}.{}", first_seg, normalize_domain(&host));
-        return Some((company_name_from_domain(&first_seg), key));
-    }
-
-    Some((company_name_from_domain(&host), normalize_domain(&host)))
+/// Construit les requêtes SearXNG ciblées pour trouver un **courriel direct de recruteur,
+/// RH ou gestionnaire TI** chez un employeur précis issu de `job_agent/memoire/jobs.db`.
+pub fn build_job_company_email_queries(lead: &agent_common::TopJobLead) -> Vec<String> {
+    let comp = lead.company.trim().replace('"', "");
+    vec![
+        format!(
+            "\"{}\" (\"rh@\" OR \"recrutement@\" OR \"hr@\" OR \"talent@\" OR \"careers@\" OR \"carrieres@\") (\"Montréal\" OR \"Québec\" OR \"Canada\")",
+            comp
+        ),
+        format!(
+            "site:linkedin.com/posts \"{}\" \"@\" (\"recrute\" OR \"hiring\" OR \"CV\" OR \"resume\" OR \"cybersécurité\" OR \"cybersecurity\" OR \"TI\" OR \"IT\")",
+            comp
+        ),
+    ]
 }
 
-/// Recherche des offres sur les portails ATS publics (Workday, Greenhouse, Lever, SmartRecruiters)
-/// au Québec / Canada via SearXNG (`search_web_multi_source`) lorsque la file `portal_only` est vide.
-pub async fn discover_ats_portals_via_searxng(
+/// Chasse dédiée `/hunt_from_jobs [N]` : consomme en lecture seule les entreprises des meilleures
+/// offres scorées par `job_agent` et utilise SearXNG pour chasser UNIQUEMENT un courriel direct
+/// de recruteur, RH ou gestionnaire TI chez ces employeurs précis (enrichi avec le poste exact
+/// déjà trouvé par `job_agent` ; zéro soumission ATS).
+pub async fn run_hunt_from_jobs_batch(
     workspace_dir: &Path,
+    job_leads: &[agent_common::TopJobLead],
     existing_domains: &HashSet<String>,
-    max_results: usize,
-) -> (Vec<PortalOnlyProspect>, String, Vec<String>) {
-    let queries = [
-        "(site:myworkdayjobs.com OR site:greenhouse.io OR site:lever.co OR site:smartrecruiters.com) (\"cybersecurity\" OR \"cybersécurité\" OR \"SOC\" OR \"security analyst\" OR \"IAM\") (\"Montreal\" OR \"Montréal\" OR \"Quebec\" OR \"Québec\" OR \"Canada\")",
-        "(site:myworkdayjobs.com OR site:greenhouse.io OR site:lever.co OR site:smartrecruiters.com) (\"junior\" OR \"intern\" OR \"stage\" OR \"analyst\") (\"security\" OR \"sécurité\" OR \"SOC\") (\"Montreal\" OR \"Montréal\" OR \"Canada\")",
-    ];
+    existing_emails: &HashSet<String>,
+    target_ready_count: usize,
+) -> HuntReport {
+    let target = target_ready_count.clamp(1, 10);
+    let mut report = HuntReport {
+        sector: "Entreprises issues des meilleures offres job_agent".to_string(),
+        analyzed: 0,
+        ready: Vec::new(),
+        portal_only: Vec::new(),
+        skipped: Vec::new(),
+        search_backend: String::new(),
+        raw_search_hits: 0,
+        search_status_notes: Vec::new(),
+        filter_stats: HuntFilterStats::default(),
+    };
 
-    let mut found = Vec::new();
-    let mut seen_keys = existing_domains.clone();
-    let mut seen_urls = HashSet::new();
-    let mut backends = Vec::new();
-    let mut notes = Vec::new();
+    let _ = load_search_backend_config(workspace_dir);
+    let mut seen_domains = existing_domains.clone();
+    let mut seen_emails = existing_emails.clone();
+    let mut backends_seen: Vec<String> = Vec::new();
+    let client = build_safe_http_client().ok();
 
-    for q in queries {
-        if found.len() >= max_results {
+    for job in job_leads {
+        if report.ready.len() >= target {
             break;
         }
-        let outcome = search_web_multi_source(workspace_dir, q, 15).await;
-        if !outcome.backend_used.is_empty() && !backends.contains(&outcome.backend_used) {
-            backends.push(outcome.backend_used);
-        }
-        for n in outcome.status_notes {
-            if notes.len() < 6 && !notes.contains(&n) {
-                notes.push(n);
-            }
-        }
-        for hit in outcome.hits {
-            if found.len() >= max_results {
+        let queries = build_job_company_email_queries(job);
+        let mut found_for_company = false;
+
+        for query in queries {
+            if found_for_company || report.ready.len() >= target {
                 break;
             }
-            if !seen_urls.insert(hit.url.clone()) {
-                continue;
+            let outcome =
+                search_web_multi_source_with_time_range(workspace_dir, &query, 10, Some("month"))
+                    .await;
+            if !outcome.backend_used.is_empty() && !backends_seen.contains(&outcome.backend_used) {
+                backends_seen.push(outcome.backend_used.clone());
             }
-            let Some((company, domain_key)) = extract_company_and_key_from_ats_url(&hit.url) else {
-                continue;
-            };
-            if !seen_keys.insert(domain_key.clone()) {
-                continue;
+            for note in outcome.status_notes {
+                if report.search_status_notes.len() < 8
+                    && !report.search_status_notes.contains(&note)
+                {
+                    report.search_status_notes.push(note);
+                }
             }
-            let combined = format!("{} — {}", hit.title, hit.snippet);
-            let lang = detect_page_language(
-                &[format!("<html><body>{}</body></html>", combined)],
-                std::slice::from_ref(&hit.url),
-                &domain_key,
-            );
-            let ctx: String = neutralize_untrusted_text(&combined)
-                .chars()
-                .take(280)
-                .collect();
-            found.push(PortalOnlyProspect {
-                company,
-                domain: domain_key,
-                sector: "Portail ATS Cybersécurité (QC/CA)".to_string(),
-                language: lang,
-                source: "ats_searxng".to_string(),
-                careers_url: hit.url,
-                company_context: ctx,
-            });
+            report.raw_search_hits += outcome.hits.len();
+
+            for mut hit in outcome.hits {
+                if found_for_company || report.ready.len() >= target {
+                    break;
+                }
+                report.analyzed += 1;
+
+                // Enrichit le contexte de l'extrait avec le poste exact trouvé par job_agent
+                let combined_raw = format!(
+                    "{} — {} (Offre job_agent : {} @ {})",
+                    hit.title, hit.snippet, job.title, job.company
+                );
+                let normalized_for_mail = normalize_obfuscated_emails(&combined_raw);
+
+                static RE_JOB_MAIL: OnceLock<Regex> = OnceLock::new();
+                let re_mail = RE_JOB_MAIL.get_or_init(|| {
+                    Regex::new(r"(?i)\b([a-z0-9._%+\-]{1,64}@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+)\b")
+                        .expect("regex job company mail")
+                });
+
+                let mut raw_emails: Vec<String> = re_mail
+                    .captures_iter(&normalized_for_mail)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                    .collect();
+
+                if raw_emails.is_empty()
+                    && !is_linkedin_post_url(&hit.url)
+                    && let Some(ref http_c) = client
+                    && let Ok((_final_u, html)) =
+                        fetch_public_page_ssrf_safe(http_c, &hit.url).await
+                {
+                    let vis = strip_html_to_visible_text(&html);
+                    let norm_vis = normalize_obfuscated_emails(&vis);
+                    for cap in re_mail.captures_iter(&norm_vis) {
+                        if let Some(m) = cap.get(1) {
+                            raw_emails.push(m.as_str().to_string());
+                        }
+                    }
+                    if !vis.is_empty() {
+                        hit.snippet = vis.chars().take(260).collect();
+                    }
+                }
+
+                if raw_emails.is_empty() {
+                    report.filter_stats.no_email_in_snippet += 1;
+                    continue;
+                }
+                if is_us_staffing_agency_post(&combined_raw) {
+                    report.filter_stats.off_topic_or_geo += 1;
+                    continue;
+                }
+
+                // Retient le meilleur courriel RH / recruteur / gestionnaire TI non bloqué
+                let mut best_cand: Option<(i32, String, String)> = None;
+                for raw in raw_emails {
+                    let Ok((email, domain)) = validate_email_address(&raw) else {
+                        continue;
+                    };
+                    if is_free_webmail_domain(&domain) || is_generic_fallback_email(&email) {
+                        continue;
+                    }
+                    let score = if is_strict_hr_email(&email) { 100 } else { 85 };
+                    if best_cand
+                        .as_ref()
+                        .is_none_or(|(best_s, _, _)| score > *best_s)
+                    {
+                        best_cand = Some((score, email, domain));
+                    }
+                }
+
+                let Some((_sc, email, domain)) = best_cand else {
+                    report.filter_stats.blocked_email += 1;
+                    continue;
+                };
+
+                if seen_emails.contains(&email) || seen_domains.contains(&domain) {
+                    report.filter_stats.duplicate += 1;
+                    continue;
+                }
+
+                let mx_hosts = match verify_domain_mx(&domain).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        report.filter_stats.invalid_mx += 1;
+                        report.skipped.push((domain, e));
+                        continue;
+                    }
+                };
+
+                let recruiter_name = extract_recruiter_name(&hit.title, &hit.url, &email);
+                let lang = detect_page_language(
+                    &[format!(
+                        "<html><body>{} {} {}</body></html>",
+                        job.title, job.location, hit.snippet
+                    )],
+                    std::slice::from_ref(&hit.url),
+                    &domain,
+                );
+                let excerpt = format!(
+                    "Offre job_agent (#{} — {}/100) : {} ({}) | {}",
+                    job.row_id,
+                    job.score,
+                    job.title,
+                    job.location,
+                    hit.snippet.chars().take(180).collect::<String>()
+                );
+
+                seen_emails.insert(email.clone());
+                seen_domains.insert(domain.clone());
+                found_for_company = true;
+
+                report.ready.push(DiscoveredProspect {
+                    company: job.company.clone(),
+                    domain,
+                    email_is_generic_fallback: false,
+                    email,
+                    sector: format!("Offre job_agent : {}", job.title),
+                    language: lang,
+                    source: "job_agent_company".to_string(),
+                    mx_hosts,
+                    careers_url: job.url.clone(),
+                    company_context: excerpt.clone(),
+                    recruiter_name,
+                    source_url: hit.url,
+                    post_excerpt: excerpt,
+                });
+            }
         }
     }
 
-    let backend_label = if backends.is_empty() {
+    report.search_backend = if backends_seen.is_empty() {
         "aucun".to_string()
     } else {
-        backends.join(" / ")
+        backends_seen.join(" / ")
     };
-    (found, backend_label, notes)
+    report
 }
 
 /// Prospection assistée `/discover <mots_cles>` : interroge le backend multi-sources
@@ -4286,6 +4421,60 @@ mod tests {
         assert!(
             validate_direct_dork_lead(&korpower_lead, None).is_ok(),
             "une PME TI québécoise légitime (.ca + contexte TI/Montréal) doit être acceptée"
+        );
+    }
+
+    #[test]
+    fn rejects_us_staffing_w2_c2c_usc_gc_posts_and_appends_time_range_month() {
+        // 1. Agence US W2/C2C/USC/GC sans Québec/Canada -> strictement rejetée
+        assert!(is_us_staffing_agency_post(
+            "Hiring SOC Analyst (W2 / C2C only, USC or GC required, Dallas TX). Send resume to recruiter@usstaffing.com"
+        ));
+        assert!(!is_us_staffing_agency_post(
+            "Hiring SOC Analyst in Montreal, QC (Canada) — cybersecurity role."
+        ));
+
+        let us_agency_lead = ExtractedPostLead {
+            company: "USStaffing".to_string(),
+            domain: "usstaffing.com".to_string(),
+            email: "recruiter@usstaffing.com".to_string(),
+            recruiter_name: "John Smith".to_string(),
+            language: "en".to_string(),
+            source: "linkedin_post".to_string(),
+            source_url: "https://www.linkedin.com/posts/john-smith_soc-w2-c2c".to_string(),
+            post_excerpt: "Urgent hiring Cybersecurity SOC Analyst — W2 / C2C, USC / GC only, Austin TX. Send resume to recruiter@usstaffing.com".to_string(),
+        };
+        assert!(
+            validate_direct_dork_lead(&us_agency_lead, None).is_err(),
+            "les annonces W2/C2C/USC/GC sans Québec/Canada doivent être rejetées"
+        );
+
+        // 2. URL SearXNG `/hunt_posts` doit inclure `time_range=month`
+        let url_month = build_searxng_search_url(
+            "http://192.0.2.50:8888",
+            "site:linkedin.com/posts cybersécurité Montréal",
+            Some("month"),
+        )
+        .expect("url searxng valide");
+        assert!(url_month.contains("format=json"));
+        assert!(url_month.contains("&time_range=month"));
+
+        // 3. `/hunt_from_jobs` génère des requêtes ciblées pour les entreprises de job_agent
+        let job_lead = agent_common::TopJobLead {
+            row_id: 53,
+            company: "Desjardins".to_string(),
+            title: "Analyste SOC Junior".to_string(),
+            location: "Montréal, QC".to_string(),
+            score: 92,
+            url: "https://desjardins.wd3.myworkdayjobs.com/job/53".to_string(),
+            status: "nouvelle".to_string(),
+        };
+        let queries = build_job_company_email_queries(&job_lead);
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].contains("\"Desjardins\""));
+        assert!(queries[0].contains("rh@") && queries[0].contains("Montréal"));
+        assert!(
+            queries[1].contains("site:linkedin.com/posts") && queries[1].contains("\"Desjardins\"")
         );
     }
 }

@@ -6,6 +6,21 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Refactorisation Architecturale (`agent_common` + `job_agent` pilote ATS + `spontaneous_mail_agent` 100 % courriels directs)
+- **Nouvelle crate bibliothèque partagée `agent_common` (`Cargo.toml`, `agent_common/src/env.rs`, `imap_otp.rs`, `jobs_reader.rs`)** :
+  - Centralise la résolution et le rechargement explicite de `C:\Agents\.env` (`resolve_workspace_env_path`, `reload_workspace_env`, `read_workspace_env_var`) indépendamment du répertoire courant (`C:\WINDOWS\system32` sous `watchdog_bot`).
+  - Centralise l'extracteur IMAP en lecture seule (`EXAMINE INBOX`, `rustls` uniquement — zéro OpenSSL) `extract_ats_otp_code` / `fetch_recent_ats_otp_code` (codes OTP 4 à 8 chiffres, filtrage strict par `otp_domain_hint` et `otp_requested_at` dans une fenêtre de 5 min).
+  - Ajoute le lecteur SQLite en lecture seule `read_top_job_companies` (`SQLITE_OPEN_READ_ONLY`) sur `job_agent/memoire/jobs.db`.
+- **Intégration complète du pipeline ATS dans `job_agent` (`job_agent/src/ats_worker.rs`, `db.rs`, `main.rs`) — aligné sur RX `6bb23c9`** :
+  - Déplacement de `ats_worker.rs`, `/apply_portals [N]`, bouton menu dédié et boucle de surveillance 10 s `tick_ats_worker_monitor` dans `job_agent` (source de vérité unique des offres).
+  - `/apply_portals [N]` sélectionne exclusivement les meilleures offres directes déjà scorées dans `jobs.db` (`list_best_ats_candidates`, suivi SQLite `ats_enqueued` -> `ats_submitted` / `ats_failed`), en attachant en priorité le **CV Typst ciblé validé par `cv_validator::inspect_pdf_file`** pour l'offre puis en repli propre `SPONTANEOUS_CV_PATH_FR` / `SPONTANEOUS_CV_PATH_EN`.
+  - Orchestration temps réel complète : `needs_human_captcha` (`🚨 Wake up, we need help!` + lien `noVNC`), relais `needs_otp` non bloquant (~90 s, 6 essais espacés de 15 s avec `otp_domain_hint` + `otp_requested_at` vers `POST /jobs/{id}/otp` et repli alerte `noVNC`), `awaiting_submit_approval` (capture PNG `sendPhoto` + récapitulatif + `warnings` de `worker.py`), et `submitted`/`failed` (mise à jour SQLite + `warnings`).
+- **Recentrage & durcissement de `spontaneous_mail_agent` (100 % courriels directs : `discovery.rs`, `main.rs`, `db.rs`, `mail.rs`)** :
+  - Suppression complète du code navigateur ATS (`ats_worker.rs`, `/apply_portals`, `tick_ats_worker_monitor`, `ats:*` callbacks) ; `portal_only` conservé uniquement en trace passive dans `spontaneous.db`.
+  - Nouvelle commande `/hunt_from_jobs [N]` (+ bouton menu) alimentée en lecture seule par les employeurs des meilleures offres `job_agent` via `agent_common::read_top_job_companies` pour chasser uniquement un courriel direct recruteur / RH / gestionnaire TI via SearXNG.
+  - Durcissement des filtres `/hunt` et `/hunt_posts` : `time_range=month` sur SearXNG, rejet strict des agences de staffing US (`W2`, `C2C`, `USC`, `GC`) sans ancrage Québec/Canada et des domaines `.com` génériques hors sujet (`soaps.com`).
+  - **88 / 88 tests unitaires passés** sur le workspace (`agent_common`: 4, `job_agent`: 31, `spontaneous_mail_agent`: 36, `ollama_client`: 5, `skill_loader`: 5, `chat_bot`: 4, `watchdog_bot`: 3), 0 warning Clippy, 0 avis `cargo audit --deny warnings`.
+
 ### Connexion Worker Navigateur ATS (`ats_worker`) & `/apply_portals` (`spontaneous_mail_agent`)
 - **Client HTTP `ats_worker` & commande `/apply_portals [N]` (`spontaneous_mail_agent/src/ats_worker.rs`, `db.rs`, `discovery.rs`, `main.rs`, `.env.example`, `README.md`)** :
   - Prise en charge de `RX_ATS_WORKER_URL`, `RX_WORKER_TOKEN` et `RX_NOVNC_URL` (rechargés via `resolve_workspace_env_path` / `dotenvy::from_path_override`, sans jamais logger ni exposer le jeton).
