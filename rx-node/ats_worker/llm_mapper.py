@@ -35,7 +35,7 @@ GITHUB_RE = re.compile(r"(?i)\b(?:github|portfolio|website|site\s+web)\b")
 COVER_RE = re.compile(r"(?i)\b(?:cover[-_ ]?letter|summary|message|motivation|pr[ée]sentation|r[ée]sum[ée]\s+professionnel|lettre)\b")
 SEARCH_FIELD_RE = re.compile(r"(?i)\b(?:search|keyword|query|recherche|mot[-_ ]?cl[ée]|filter|filtre)\b")
 
-GENERIC_PORTAL_ERROR = "Page de recherche/portail générique détectée — URL d'offre spécifique requise"
+GENERIC_PORTAL_ERROR = "Page portail générique sans formulaire de candidature direct"
 
 
 def _field_hint(field: dict[str, Any]) -> str:

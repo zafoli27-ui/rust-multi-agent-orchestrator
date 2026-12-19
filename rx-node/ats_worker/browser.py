@@ -31,6 +31,12 @@ class BrowserTab(Protocol):
     async def take_screenshot(self, path: Path) -> bytes: ...
     async def bring_to_front(self) -> None: ...
     async def click_submit(self, selectors: list[str]) -> tuple[bool, str]: ...
+    async def submit_otp(
+        self,
+        code: str,
+        otp_selectors: list[str],
+        submit_selectors: list[str],
+    ) -> tuple[bool, str]: ...
     async def close(self) -> None: ...
 
 
@@ -76,6 +82,9 @@ class PlaywrightBrowserTab:
                     const name = el.getAttribute('name') || '';
                     const placeholder = el.getAttribute('placeholder') || '';
                     const aria_label = el.getAttribute('aria-label') || '';
+                    const autocomplete = el.getAttribute('autocomplete') || '';
+                    const maxlength = el.getAttribute('maxlength') || '';
+                    const inputmode = el.getAttribute('inputmode') || '';
                     let label = '';
                     if (id) {
                         const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
@@ -92,7 +101,7 @@ class PlaywrightBrowserTab:
                         selector = `[data-rx-idx="${idx}"]`;
                     }
                     idx += 1;
-                    out.push({ tag, type, role, visible, id, name, label: label.slice(0, 120), placeholder: placeholder.slice(0, 120), aria_label: aria_label.slice(0, 120), selector });
+                    out.push({ tag, type, role, visible, id, name, autocomplete, maxlength, inputmode, label: label.slice(0, 120), placeholder: placeholder.slice(0, 120), aria_label: aria_label.slice(0, 120), selector });
                 }
                 return out.slice(0, 50);
             }"""
@@ -104,7 +113,7 @@ class PlaywrightBrowserTab:
                 for (const b of btns) {
                     const txt = (b.innerText || b.value || '').trim().toLowerCase();
                     const isSubmit = (b.getAttribute('type') || '').toLowerCase() === 'submit'
-                        || /submit|apply|soumettre|postuler|envoyer/.test(txt);
+                        || /submit|apply|soumettre|postuler|envoyer|verify|confirm|continue|valider|confirmer|v[ée]rifier|suivant/.test(txt);
                     if (!isSubmit) continue;
                     if (b.id) out.push(`#${CSS.escape(b.id)}`);
                     else if (b.getAttribute('name')) out.push(`${b.tagName.toLowerCase()}[name="${b.getAttribute('name')}"]`);
@@ -141,7 +150,7 @@ class PlaywrightBrowserTab:
 
                 if action in ("fill", "select", "click"):
                     try:
-                        visible = await loc.is_visible(timeout=1000)
+                        visible = await loc.is_visible(timeout=3000)
                     except Exception as exc:
                         logger.warning("Skipping %s %s (visibility check failed: %s)", action, selector, exc)
                         applied.append(f"skipped:{action}:{selector} (visibility error)")
@@ -152,7 +161,7 @@ class PlaywrightBrowserTab:
                         continue
 
                     try:
-                        enabled = await loc.is_enabled(timeout=1000)
+                        enabled = await loc.is_enabled(timeout=3000)
                     except Exception as exc:
                         logger.warning("Skipping %s %s (enabled check failed: %s)", action, selector, exc)
                         applied.append(f"skipped:{action}:{selector} (enabled error)")
@@ -197,6 +206,73 @@ class PlaywrightBrowserTab:
             except Exception:
                 continue
         return False, "No clickable submit button matched"
+
+    async def submit_otp(
+        self,
+        code: str,
+        otp_selectors: list[str],
+        submit_selectors: list[str],
+    ) -> tuple[bool, str]:
+        """Inject an OTP code into the active verification input(s) without ever logging it."""
+        interactive: list[Any] = []
+        for sel in otp_selectors:
+            try:
+                loc = self._page.locator(sel).first
+                if await loc.is_visible(timeout=3000) and await loc.is_enabled(timeout=3000):
+                    interactive.append(loc)
+            except Exception:
+                continue
+
+        if not interactive:
+            return False, "No visible/enabled OTP input found on open tab"
+
+        try:
+            if len(interactive) == len(code) and len(interactive) >= 4:
+                for loc, digit in zip(interactive, code, strict=True):
+                    await loc.fill(digit, timeout=3000)
+                last_loc = interactive[-1]
+            else:
+                await interactive[0].fill(code, timeout=3000)
+                last_loc = interactive[0]
+        except Exception as exc:
+            short_err = str(exc).splitlines()[0][:120]
+            return False, f"Failed to fill OTP input ({short_err})"
+
+        clicked = False
+        for sel in submit_selectors:
+            try:
+                btn = self._page.locator(sel).first
+                if await btn.is_visible(timeout=3000) and await btn.is_enabled(timeout=3000):
+                    await btn.click(timeout=3000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+
+        if not clicked:
+            fallback_labels = ("Verify", "Confirm", "Continue", "Valider", "Confirmer", "Vérifier", "Suivant")
+            for lbl in fallback_labels:
+                try:
+                    btn = self._page.get_by_role("button", name=lbl).first
+                    if await btn.is_visible(timeout=1000) and await btn.is_enabled(timeout=1000):
+                        await btn.click(timeout=3000)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+
+        if not clicked:
+            try:
+                await last_loc.press("Enter", timeout=3000)
+            except Exception:
+                pass
+
+        try:
+            await self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+        return True, "OTP submitted"
 
     async def close(self) -> None:
         if not self.closed:

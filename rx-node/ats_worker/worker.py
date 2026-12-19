@@ -32,7 +32,12 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from .browser import BrowserBackend, BrowserTab, PlaywrightBrowserBackend
-from .captcha import detect_captcha_signals, detect_unresolvable_gate
+from .captcha import (
+    OtpDetection,
+    detect_captcha_signals,
+    detect_otp_screen,
+    detect_unresolvable_gate,
+)
 from .llm_mapper import detect_generic_search_portal, plan_form_actions
 
 try:
@@ -49,6 +54,7 @@ except ImportError:  # pragma: no cover
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+OTP_CODE_RE = re.compile(r"^\d{4,8}$")
 MAX_CV_BYTES = 10 * 1024 * 1024  # 10 MiB cap
 
 
@@ -56,6 +62,7 @@ class JobStatus(str, Enum):
     QUEUED = "queued"
     FILLING = "filling"
     NEEDS_HUMAN_CAPTCHA = "needs_human_captcha"
+    NEEDS_OTP = "needs_otp"
     AWAITING_SUBMIT_APPROVAL = "awaiting_submit_approval"
     SUBMITTED = "submitted"
     FAILED = "failed"
@@ -154,7 +161,12 @@ class ATSJob:
     tab_open: bool = False
     captcha_reason: str = ""
     captcha_signals: list[str] = field(default_factory=list)
+    otp_requested_at: float | None = None
+    otp_domain_hint: str = ""
+    otp_selectors: list[str] = field(default_factory=list)
+    otp_submit_selectors: list[str] = field(default_factory=list)
     applied_actions: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     submit_selectors: list[str] = field(default_factory=list)
     screenshot_path: Path | None = None
     confirmation_text: str = ""
@@ -175,7 +187,10 @@ class ATSJob:
             "tab_open": self.tab_open,
             "captcha_reason": self.captcha_reason,
             "captcha_signals": self.captcha_signals,
+            "otp_requested_at": self.otp_requested_at,
+            "otp_domain_hint": self.otp_domain_hint,
             "applied_actions": self.applied_actions,
+            "warnings": self.warnings,
             "has_screenshot": bool(self.screenshot_path and self.screenshot_path.is_file()),
             "screenshot_url": f"/jobs/{self.job_id}/screenshot" if self.screenshot_path else None,
             "novnc_url": self.novnc_url,
@@ -399,9 +414,43 @@ class ATSWorkerManager:
             }
         )
 
+    async def _pause_for_otp(self, job: ATSJob, tab: BrowserTab, otp: OtpDetection) -> None:
+        """Keep the tab OPEN in Xvfb, mark needs_otp, notify immediately, and free the worker."""
+        self._open_tabs[job.job_id] = tab
+        job.tab_open = True
+        job.status = JobStatus.NEEDS_OTP
+        job.otp_requested_at = time.time()
+        job.otp_domain_hint = otp.domain_hint
+        job.otp_selectors = list(otp.otp_selectors)
+        job.otp_submit_selectors = list(otp.submit_selectors)
+        job.novnc_url = self.config.novnc_url
+        job.updated_at = time.time()
+
+        shot_path = self.screenshots_dir / f"{job.job_id}_otp.png"
+        try:
+            await tab.take_screenshot(shot_path)
+            job.screenshot_path = shot_path
+        except Exception:
+            pass
+
+        await self._send_notification(
+            {
+                "event": "needs_otp",
+                "message": "Email verification code (OTP) required.",
+                "job_id": job.job_id,
+                "company": job.company,
+                "role": job.role,
+                "careers_url": job.careers_url,
+                "otp_domain_hint": job.otp_domain_hint,
+                "otp_requested_at": job.otp_requested_at,
+                "novnc_url": job.novnc_url,
+            }
+        )
+
     async def _process_job(self, job: ATSJob, *, existing_tab: BrowserTab | None = None) -> None:
         job.status = JobStatus.FILLING
         job.error = ""
+        job.warnings = []
         job.updated_at = time.time()
 
         if existing_tab is not None:
@@ -421,6 +470,17 @@ class ATSWorkerManager:
         )
         if cap.detected:
             await self._pause_for_human(job, tab, cap.reason, cap.matched_signals)
+            return
+
+        otp = detect_otp_screen(
+            url=snapshot.url,
+            html_snippet=snapshot.html_snippet,
+            visible_text=snapshot.visible_text,
+            form_fields=snapshot.form_fields,
+            submit_selectors=snapshot.submit_selectors,
+        )
+        if otp.detected:
+            await self._pause_for_otp(job, tab, otp)
             return
 
         gate_reason = detect_unresolvable_gate(
@@ -466,6 +526,7 @@ class ATSWorkerManager:
         )
         applied = await tab.apply_actions(actions)
         job.applied_actions = applied
+        job.warnings = [a for a in applied if a.startswith("skipped:")]
         job.submit_selectors = snapshot.submit_selectors
 
         real_applied = [a for a in applied if not a.startswith("skipped:")]
@@ -487,7 +548,7 @@ class ATSWorkerManager:
             job.updated_at = time.time()
             return
 
-        # Re-check for CAPTCHA that may appear dynamically after filling fields.
+        # Re-check for CAPTCHA or OTP that may appear dynamically after filling fields.
         post_snapshot = await tab.inspect_page()
         post_cap = detect_captcha_signals(
             url=post_snapshot.url,
@@ -499,12 +560,25 @@ class ATSWorkerManager:
             await self._pause_for_human(job, tab, post_cap.reason, post_cap.matched_signals)
             return
 
+        post_otp = detect_otp_screen(
+            url=post_snapshot.url,
+            html_snippet=post_snapshot.html_snippet,
+            visible_text=post_snapshot.visible_text,
+            form_fields=post_snapshot.form_fields,
+            submit_selectors=post_snapshot.submit_selectors,
+        )
+        if post_otp.detected:
+            await self._pause_for_otp(job, tab, post_otp)
+            return
+
         # Stop on review page with PNG screenshot — never submit automatically.
         review_shot = self.screenshots_dir / f"{job.job_id}_review.png"
         await tab.take_screenshot(review_shot)
         job.screenshot_path = review_shot
         job.captcha_reason = ""
         job.captcha_signals = []
+        job.otp_selectors = []
+        job.otp_submit_selectors = []
         job.status = JobStatus.AWAITING_SUBMIT_APPROVAL
         job.updated_at = time.time()
 
@@ -545,6 +619,29 @@ class ATSWorkerManager:
             job.updated_at = time.time()
             raise ConflictError(f"CAPTCHA still detected on tab for '{job_id}': {cap.reason}")
 
+        await self._process_job(job, existing_tab=tab)
+        return job
+
+    async def submit_otp_job(self, job_id: str, raw_code: str) -> ATSJob:
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise NotFoundError(f"Unknown job_id '{job_id}'")
+        code = str(raw_code or "").strip()
+        if not OTP_CODE_RE.match(code):
+            raise BadRequestError("OTP code must be 4 to 8 digits")
+        if job.status != JobStatus.NEEDS_OTP:
+            raise ConflictError(f"Job '{job_id}' cannot accept OTP from status '{job.status.value}'")
+        tab = self._open_tabs.get(job_id)
+        if tab is None or tab.closed:
+            raise ConflictError(f"Open tab for job '{job_id}' is no longer available")
+
+        await tab.bring_to_front()
+        ok, detail = await tab.submit_otp(code, job.otp_selectors, job.otp_submit_selectors)
+        if not ok:
+            raise ConflictError(f"OTP submission failed: {detail}")
+
+        job.otp_selectors = []
+        job.otp_submit_selectors = []
         await self._process_job(job, existing_tab=tab)
         return job
 
@@ -694,6 +791,26 @@ def create_app(manager: ATSWorkerManager | None = None, config: WorkerConfig | N
         except ConflictError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 
+    async def otp(request: Request) -> Response:
+        if (err := _check_auth(request, mgr.config.worker_token)) is not None:
+            return err
+        job_id = request.path_params["job_id"]
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "JSON body must be an object"}, status_code=400)
+        try:
+            job = await mgr.submit_otp_job(job_id, payload.get("code", ""))
+            return JSONResponse(job.to_dict())
+        except BadRequestError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except NotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ConflictError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
     async def submit(request: Request) -> Response:
         if (err := _check_auth(request, mgr.config.worker_token)) is not None:
             return err
@@ -722,6 +839,7 @@ def create_app(manager: ATSWorkerManager | None = None, config: WorkerConfig | N
         Route("/jobs/status", status, methods=["GET"]),
         Route("/jobs/{job_id}/screenshot", screenshot, methods=["GET"]),
         Route("/jobs/{job_id}/resume", resume, methods=["POST"]),
+        Route("/jobs/{job_id}/otp", otp, methods=["POST"]),
         Route("/jobs/{job_id}/submit", submit, methods=["POST"]),
         Route("/jobs/{job_id}/cancel", cancel, methods=["POST"]),
     ]

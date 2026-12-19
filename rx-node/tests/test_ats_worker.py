@@ -10,7 +10,7 @@ from typing import Any
 from starlette.testclient import TestClient
 
 from ats_worker.browser import PageSnapshot, PlaywrightBrowserBackend, PlaywrightBrowserTab
-from ats_worker.captcha import detect_captcha_signals
+from ats_worker.captcha import detect_captcha_signals, detect_otp_screen
 from ats_worker.llm_mapper import build_untrusted_dom_prompt
 from ats_worker.worker import ATSWorkerManager, JobStatus, WorkerConfig, create_app
 
@@ -20,13 +20,15 @@ TEST_TOKEN = "test-worker-token-placeholder-0123456789"
 
 
 class FakeTab:
-    def __init__(self, url: str, *, has_captcha: bool = False) -> None:
+    def __init__(self, url: str, *, has_captcha: bool = False, has_otp: bool = False) -> None:
         self.url = url
         self.has_captcha = has_captcha
+        self.has_otp = has_otp
         self.closed = False
         self.brought_to_front = 0
         self.applied_actions: list[dict[str, str]] = []
         self.submit_clicked = False
+        self.otp_submitted_lengths: list[int] = []
         self.screenshots: list[Path] = []
 
     async def inspect_page(self) -> PageSnapshot:
@@ -39,6 +41,31 @@ class FakeTab:
                 visible_text="Please verify you are human to continue.",
                 form_fields=[],
                 submit_selectors=[],
+            )
+        if self.has_otp:
+            return PageSnapshot(
+                url=self.url,
+                title="Verify your email",
+                html_snippet='<form><input id="otp-code" name="verification_code" autocomplete="one-time-code"></form>',
+                iframe_srcs=[],
+                visible_text="We sent a 6-digit verification code to your email.",
+                form_fields=[
+                    {
+                        "tag": "input",
+                        "type": "text",
+                        "visible": True,
+                        "id": "otp-code",
+                        "name": "verification_code",
+                        "autocomplete": "one-time-code",
+                        "maxlength": "6",
+                        "inputmode": "numeric",
+                        "label": "Verification code",
+                        "placeholder": "123456",
+                        "aria_label": "Verification code",
+                        "selector": "#otp-code",
+                    }
+                ],
+                submit_selectors=["#verify-btn"],
             )
         return PageSnapshot(
             url=self.url,
@@ -71,18 +98,38 @@ class FakeTab:
         self.submit_clicked = True
         return True, "Thank you, your application has been received."
 
+    async def submit_otp(
+        self,
+        code: str,
+        otp_selectors: list[str],
+        submit_selectors: list[str],
+    ) -> tuple[bool, str]:
+        _ = (otp_selectors, submit_selectors)
+        self.otp_submitted_lengths.append(len(code))
+        self.has_otp = False
+        return True, "OTP submitted"
+
     async def close(self) -> None:
         self.closed = True
 
 
 class FakeBrowser:
-    def __init__(self, captcha_urls: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        captcha_urls: set[str] | None = None,
+        otp_urls: set[str] | None = None,
+    ) -> None:
         self.captcha_urls = captcha_urls or set()
+        self.otp_urls = otp_urls or set()
         self.tabs: list[FakeTab] = []
         self.tabs_by_url: dict[str, FakeTab] = {}
 
     async def open_tab(self, url: str) -> FakeTab:
-        tab = FakeTab(url, has_captcha=url in self.captcha_urls)
+        tab = FakeTab(
+            url,
+            has_captcha=url in self.captcha_urls,
+            has_otp=url in self.otp_urls,
+        )
         self.tabs.append(tab)
         self.tabs_by_url[url] = tab
         return tab
@@ -412,10 +459,167 @@ def test_generic_search_portal_page_fails_before_submit_approval(tmp_path: Path)
             job = mgr.jobs["job-portal"]
             tab = browser.tabs_by_url["https://jobs.example.com/search"]
             assert job.status == JobStatus.FAILED
-            assert "Page de recherche/portail générique détectée" in job.error
+            assert job.error == "Page portail générique sans formulaire de candidature direct"
             assert tab.closed is True
             assert job.tab_open is False
         finally:
             await mgr.stop()
 
     asyncio.run(_run())
+
+
+def test_skipped_hidden_action_recorded_in_job_warnings(tmp_path: Path) -> None:
+    class _PartialSkipTab(FakeTab):
+        async def apply_actions(self, actions: list[dict[str, str]]) -> list[str]:
+            self.applied_actions.extend(actions)
+            results = [f"{a['action']}:{a['selector']}" for a in actions]
+            results.append("skipped:fill:#hidden-extra (not visible)")
+            return results
+
+    class _PartialSkipBrowser(FakeBrowser):
+        async def open_tab(self, url: str) -> FakeTab:
+            tab = _PartialSkipTab(url)
+            self.tabs.append(tab)
+            self.tabs_by_url[url] = tab
+            return tab
+
+    async def _run() -> None:
+        notifications: list[dict[str, Any]] = []
+        browser = _PartialSkipBrowser()
+        mgr = _make_manager(tmp_path, browser, notifications)
+        await mgr.start()
+        try:
+            await mgr.enqueue_job(
+                _sample_payload("job-warn", "https://jobs.example.com/warn", "Warn Corp")
+            )
+            await asyncio.wait_for(mgr._queue.join(), timeout=5.0)
+            job = mgr.jobs["job-warn"]
+            assert job.status == JobStatus.AWAITING_SUBMIT_APPROVAL
+            assert job.warnings == ["skipped:fill:#hidden-extra (not visible)"]
+            assert job.to_dict()["warnings"] == ["skipped:fill:#hidden-extra (not visible)"]
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_otp_detector_single_and_multibox() -> None:
+    single = detect_otp_screen(
+        url="https://www.workday.example.com/en-US/careers/verify",
+        visible_text="Enter the 6-digit verification code we sent to your email.",
+        form_fields=[
+            {
+                "tag": "input",
+                "type": "text",
+                "visible": True,
+                "id": "code",
+                "name": "verification_code",
+                "autocomplete": "one-time-code",
+                "selector": "#code",
+            }
+        ],
+        submit_selectors=["#verify"],
+    )
+    assert single.detected is True
+    assert single.otp_selectors == ["#code"]
+    assert single.domain_hint == "workday.example.com"
+
+    multibox = detect_otp_screen(
+        url="https://taleo.example.com/verify",
+        visible_text="Saisissez le code à usage unique reçu par courriel.",
+        form_fields=[
+            {
+                "tag": "input",
+                "type": "tel",
+                "visible": True,
+                "maxlength": "1",
+                "inputmode": "numeric",
+                "selector": f"#otp-{i}",
+            }
+            for i in range(6)
+        ],
+        submit_selectors=["#confirm"],
+    )
+    assert multibox.detected is True
+    assert len(multibox.otp_selectors) == 6
+    assert multibox.domain_hint == "taleo.example.com"
+
+    normal = detect_otp_screen(
+        url="https://jobs.example.com/apply",
+        visible_text="Submit your application below.",
+        form_fields=[
+            {"tag": "input", "type": "text", "visible": True, "id": "first_name", "name": "first_name", "selector": "#first_name"},
+            {"tag": "input", "type": "email", "visible": True, "id": "email", "name": "email", "selector": "#email"},
+            {"tag": "input", "type": "file", "visible": True, "id": "cv", "name": "resume", "selector": "#cv"},
+        ],
+    )
+    assert normal.detected is False
+
+
+def test_non_blocking_otp_pause_and_relay(tmp_path: Path) -> None:
+    notifications: list[dict[str, Any]] = []
+    browser = FakeBrowser(otp_urls={"https://workday.example.com/apply-otp"})
+    mgr = _make_manager(tmp_path, browser, notifications)
+    app = create_app(manager=mgr)
+
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/jobs/enqueue",
+            json=_sample_payload("job-otp", "https://workday.example.com/apply-otp", "Workday Co"),
+            headers=_auth_headers(),
+        )
+        r2 = client.post(
+            "/jobs/enqueue",
+            json=_sample_payload("job-open", "https://jobs.example.com/open", "Open Co"),
+            headers=_auth_headers(),
+        )
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+
+        for _ in range(50):
+            if (
+                mgr.jobs["job-otp"].status == JobStatus.NEEDS_OTP
+                and mgr.jobs["job-open"].status == JobStatus.AWAITING_SUBMIT_APPROVAL
+            ):
+                break
+
+        job_otp = mgr.jobs["job-otp"]
+        job_open = mgr.jobs["job-open"]
+        otp_tab = browser.tabs_by_url["https://workday.example.com/apply-otp"]
+
+        assert job_otp.status == JobStatus.NEEDS_OTP
+        assert otp_tab.closed is False
+        assert job_otp.tab_open is True
+        assert job_otp.otp_requested_at is not None
+        assert job_otp.otp_domain_hint == "workday.example.com"
+        assert job_open.status == JobStatus.AWAITING_SUBMIT_APPROVAL
+
+        otp_alerts = [n for n in notifications if n.get("event") == "needs_otp"]
+        assert len(otp_alerts) == 1
+        assert otp_alerts[0]["otp_domain_hint"] == "workday.example.com"
+
+        # Auth and strict 4-8 digit validation
+        assert client.post("/jobs/job-otp/otp", json={"code": "123456"}).status_code == 401
+        for bad_code in ("", "abc", "123", "123456789"):
+            bad_resp = client.post(
+                "/jobs/job-otp/otp",
+                json={"code": bad_code},
+                headers=_auth_headers(),
+            )
+            assert bad_resp.status_code == 400
+            assert not bad_code or bad_code not in bad_resp.text
+
+        # Valid OTP reuses the EXACT same open tab and completes to awaiting_submit_approval
+        ok_resp = client.post(
+            "/jobs/job-otp/otp",
+            json={"code": "123456"},
+            headers=_auth_headers(),
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["status"] == "awaiting_submit_approval"
+        assert body["otp_domain_hint"] == "workday.example.com"
+        assert body["otp_requested_at"] is not None
+        assert len(browser.tabs) == 2
+        assert otp_tab.otp_submitted_lengths == [6]
+        assert otp_tab.brought_to_front >= 1

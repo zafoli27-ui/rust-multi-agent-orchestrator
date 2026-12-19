@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 CAPTCHA_SIGNAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("cloudflare-turnstile", re.compile(r"(?i)(?:challenges\.cloudflare\.com|cf-turnstile|turnstile)")),
@@ -30,12 +31,129 @@ UNRESOLVABLE_WALL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("video-or-assessment-required", re.compile(r"(?i)\b(?:record\s+a\s+video\s+interview|complete\s+this\s+coding\s+assessment|entrevue\s+vid[ée]o\s+obligatoire)\b")),
 ]
 
+OTP_FIELD_RE = re.compile(
+    r"(?i)\b(?:"
+    r"one-time-code|otp|verification[-_ ]?code|verify[-_ ]?code|"
+    r"passcode|security[-_ ]?code|confirmation[-_ ]?code|email[-_ ]?code|"
+    r"auth[-_ ]?code|code[-_ ]?de[-_ ]?v[ée]rification|code[-_ ]?[àa][-_ ]?usage[-_ ]?unique"
+    r")\b"
+)
+
+OTP_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"verification\s+code|one[- ]time\s+(?:code|passcode|password)|"
+    r"enter\s+(?:the\s+)?(?:\d[- ]?digit\s+)?code|"
+    r"(?:we\s+)?sent\s+(?:a|an|you\s+a)\s+(?:\d[- ]?digit\s+)?(?:verification\s+)?code|"
+    r"check\s+your\s+email\s+for\s+(?:a|the)\s+code|"
+    r"code\s+de\s+v[ée]rification|code\s+[àa]\s+usage\s+unique|"
+    r"(?:saisissez|entrez)\s+le\s+code|"
+    r"code\s+(?:envoy[ée]|re[çc]u)\s+par\s+(?:courriel|e[-]?mail)"
+    r")"
+)
+
+OTP_EXCLUDED_TYPES = {"hidden", "submit", "button", "reset", "file", "checkbox", "radio"}
+
 
 @dataclass(frozen=True)
 class CaptchaDetection:
     detected: bool
     reason: str = ""
     matched_signals: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class OtpDetection:
+    detected: bool
+    reason: str = ""
+    otp_selectors: list[str] = field(default_factory=list)
+    submit_selectors: list[str] = field(default_factory=list)
+    domain_hint: str = ""
+
+
+def extract_domain_hint(url: str) -> str:
+    """Extract normalized ATS hostname without leading 'www.' for OTP email matching."""
+    host = (urlparse(url or "").hostname or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def detect_otp_screen(
+    *,
+    url: str = "",
+    html_snippet: str = "",
+    visible_text: str = "",
+    form_fields: list[dict[str, Any]] | None = None,
+    submit_selectors: list[str] | None = None,
+) -> OtpDetection:
+    """Detect email verification / OTP code screens (Workday, Taleo, iCIMS, FR/EN)."""
+    fields = form_fields or []
+    has_file_input = any(str(f.get("type") or "").lower() == "file" for f in fields)
+    visible_text_inputs = [
+        f
+        for f in fields
+        if f.get("visible") is not False
+        and str(f.get("type") or "text").lower() not in OTP_EXCLUDED_TYPES
+        and str(f.get("selector") or "").strip()
+    ]
+
+    explicit_selectors: list[str] = []
+    single_digit_selectors: list[str] = []
+    non_email_inputs: list[dict[str, Any]] = []
+
+    for f in visible_text_inputs:
+        sel = str(f.get("selector") or "").strip()
+        ftype = str(f.get("type") or "text").lower()
+        autocomplete = str(f.get("autocomplete") or "").strip().lower()
+        maxlength = str(f.get("maxlength") or "").strip()
+        hint = " ".join(
+            str(f.get(k) or "")
+            for k in ("name", "id", "label", "placeholder", "aria_label", "autocomplete")
+        ).strip()
+
+        if ftype != "email":
+            non_email_inputs.append(f)
+
+        if autocomplete == "one-time-code" or OTP_FIELD_RE.search(hint):
+            explicit_selectors.append(sel)
+
+        if maxlength == "1" and ftype in ("text", "tel", "number", "password"):
+            single_digit_selectors.append(sel)
+
+    text_matches_otp = bool(OTP_TEXT_RE.search(visible_text) or OTP_TEXT_RE.search(html_snippet))
+
+    matched_selectors: list[str] = []
+    if explicit_selectors:
+        matched_selectors = list(dict.fromkeys(explicit_selectors))
+    elif 4 <= len(single_digit_selectors) <= 8:
+        digit_hint_blob = " ".join(
+            f"{f.get('inputmode') or ''} {f.get('name') or ''} {f.get('id') or ''} {f.get('aria_label') or ''}"
+            for f in visible_text_inputs
+        )
+        if text_matches_otp or re.search(r"(?i)\b(?:numeric|digit|otp|code|pin|char)\b", digit_hint_blob):
+            matched_selectors = list(dict.fromkeys(single_digit_selectors))
+    elif (
+        text_matches_otp
+        and not has_file_input
+        and 1 <= len(non_email_inputs) <= 2
+    ):
+        matched_selectors = [str(f["selector"]).strip() for f in non_email_inputs]
+
+    # Avoid false positives on full application forms unless an explicit OTP field matched.
+    if not explicit_selectors and (has_file_input or len(non_email_inputs) >= 3):
+        if not (4 <= len(single_digit_selectors) <= 8 and matched_selectors):
+            return OtpDetection(detected=False)
+
+    if not matched_selectors:
+        return OtpDetection(detected=False)
+
+    return OtpDetection(
+        detected=True,
+        reason="Email verification / OTP code required",
+        otp_selectors=matched_selectors,
+        submit_selectors=list(submit_selectors or []),
+        domain_hint=extract_domain_hint(url),
+    )
 
 
 def detect_captcha_signals(

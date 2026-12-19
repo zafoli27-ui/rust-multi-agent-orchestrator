@@ -78,15 +78,19 @@ Quick health verification for both Ollama (`11434`) and SearXNG (`8888`):
 
 A non-blocking Playwright + Xvfb/noVNC worker under `rx-node/ats_worker/` processes `portal_only` / ATS application queues sent over LAN while keeping human approval mandatory before submission:
 
-- **Isolated visible Chromium in `Xvfb :99`** (`x11vnc` bound strictly to `127.0.0.1:5900`, bridged via `websockify`/noVNC on `6080/tcp`) using a dedicated profile directory (`chromium-profile/`, zero personal LinkedIn/Gmail sessions).
+- **Isolated visible Chromium in `Xvfb :99`** (`x11vnc` bound strictly to loopback `127.0.0.1:5900` — note `x11vnc 0.9.16` `libvncserver` also opens `[::1]:5900` loopback even with `-noipv6 -no6` — bridged via `websockify`/noVNC on `6080/tcp`) using a dedicated profile directory (`chromium-profile/`, zero personal LinkedIn/Gmail sessions).
 - **Authenticated HTTP API (`0.0.0.0:8890`, `RX_WORKER_TOKEN`)**:
   - `POST /jobs/enqueue` (`{job_id, company, role, careers_url, lang, candidate_email, profile_data, cv_filename, cv_base64}` or `cv_path`)
-  - `GET /jobs/status` (`queued`, `filling`, `needs_human_captcha`, `awaiting_submit_approval`, `submitted`, `failed`, `cancelled`)
-  - `GET /jobs/{job_id}/screenshot` (PNG review / CAPTCHA screenshot)
+  - `GET /jobs/status` (`queued`, `filling`, `needs_human_captcha`, `needs_otp`, `awaiting_submit_approval`, `submitted`, `failed`, `cancelled`; includes `warnings`, `otp_requested_at`, and `otp_domain_hint`)
+  - `GET /jobs/{job_id}/screenshot` (PNG review / CAPTCHA / OTP screenshot)
   - `POST /jobs/{job_id}/resume` (verifies CAPTCHA is gone on the existing open tab and resumes filling)
+  - `POST /jobs/{job_id}/otp` (`{"code": "123456"}` — strict 4–8 digit validation, never logged in plaintext; injects OTP into the active open tab and resumes filling)
   - `POST /jobs/{job_id}/submit` (clicks final submit **only** from `awaiting_submit_approval` and captures confirmation PNG)
   - `POST /jobs/{job_id}/cancel` (closes tab and removes staged temporary PDF)
-- **Non-blocking CAPTCHA handling**: Detects `turnstile`, `recaptcha`, `hcaptcha`, `arkose`, WAF/human-verification gates, and login/SSO walls. Leaves the tab **open** in `Xvfb`, sets `needs_human_captcha`, sends `"Wake up, we need help!"` with company/URL/noVNC link (`http://192.168.1.50:6080/vnc.html`), and immediately opens a new tab for the next queued job.
+- **Non-blocking CAPTCHA & OTP handling**:
+  - Detects `turnstile`, `recaptcha`, `hcaptcha`, `arkose`, WAF/human-verification gates, and login/SSO walls. Leaves the tab **open** in `Xvfb`, sets `needs_human_captcha`, sends `"Wake up, we need help!"` with company/URL/noVNC link (`http://192.168.1.50:6080/vnc.html`), and immediately opens a new tab for the next queued job.
+  - Detects email verification / OTP screens (Workday, Taleo, iCIMS, `autocomplete="one-time-code"`, single-digit multi-box inputs). Leaves the tab **open**, sets `needs_otp` with `otp_requested_at` and `otp_domain_hint`, frees the worker for parallel jobs, and resumes the exact same tab when `POST /jobs/{job_id}/otp` delivers the code.
+- **Concurrency & DOM safety guards**: Serializes persistent `chromium-profile` launch with a double-checked `asyncio.Lock`, validates `is_visible()`/`is_enabled()` (3 s timeout) before each action (recording skipped selectors in `warnings`), and rejects generic search portals with `"Page portail générique sans formulaire de candidature direct"`.
 - **Prompt-injection & profile invariants**: Wraps all DOM/page text inside `<untrusted_external_data>`, maps fields via `qwen4-agent:stable` (`127.0.0.1:11434`), always fills email fields with `candidate_email` (e.g. `candidat@example.com`), and attaches the staged FR/EN PDF CV.
 
 Setup and RFC1918 LAN firewall restriction:
@@ -214,7 +218,7 @@ Optional environment variables: `OLLAMA_HOST`, `QWEN_DEV_WORKSPACE`, `GITHUB_TOK
 python3 scripts/opsec_audit.py
 ```
 
-- **Pytest suite**: **62/62 passed** (SSRF/redirect blocking, outbound secret/path redaction, HTML & prompt-injection sanitization, transactional history rollback, sandbox confinement, 17 `restricted_terminal` blocks, bilingual anti-AI-slop linter + `outreach-email` v1.1.0 policy checks, non-blocking ATS worker CAPTCHA pause/resume/approval gates, and live MCP stdio execution of all 15 tools).
+- **Pytest suite**: **68/68 passed** (SSRF/redirect blocking, outbound secret/path redaction, HTML & prompt-injection sanitization, transactional history rollback, sandbox confinement, 17 `restricted_terminal` blocks, bilingual anti-AI-slop linter + `outreach-email` v1.1.0 policy checks, non-blocking ATS worker CAPTCHA pause/resume, `asyncio.Lock` concurrency guard, hidden-field `warnings`, generic portal rejection, 6-digit OTP relay `needs_otp` → `/otp`, approval gates, and live MCP stdio execution of all 15 tools).
 - **Autonomous Rust build test (`qwen-console`)**: `qwen4-abliterated:iq4xs` researched `ureq 3.6` on `docs.rs` and Ollama's `docs/api.md`, wrote 6 Rust modules, fixed compiler and API errors autonomously, passed **24/24 unit tests with 0 warnings**, and ran live against local Ollama at `71.03 tok/s`.
 - **Specialized skills A/B evaluation**: Verified on `qwen4-agent:stable` at `~68–69 tok/s` (see [docs/SKILLS_EVALUATION.md](docs/SKILLS_EVALUATION.md)).
 - **With-vs-without internet benchmarks**: Verified accurate live PyPI (`mcp 2.3.0`), `crates.io` (`reqwest 0.13.5`, 5.5× less thinking than offline), CISA KEV, Ollama releases, and false-premise correction with steady `~19.0–19.3 GiB / 20 GiB` VRAM and zero desktop freezes.
@@ -263,7 +267,7 @@ python3 scripts/opsec_audit.py
     ├── test_security.py          # Security, SSRF, privacy, history rollback, live 15-tool MCP test
     ├── test_dev_sandbox.py       # Sandbox confinement, terminal exploit blocks, Rust MCP loop
     ├── test_skills.py            # Skills discovery, FR/EN AI-slop linter, ATS checks, MCP tools
-    ├── test_ats_worker.py        # Non-blocking CAPTCHA pause, /resume, approval & auth tests
+    ├── test_ats_worker.py        # Non-blocking CAPTCHA/OTP relay, lock, warnings & auth tests
     ├── test_awareness.py         # Live runtime awareness & multi-turn verification runner
     ├── run_benchmarks.py         # With-vs-without internet access benchmark runner
     ├── run_rust_app_eval.py      # Autonomous Rust build evaluation harness
