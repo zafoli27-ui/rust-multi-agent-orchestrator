@@ -1,0 +1,199 @@
+"""Playwright multi-tab browser abstraction running visible Chromium in Xvfb (isolated profile)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+
+@dataclass
+class PageSnapshot:
+    url: str
+    title: str
+    html_snippet: str
+    iframe_srcs: list[str] = field(default_factory=list)
+    visible_text: str = ""
+    form_fields: list[dict[str, Any]] = field(default_factory=list)
+    submit_selectors: list[str] = field(default_factory=list)
+
+
+class BrowserTab(Protocol):
+    closed: bool
+
+    async def inspect_page(self) -> PageSnapshot: ...
+    async def apply_actions(self, actions: list[dict[str, str]]) -> list[str]: ...
+    async def take_screenshot(self, path: Path) -> bytes: ...
+    async def bring_to_front(self) -> None: ...
+    async def click_submit(self, selectors: list[str]) -> tuple[bool, str]: ...
+    async def close(self) -> None: ...
+
+
+class BrowserBackend(Protocol):
+    async def open_tab(self, url: str) -> BrowserTab: ...
+    async def shutdown(self) -> None: ...
+
+
+class PlaywrightBrowserTab:
+    def __init__(self, page: Any) -> None:
+        self._page = page
+        self.closed = False
+
+    async def inspect_page(self) -> PageSnapshot:
+        url = self._page.url
+        title = await self._page.title()
+        html_snippet = await self._page.evaluate(
+            "() => (document.documentElement ? document.documentElement.innerHTML.slice(0, 12000) : '')"
+        )
+        visible_text = await self._page.evaluate(
+            "() => (document.body ? document.body.innerText.slice(0, 8000) : '')"
+        )
+        iframe_srcs = await self._page.evaluate(
+            "() => Array.from(document.querySelectorAll('iframe')).map(f => f.src || f.title || '').filter(Boolean)"
+        )
+        form_fields = await self._page.evaluate(
+            """() => {
+                const out = [];
+                const els = document.querySelectorAll('input, textarea, select');
+                let idx = 0;
+                for (const el of els) {
+                    const tag = el.tagName.toLowerCase();
+                    const type = (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag)).toLowerCase();
+                    if (type === 'hidden') continue;
+                    const id = el.id || '';
+                    const name = el.getAttribute('name') || '';
+                    const placeholder = el.getAttribute('placeholder') || '';
+                    const aria_label = el.getAttribute('aria-label') || '';
+                    let label = '';
+                    if (id) {
+                        const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+                        if (lbl) label = lbl.innerText.trim();
+                    }
+                    if (!label && el.closest('label')) {
+                        label = el.closest('label').innerText.trim();
+                    }
+                    let selector = '';
+                    if (id) selector = `#${CSS.escape(id)}`;
+                    else if (name) selector = `${tag}[name="${name.replace(/"/g, '\\"')}"]`;
+                    else {
+                        el.setAttribute('data-rx-idx', String(idx));
+                        selector = `[data-rx-idx="${idx}"]`;
+                    }
+                    idx += 1;
+                    out.push({ tag, type, id, name, label: label.slice(0, 120), placeholder: placeholder.slice(0, 120), aria_label: aria_label.slice(0, 120), selector });
+                }
+                return out.slice(0, 50);
+            }"""
+        )
+        submit_selectors = await self._page.evaluate(
+            """() => {
+                const out = [];
+                const btns = document.querySelectorAll('button[type="submit"], input[type="submit"], button');
+                for (const b of btns) {
+                    const txt = (b.innerText || b.value || '').trim().toLowerCase();
+                    const isSubmit = (b.getAttribute('type') || '').toLowerCase() === 'submit'
+                        || /submit|apply|soumettre|postuler|envoyer/.test(txt);
+                    if (!isSubmit) continue;
+                    if (b.id) out.push(`#${CSS.escape(b.id)}`);
+                    else if (b.getAttribute('name')) out.push(`${b.tagName.toLowerCase()}[name="${b.getAttribute('name')}"]`);
+                    else if (txt) out.push(`text=${(b.innerText || b.value).trim().slice(0, 60)}`);
+                }
+                return out.slice(0, 5);
+            }"""
+        )
+        return PageSnapshot(
+            url=url,
+            title=title,
+            html_snippet=html_snippet,
+            iframe_srcs=iframe_srcs,
+            visible_text=visible_text,
+            form_fields=form_fields,
+            submit_selectors=submit_selectors,
+        )
+
+    async def apply_actions(self, actions: list[dict[str, str]]) -> list[str]:
+        applied: list[str] = []
+        for item in actions:
+            selector = item.get("selector", "")
+            action = item.get("action", "")
+            value = item.get("value", "")
+            if not selector:
+                continue
+            loc = self._page.locator(selector).first
+            if action == "upload" and value:
+                await loc.set_input_files(value)
+                applied.append(f"upload:{selector}")
+            elif action == "fill":
+                await loc.fill(value)
+                applied.append(f"fill:{selector}")
+        return applied
+
+    async def take_screenshot(self, path: Path) -> bytes:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return await self._page.screenshot(path=str(path), full_page=True)
+
+    async def bring_to_front(self) -> None:
+        await self._page.bring_to_front()
+
+    async def click_submit(self, selectors: list[str]) -> tuple[bool, str]:
+        for sel in selectors:
+            try:
+                loc = self._page.locator(sel).first
+                await loc.click(timeout=10_000)
+                await self._page.wait_for_load_state("domcontentloaded", timeout=10_000)
+                txt = await self._page.evaluate(
+                    "() => (document.body ? document.body.innerText.slice(0, 400) : '')"
+                )
+                return True, txt.strip()
+            except Exception:
+                continue
+        return False, "No clickable submit button matched"
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            await self._page.close()
+
+
+class PlaywrightBrowserBackend:
+    """Manages an isolated, visible persistent Chromium context inside Xvfb."""
+
+    def __init__(self, profile_dir: Path) -> None:
+        self._profile_dir = profile_dir
+        self._pw: Any = None
+        self._context: Any = None
+
+    async def _ensure_context(self) -> Any:
+        if self._context is not None:
+            return self._context
+        from playwright.async_api import async_playwright
+
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        self._pw = await async_playwright().start()
+        # Visible mode (headless=False) inside Xvfb so tabs appear live on noVNC.
+        # Isolated profile dir ensures zero personal Gmail/LinkedIn sessions are present.
+        self._context = await self._pw.chromium.launch_persistent_context(
+            user_data_dir=str(self._profile_dir),
+            headless=False,
+            viewport={"width": 1366, "height": 840},
+            args=[
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-dev-shm-usage",
+            ],
+        )
+        return self._context
+
+    async def open_tab(self, url: str) -> BrowserTab:
+        ctx = await self._ensure_context()
+        page = await ctx.new_page()
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        return PlaywrightBrowserTab(page)
+
+    async def shutdown(self) -> None:
+        if self._context is not None:
+            await self._context.close()
+            self._context = None
+        if self._pw is not None:
+            await self._pw.stop()
+            self._pw = None

@@ -74,6 +74,30 @@ Quick health verification for both Ollama (`11434`) and SearXNG (`8888`):
 .venv/bin/python scripts/health_check.py --probe-16k
 ```
 
+### Non-Blocking Multi-Tab ATS Worker (`ats_worker/` — Ports `8890` / `6080`)
+
+A non-blocking Playwright + Xvfb/noVNC worker under `rx-node/ats_worker/` processes `portal_only` / ATS application queues sent over LAN while keeping human approval mandatory before submission:
+
+- **Isolated visible Chromium in `Xvfb :99`** (`x11vnc` bound strictly to `127.0.0.1:5900`, bridged via `websockify`/noVNC on `6080/tcp`) using a dedicated profile directory (`chromium-profile/`, zero personal LinkedIn/Gmail sessions).
+- **Authenticated HTTP API (`0.0.0.0:8890`, `RX_WORKER_TOKEN`)**:
+  - `POST /jobs/enqueue` (`{job_id, company, role, careers_url, lang, candidate_email, profile_data, cv_filename, cv_base64}` or `cv_path`)
+  - `GET /jobs/status` (`queued`, `filling`, `needs_human_captcha`, `awaiting_submit_approval`, `submitted`, `failed`, `cancelled`)
+  - `GET /jobs/{job_id}/screenshot` (PNG review / CAPTCHA screenshot)
+  - `POST /jobs/{job_id}/resume` (verifies CAPTCHA is gone on the existing open tab and resumes filling)
+  - `POST /jobs/{job_id}/submit` (clicks final submit **only** from `awaiting_submit_approval` and captures confirmation PNG)
+  - `POST /jobs/{job_id}/cancel` (closes tab and removes staged temporary PDF)
+- **Non-blocking CAPTCHA handling**: Detects `turnstile`, `recaptcha`, `hcaptcha`, `arkose`, WAF/human-verification gates, and login/SSO walls. Leaves the tab **open** in `Xvfb`, sets `needs_human_captcha`, sends `"Wake up, we need help!"` with company/URL/noVNC link (`http://192.168.1.50:6080/vnc.html`), and immediately opens a new tab for the next queued job.
+- **Prompt-injection & profile invariants**: Wraps all DOM/page text inside `<untrusted_external_data>`, maps fields via `qwen4-agent:stable` (`127.0.0.1:11434`), always fills email fields with `candidate_email` (e.g. `candidat@example.com`), and attaches the staged FR/EN PDF CV.
+
+Setup and RFC1918 LAN firewall restriction:
+
+```bash
+./ats_worker/setup_local.sh
+sudo apt-get update && sudo apt-get install -y xvfb x11vnc novnc websockify openbox
+sudo ./ats_worker/enable_ufw_novnc.sh --client-ip 192.168.1.50
+systemctl --user enable --now rx-ats-worker.service
+```
+
 ---
 
 ## 4. Specialized Skills (Anti-AI Slop)
@@ -190,7 +214,7 @@ Optional environment variables: `OLLAMA_HOST`, `QWEN_DEV_WORKSPACE`, `GITHUB_TOK
 python3 scripts/opsec_audit.py
 ```
 
-- **Pytest suite**: **58/58 passed** (SSRF/redirect blocking, outbound secret/path redaction, HTML & prompt-injection sanitization, transactional history rollback, sandbox confinement, 17 `restricted_terminal` blocks, bilingual anti-AI-slop linter + `outreach-email` v1.1.0 policy checks, and live MCP stdio execution of all 15 tools).
+- **Pytest suite**: **62/62 passed** (SSRF/redirect blocking, outbound secret/path redaction, HTML & prompt-injection sanitization, transactional history rollback, sandbox confinement, 17 `restricted_terminal` blocks, bilingual anti-AI-slop linter + `outreach-email` v1.1.0 policy checks, non-blocking ATS worker CAPTCHA pause/resume/approval gates, and live MCP stdio execution of all 15 tools).
 - **Autonomous Rust build test (`qwen-console`)**: `qwen4-abliterated:iq4xs` researched `ureq 3.6` on `docs.rs` and Ollama's `docs/api.md`, wrote 6 Rust modules, fixed compiler and API errors autonomously, passed **24/24 unit tests with 0 warnings**, and ran live against local Ollama at `71.03 tok/s`.
 - **Specialized skills A/B evaluation**: Verified on `qwen4-agent:stable` at `~68–69 tok/s` (see [docs/SKILLS_EVALUATION.md](docs/SKILLS_EVALUATION.md)).
 - **With-vs-without internet benchmarks**: Verified accurate live PyPI (`mcp 2.3.0`), `crates.io` (`reqwest 0.13.5`, 5.5× less thinking than offline), CISA KEV, Ollama releases, and false-premise correction with steady `~19.0–19.3 GiB / 20 GiB` VRAM and zero desktop freezes.
@@ -204,6 +228,17 @@ python3 scripts/opsec_audit.py
 ├── .gitignore
 ├── pyproject.toml
 ├── README.md
+├── ats_worker/
+│   ├── .gitignore                # Ignores .env, chromium-profile/, artifacts/, PDFs, PNGs
+│   ├── .env.example              # Token & LAN config template (no real IPs/secrets)
+│   ├── __init__.py
+│   ├── browser.py                # Visible persistent Playwright Chromium backend
+│   ├── captcha.py                # Read-only CAPTCHA/anti-bot/human-gate detector
+│   ├── enable_ufw_novnc.sh       # RFC1918 LAN-only UFW rule for 6080/tcp & 8890/tcp
+│   ├── llm_mapper.py             # <untrusted_external_data> Ollama mapper + invariants
+│   ├── setup_local.sh            # Generates .env (0600) & rx-ats-worker.service
+│   ├── start_stack.sh            # Starts Xvfb :99, localhost x11vnc, noVNC & uvicorn
+│   └── worker.py                 # Non-blocking async multi-tab queue & Starlette API
 ├── config/
 │   ├── modelfiles/qwen4-agent-stable.Modelfile
 │   └── systemd/{override.conf.example,desktop.conf.example}
@@ -228,6 +263,7 @@ python3 scripts/opsec_audit.py
     ├── test_security.py          # Security, SSRF, privacy, history rollback, live 15-tool MCP test
     ├── test_dev_sandbox.py       # Sandbox confinement, terminal exploit blocks, Rust MCP loop
     ├── test_skills.py            # Skills discovery, FR/EN AI-slop linter, ATS checks, MCP tools
+    ├── test_ats_worker.py        # Non-blocking CAPTCHA pause, /resume, approval & auth tests
     ├── test_awareness.py         # Live runtime awareness & multi-turn verification runner
     ├── run_benchmarks.py         # With-vs-without internet access benchmark runner
     ├── run_rust_app_eval.py      # Autonomous Rust build evaluation harness

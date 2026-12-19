@@ -1,0 +1,10 @@
+.env
+chromium-profile/
+artifacts/
+uploads/
+screenshots/
+*.pdf
+*.png
+*.log
+__pycache__/
+.pytest_cache/
